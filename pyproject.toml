@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "socialdivine-geoloc"
+version = "0.1.0"
+description = "Georeferenced map tiling and thermal-to-EO localisation foundations"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "PyYAML>=6", "pyproj>=3.6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+geo = ["rasterio>=1.3"]
+
+[tool.setuptools.packages.find]
+include = ["geoloc*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
