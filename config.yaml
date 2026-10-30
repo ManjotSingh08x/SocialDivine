@@ -1,0 +1,14 @@
+seed: 42
+levels_gsd_m: [0.5, 1, 2, 4, 8, 16]
+tile_size_px: 336
+stride_px: 168
+patch_size_px: 14
+descriptor_dim: 1024
+cell_size_m: 5000
+search_radius_m: 5000
+safety_margin_m: 500
+nms_radius_footprints: 0.75
+refinement_margin_px: 336  # per side beyond query extent; ADR-012: stride/2 + NMS radius
+top_k: 10
+deadline_s: 25
+
