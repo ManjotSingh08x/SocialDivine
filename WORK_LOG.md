@@ -127,3 +127,30 @@ configuration rule violation; no correctness defect in the existing code.
 - Still open from the review: GNU Make is not installed on this development
   machine, so `make test` has not run; Docker image not built on a target base
   image; T2 warm-load latency (< 100 ms for 42 k rows) not measured.
+
+## 2026-10-31 — SSL4EO-S12 v1.1 fetch script and viewer notebook
+
+Public EO data for encoder pretraining/sanity checks (not the reference map).
+Source: Hugging Face `embed2scale/SSL4EO-S12-v1.1`, arXiv 2503.00168; check the
+dataset card licence before redistributing anything derived from it.
+
+- Hub layout: `<train|val>/<S2RGB|S2L2A|S2L1C|S1GRD|DEM|NDVI|LULC>/ssl4eos12_shard_NNNNNN.tar`,
+  477 train shards per modality. Each shard holds 512 `*.zarr.zip` samples;
+  S2RGB sample = `bands` uint8 `(time=4, band=B04/B03/B02, 264, 264)`, 10 m,
+  local UTM (`crs` = EPSG), plus `cloud_mask` (7 classes), `x`/`y` pixel
+  centres, `center_lat/lon`, Sentinel-2 product IDs. Single chunk per array,
+  padded chunks (e.g. `band` shape 3, chunk 12), Blosc/Zstd.
+- `tools/ssl4eo/fetch_ssl4eo_shards.sh [-s split] [-m modality] [-o dir] FIRST [LAST]`:
+  resumable curl; verifies size and SHA-256 against the Hub's `X-Linked-Size` /
+  `X-Linked-ETag` (confirmed equal to the file SHA-256 for train/S2RGB shard 1).
+  Default output `data/ssl4eo-s12-v1.1/` (gitignored).
+- `tools/ssl4eo/ssl4eo_tar_to_images.ipynb`: streams shards, decodes Zarr with
+  `numcodecs` (no `zarr` dependency), writes per-season PNG + `.pgw` world file,
+  2×2 season mosaic and `index.csv` (date, EPSG, UL pixel centre, cloud
+  fractions). New optional extra `.[ssl4eo]`.
+- Checked: train/S2RGB shard 1 downloaded (345,937,920 B, SHA-256 match);
+  notebook executed end to end: 512 samples → 2048 images in 43 s; preview
+  inspected visually. Fetch script re-run (skips, verifies) and tested on bad
+  modality and a non-existent shard (both exit 1).
+- Not checked: S2L2A/S2L1C percentile-stretch path and non-optical modalities;
+  world-file placement in QGIS.
