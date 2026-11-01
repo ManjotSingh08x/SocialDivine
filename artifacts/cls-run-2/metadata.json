@@ -1,0 +1,57 @@
+{
+  "utc": "2026-11-01T19:04:13.185777+00:00",
+  "python": "3.14.4",
+  "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.43",
+  "torch": "2.9.1+cu128",
+  "transformers": "4.57.1",
+  "cuda_runtime": "12.8",
+  "cpu": "",
+  "torch_threads": 24,
+  "device": "cuda:0",
+  "precision": "bf16",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "gpu_total_mib": 15831.4375,
+  "model": "artifacts/dinov3/model-sat",
+  "requested_revision": "main",
+  "resolved_commit": null,
+  "local_weight_sha256": {
+    "model.safetensors": "4e6356d992c1301b5e7c275f465e47296c5c4ad17052e262b29fc21e82ccc698"
+  },
+  "parameter_count": 303129600,
+  "cls_dimension": 1024,
+  "saved_dtype": "float32",
+  "model_load_seconds": 0.3046916889725253,
+  "patch_count": 3140,
+  "input_manifest_sha256": "e6517da974ec7e00b2835654002d9b596d37e9240c8625f12ba9cba819be27ff",
+  "patch_preparation_summary": {
+    "full_windows": 4644,
+    "kept": 3140,
+    "rejected": 1504,
+    "skipped_sources": 0
+  },
+  "resize_policy": "CPU checkpoint processor: rescale, exact square resize, normalize; no crop/padding",
+  "benchmark_script_sha256": "58487da04f3ff2cecf3976aa5373aea63b3b34efa4aa11dd2d49b790637016fc",
+  "arguments": {
+    "images": "artifacts/dinov3/reference-patches",
+    "model": "artifacts/dinov3/model-sat",
+    "revision": "main",
+    "local_files_only": true,
+    "output": "artifacts/dinov3/cls-run-2",
+    "sizes": [
+      256
+    ],
+    "batch_sizes": [
+      1
+    ],
+    "encode_batch_size": 1,
+    "warmup": 10,
+    "repeats": 50,
+    "device": "cuda",
+    "precision": "auto"
+  },
+  "caveats": [
+    "Warm steady-state timing; OS disk cache not flushed.",
+    "Batch amortized ms/patch is throughput, not single-patch latency.",
+    "Desktop timings do not predict Jetson 15W latency."
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "file": "cls_tokens_s256.npy",
+  "shape": [
+    3140,
+    1024
+  ],
+  "patches": 3140,
+  "cls_dimension": 1024,
+  "dtype": "float32",
+  "bytes_per_value": 4,
+  "bytes_per_cls": 4096,
+  "kib_per_cls": 4.0,
+  "token_data_bytes": 12861440,
+  "token_data_mib": 12.265625,
+  "npy_file_bytes": 12861568,
+  "npy_header_bytes": 128,
+  "total_encode_and_save_seconds": 39.914672217098996,
+  "mean_encode_and_save_ms_per_patch": 12.711679050031528,
+  "encode_and_save_patches_per_second": 78.66781375333102,
+  "encoding_batch_size": 1,
+  "encode_to_host_batch_timing": {
+    "mean_ms": 12.627661928710985,
+    "p50_ms": 10.637197003234178,
+    "p95_ms": 21.30972532904707,
+    "min_ms": 8.33182001952082,
+    "max_ms": 67.22651899326593
+  },
+  "encode_to_host_patch_timing": {
+    "mean_ms": 12.627661928710985,
+    "p50_ms": 10.637197003234178,
+    "p95_ms": 21.30972532904707,
+    "min_ms": 8.33182001952082,
+    "max_ms": 67.22651899326593
+  },
+  "cls_definition": "model.last_hidden_state[:, 0, :], no extra L2 normalization/projection",
+  "row_order": "patch_manifest.json token_row; includes every accepted patch and any duplicates",
+  "timing_includes": "PNG decode, CPU processing, transfers, encoder, float32 cast, saving and final memmap flush",
+  "timing_excludes": "source raster patch preparation, model loading, repeated latency benchmark",
+  "storage_note": "Float32 storage does not recover precision lost in bf16/fp16 model computation."
+}
