@@ -36,7 +36,7 @@ Each run times `NUM_IMAGES` distinct random images (default 100), once each, aft
 
 1. JetPack 6 (L4T R36.x), with Docker and the NVIDIA container runtime. Both ship with JetPack; check with `docker info | grep -i runtimes`. Add yourself to the docker group, or set `DOCKER="sudo docker"` in `config.env`.
 2. Set `BASE_IMAGE` in `config.env` to the L4T PyTorch image that matches your L4T release (`cat /etc/nv_tegra_release`), e.g. `dustynv/l4t-pytorch:r36.4.0`.
-3. Google Drive setup with rclone. The Jetson runs rclone through its Docker image, so it doesn't need rclone installed. The laptop does.
+3. Google Drive setup with rclone. The Jetson runs rclone through its Docker image, so it doesn't need rclone installed. The laptop needs it only to create the login token.
    - On the laptop, install rclone and run `rclone authorize "drive"`. Log in in the browser and copy the token it prints.
    - On the Jetson, create the remote with the token:
      ```bash
@@ -44,7 +44,6 @@ Each run times `NUM_IMAGES` distinct random images (default 100), once each, aft
      docker run --rm -it --user "$(id -u):$(id -g)" -v ~/.config/rclone:/config/rclone rclone/rclone:1.68.2 config
      ```
      Choose `n` (new remote), name it `gdrive`, storage `drive`, leave the client id empty, scope `1`, answer `n` to "Use web browser", and paste the token.
-   - Also run `rclone config` on the laptop with the same remote name, for `pull_results.sh`.
 
 ## Run (Jetson)
 
@@ -104,9 +103,11 @@ Downloads are cached in `.cache/`.
 ```bash
 cd random-input-profile/analysis
 pip install -r requirements.txt
-bash pull_results.sh          # Drive -> analysis/data/
-python analyze.py             # -> analysis/out/
+bash pull_results.sh box@white   # Jetson -> analysis/data/ over SSH (your user@host)
+python analyze.py                # -> analysis/out/
 ```
+
+`pull_results.sh <user@host> [remote_results_dir]` copies every finished run from the Jetson with scp. It skips runs already in `analysis/data/` (`FORCE=1` re-copies them) and runs still in progress. The remote directory defaults to `~/SocialDivine/random-input-profile/results`.
 
 It writes these to `analysis/out/`:
 

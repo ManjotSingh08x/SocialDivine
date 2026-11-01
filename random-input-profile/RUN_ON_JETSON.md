@@ -129,14 +129,15 @@ Results are uploaded with rclone. On the Jetson it runs from its Docker image, s
    docker run --rm --user "$(id -u):$(id -g)" -v ~/.config/rclone:/config/rclone rclone/rclone:1.68.2 lsd gdrive:
    ```
    It should list your Drive folders.
-4. **On the laptop**, run `rclone config` and create the same `gdrive` remote. `pull_results.sh` uses it in step 9.
+
+The laptop needs rclone only for `rclone authorize` in item 1. Getting results onto the laptop uses SSH (step 8), not Drive.
 
 **Alternative: log in through an SSH tunnel.** Don't run `rclone authorize` on the Jetson by itself: its `http://127.0.0.1:53682/…` link points at the Jetson, so your laptop's browser can't open it. Forward the port instead:
 1. Reconnect from the laptop with `ssh -L 53682:127.0.0.1:53682 <user>@<jetson-ip>`.
 2. On the Jetson, run `rclone config`, either a host install (`sudo apt install rclone`) or the docker command above. Give the same answers, but say `y` to "use web browser / auto config".
 3. Open the printed `http://127.0.0.1:53682/auth?…` link in your laptop's browser and log in. The tunnel carries the reply back to the Jetson.
 
-To skip Drive entirely, put `UPLOAD=0` in front of `bash run.sh` and copy the results with `scp` instead (step 8).
+To skip Drive entirely, put `UPLOAD=0` in front of `bash run.sh`. The results still reach the laptop over SSH (step 8).
 
 ## 6. Smoke test (about 5–10 minutes the first time, most of it the Docker build)
 
@@ -215,11 +216,26 @@ With `UPLOAD=1` (the default), the run ends with `Uploaded to gdrive:drone-encod
 | `run.log` | the full console log |
 | `tegrastats.log` | power, temperature and clocks for the whole run |
 
-If the upload failed, the results are still on the Jetson. Retry with `bash upload.sh results/<host>_<stamp>`, or copy them to the laptop with `scp` as below.
+If the upload failed, the results are still on the Jetson. Retry with `bash upload.sh results/<host>_<stamp>`. The SSH copy below doesn't depend on the upload.
 
-### Copy results to the laptop with scp
+### Copy results to the laptop: `pull_results.sh` (recommended)
 
-Run these **on the laptop**, from the repo root (`SocialDivine/`). They put the run straight into `analysis/data/`, where `analyze.py` looks.
+On the laptop, pass the Jetson's SSH target, i.e. the same `user@host` you SSH with, Tailscale name included:
+
+```bash
+cd SocialDivine/random-input-profile/analysis
+bash pull_results.sh box@white
+```
+
+It copies every finished run from the Jetson's `~/SocialDivine/random-input-profile/results/` into `analysis/data/<host>_<stamp>/` using scp.
+- Runs already copied are skipped, so running it again only fetches new runs. Use `FORCE=1 bash pull_results.sh box@white` to copy everything again.
+- A run still in progress is skipped with a note. Pull again once it has finished.
+- The `latest` shortcut is ignored, since it is only a pointer to one of the runs.
+- If the repo isn't at `~/SocialDivine` on the Jetson, give the results path as a second argument: `bash pull_results.sh box@white /path/to/random-input-profile/results`.
+
+### Copy results by hand with scp
+
+These are the same copies as manual commands. Run them **on the laptop**, from the repo root (`SocialDivine/`). They put the run straight into `analysis/data/`, where `analyze.py` looks.
 
 **The latest run.** `results/latest` is only a shortcut to the newest `<host>_<stamp>` folder. Look up the real folder first, so the copy keeps its name: `analyze.py` labels runs by folder name, and copying `latest` itself would create a folder called `latest` that the next copy overwrites.
 
@@ -250,7 +266,7 @@ Smoke runs (`SMOKE=1`) end up in `analysis/data/` like any other run. Delete the
 ```bash
 cd SocialDivine/random-input-profile/analysis
 pip install -r requirements.txt
-bash pull_results.sh                 # Drive -> analysis/data/ (skip if you used scp in step 8)
+bash pull_results.sh box@white       # Jetson -> analysis/data/ over SSH (your user@host)
 python analyze.py                    # -> analysis/out/
 ```
 
