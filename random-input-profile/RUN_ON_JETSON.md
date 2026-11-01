@@ -131,6 +131,11 @@ Results are uploaded with rclone. On the Jetson it runs from its Docker image, s
    It should list your Drive folders.
 4. **On the laptop**, run `rclone config` and create the same `gdrive` remote. `pull_results.sh` uses it in step 9.
 
+**Alternative: log in through an SSH tunnel.** Don't run `rclone authorize` on the Jetson by itself: its `http://127.0.0.1:53682/…` link points at the Jetson, so your laptop's browser can't open it. Forward the port instead:
+1. Reconnect from the laptop with `ssh -L 53682:127.0.0.1:53682 <user>@<jetson-ip>`.
+2. On the Jetson, run `rclone config`, either a host install (`sudo apt install rclone`) or the docker command above. Give the same answers, but say `y` to "use web browser / auto config".
+3. Open the printed `http://127.0.0.1:53682/auth?…` link in your laptop's browser and log in. The tunnel carries the reply back to the Jetson.
+
 To skip Drive entirely, put `UPLOAD=0` in front of `bash run.sh` and copy the results with `scp` instead (step 8).
 
 ## 6. Smoke test (about 5–10 minutes the first time, most of it the Docker build)
