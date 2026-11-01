@@ -41,18 +41,33 @@ If you'd rather not do that, use `DOCKER="sudo docker"` in front of every `bash 
 
 ## 3. Get the code
 
-The repository is private, so the Jetson needs GitHub credentials. Either:
+The repository is private, so the Jetson needs read access to it. Your GitHub password won't work here.
 
-- **HTTPS with a personal access token.** Create a fine-grained token with read access to `SocialDivine` at GitHub → Settings → Developer settings → Personal access tokens. Use it as the password when git asks.
-- **SSH.** Add the Jetson's key (`ssh-keygen -t ed25519`, then `cat ~/.ssh/id_ed25519.pub`) to GitHub → Settings → SSH keys. Use `git@github.com:ManjotSingh08x/SocialDivine.git` as the URL instead.
+**Recommended: a read-only deploy key.** It covers only this repo and can't push, so it's safe on a shared Jetson.
 
-First time, clone only this branch:
+1. On the Jetson, create a key and print it:
+   ```bash
+   ssh-keygen -t ed25519 -C "jetson-$(hostname)" -f ~/.ssh/id_ed25519 -N ""
+   cat ~/.ssh/id_ed25519.pub
+   ```
+2. On GitHub, open the `SocialDivine` repo → Settings → Deploy keys → Add deploy key. Paste the key and leave "Allow write access" **unticked**.
+3. Clone only this branch. Type `yes` at the host-fingerprint prompt the first time.
+   ```bash
+   cd ~
+   git clone --branch drone-encoder-profiling --single-branch git@github.com:ManjotSingh08x/SocialDivine.git
+   cd ~/SocialDivine/random-input-profile
+   ```
 
+**Alternative: HTTPS with a fine-grained personal access token.** Create it at GitHub → Settings → Developer settings → Fine-grained tokens, with these settings:
+- Resource owner: `ManjotSingh08x`
+- Repository access: *Only select repositories* → `SocialDivine`
+- Repository permissions → **Contents: Read-only**
+
+Then clone, entering your username and pasting the token as the password:
 ```bash
-cd ~
 git clone --branch drone-encoder-profiling --single-branch https://github.com/ManjotSingh08x/SocialDivine.git
-cd ~/SocialDivine/random-input-profile
 ```
+If this gives `403 … Write access to repository not granted`, the token was accepted but can't read this repo. Recreate it with the settings above.
 
 If the repo is already cloned on the Jetson, fetch and switch to the branch:
 
@@ -225,6 +240,9 @@ Open the files in `analysis/out/`:
 
 | Message | Fix |
 |---|---|
+| `git clone`: `403 … Write access to repository not granted` | The token can't read this repo. Use a deploy key, or a token with the step 3 settings |
+| `git clone`: `Remote branch drone-encoder-profiling not found` | The branch hasn't been pushed yet; run step 0 on the laptop |
+| `git clone`: `Permission denied (publickey)` | The deploy key wasn't added to the repo, or a different key is in use. Check with `ssh -T git@github.com` |
 | `power mode is '…', not 15W (the switch may need a reboot)` | `sudo reboot`, SSH back in, run again. The mode persists across reboots |
 | `clocks are locked … run 'sudo jetson_clocks --restore'` | Run `sudo jetson_clocks --restore` (or reboot), then run again |
 | `docker: permission denied` | Step 2: add yourself to the docker group, or use `DOCKER="sudo docker"` |
