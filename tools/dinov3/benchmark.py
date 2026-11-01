@@ -211,7 +211,7 @@ def main():
         parser.error("Choose a new empty --output directory for each run.")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA unavailable: fix PyTorch/drivers or explicitly use --device cpu.")
-    device = torch.device(args.device)
+    device = torch.device("cuda:0" if args.device == "cuda" else "cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
     precision = args.precision
