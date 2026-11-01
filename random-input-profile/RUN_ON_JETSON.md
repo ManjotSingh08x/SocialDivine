@@ -215,18 +215,42 @@ With `UPLOAD=1` (the default), the run ends with `Uploaded to gdrive:drone-encod
 | `run.log` | the full console log |
 | `tegrastats.log` | power, temperature and clocks for the whole run |
 
-If the upload failed, the results are still on the Jetson. Retry with `bash upload.sh results/<host>_<stamp>`, or copy them from the laptop:
+If the upload failed, the results are still on the Jetson. Retry with `bash upload.sh results/<host>_<stamp>`, or copy them to the laptop with `scp` as below.
+
+### Copy results to the laptop with scp
+
+Run these **on the laptop**, from the repo root (`SocialDivine/`). They put the run straight into `analysis/data/`, where `analyze.py` looks.
+
+**The latest run.** `results/latest` is only a shortcut to the newest `<host>_<stamp>` folder. Look up the real folder first, so the copy keeps its name: `analyze.py` labels runs by folder name, and copying `latest` itself would create a folder called `latest` that the next copy overwrites.
 
 ```bash
-scp -r <user>@<jetson-ip>:~/SocialDivine/random-input-profile/results/<host>_<stamp> ./
+JETSON=<user>@<jetson-ip>                                  # e.g. box@192.168.1.50
+RUN=$(ssh "$JETSON" 'readlink -f ~/SocialDivine/random-input-profile/results/latest')
+echo "$RUN"                                                # e.g. /home/box/.../results/white_20261102_005348
+mkdir -p random-input-profile/analysis/data
+scp -r "$JETSON:$RUN" random-input-profile/analysis/data/
 ```
+
+**A specific run:**
+```bash
+scp -r "$JETSON:~/SocialDivine/random-input-profile/results/white_20261102_005348" random-input-profile/analysis/data/
+```
+
+**Every run on the Jetson:**
+```bash
+scp -r "$JETSON:~/SocialDivine/random-input-profile/results/*_*" random-input-profile/analysis/data/
+```
+
+Check what arrived with `ls random-input-profile/analysis/data/`. Each run should be one `<host>_<stamp>` folder containing `results.csv`.
+
+Smoke runs (`SMOKE=1`) end up in `analysis/data/` like any other run. Delete their folders before running `analyze.py` if you don't want them in the summary. You can identify one by `"smoke": "1"` in its `run_meta.json`.
 
 ## 9. Analyse on the laptop
 
 ```bash
 cd SocialDivine/random-input-profile/analysis
 pip install -r requirements.txt
-bash pull_results.sh                 # Drive -> analysis/data/ (or put scp'd folders in analysis/data/)
+bash pull_results.sh                 # Drive -> analysis/data/ (skip if you used scp in step 8)
 python analyze.py                    # -> analysis/out/
 ```
 
