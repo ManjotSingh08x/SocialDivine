@@ -5,6 +5,7 @@ AGENTS.md
 .aider*
 
 data/
+data-reference/
 datasets/
 reference/
 ref_region/
@@ -112,6 +113,7 @@ tmp/
 scratch/
 
 .venv/
+.venv-dinov3/
 venv/
 env/
 .env
