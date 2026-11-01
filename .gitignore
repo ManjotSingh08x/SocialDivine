@@ -97,7 +97,6 @@ tiles/
 weights/
 checkpoints/
 indexes/
-artifacts/
 engines/
 trt_cache/
 runs/
