@@ -15,7 +15,7 @@ This folder profiles the candidate encoders, one batch-1 forward pass at a time,
 | Key | Model | Native input |
 |---|---|---|
 | `dinov2_s14_reg` / `_b14_reg` / `_l14_reg` | DINOv2 ViT-S/B/L/14 with registers | 224×224 |
-| `dinov3_s16` / `_splus16` / `_b16` | DINOv3 ViT-S/S+/B/16 | 224×224 |
+| `dinov3_s16` / `_splus16` / `_b16` / `_l16` | DINOv3 ViT-S/S+/B/L/16 | 224×224 |
 | `convnext_t` / `_s` / `_b` / `_l` | DINOv3 ConvNeXt T/S/B/L | 224×224 |
 
 Every model also runs at each size in `INPUT_SIZES`, which defaults to `native 336x336`. 336×336 is the query crop the geoloc pipeline uses (ADR-010). It has 2.25× the pixels of 224×224, and attention cost grows faster than that, so judge models against the time budget using the 336 numbers. ViT sizes must be divisible by the patch size: 14 for DINOv2, 16 for DINOv3.
@@ -107,7 +107,7 @@ bash pull_results.sh box@white   # Jetson -> analysis/data/ over SSH (your user@
 python analyze.py                # -> analysis/out/
 ```
 
-`pull_results.sh <user@host> [remote_results_dir]` copies every finished run from the Jetson with scp. It skips runs already in `analysis/data/` (`FORCE=1` re-copies them) and runs still in progress. The remote directory defaults to `~/SocialDivine/random-input-profile/results`.
+`pull_results.sh user@host` copies every finished run from the Jetson with scp. Add `latest` to copy only the newest run, or a path to copy one run or a different results folder. It skips runs already in `analysis/data/` (`FORCE=1` re-copies them) and runs still in progress. The remote directory defaults to `~/SocialDivine/random-input-profile/results`.
 
 It writes these to `analysis/out/`:
 
