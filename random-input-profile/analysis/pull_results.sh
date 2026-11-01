@@ -1,28 +1,48 @@
 #!/usr/bin/env bash
 # Copy benchmark runs from the Jetson into analysis/data/ over SSH (run on the laptop).
-# Usage: bash pull_results.sh <user@host> [remote_results_dir]
-#   user@host           anything ssh accepts, e.g. box@white (Tailscale) or box@192.168.1.50
-#   remote_results_dir  default: ~/SocialDivine/random-input-profile/results
+# Usage:
+#   bash pull_results.sh user@host                  every finished run
+#   bash pull_results.sh user@host latest           only the newest run
+#   bash pull_results.sh user@host <path>           a results folder, or one run folder
+# user@host is anything ssh accepts (e.g. box@white.goose-salary.ts.net over Tailscale).
+# The default results folder is ~/SocialDivine/random-input-profile/results on the Jetson.
 # Finished runs already in analysis/data/ are skipped (FORCE=1 re-copies them); runs still
 # in progress on the Jetson are skipped with a note.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-HOST=${1:?usage: bash pull_results.sh <user@host> [remote_results_dir]}
-REMOTE_DIR=${2:-"~/SocialDivine/random-input-profile/results"}
+USAGE="usage: bash pull_results.sh user@host [latest | remote_path]   (no square brackets)"
+HOST=${1:?$USAGE}
+# shellcheck disable=SC2088  # literal ~ on purpose: expanded on the Jetson, not here
+DEFAULT_DIR="~/SocialDivine/random-input-profile/results"
+case "${2:-}" in
+  "") REMOTE_DIR=$DEFAULT_DIR ;;
+  latest) REMOTE_DIR="$DEFAULT_DIR/latest" ;;
+  *) REMOTE_DIR=$2 ;;
+esac
 DATA="$HERE/data"
 mkdir -p "$DATA"
 
-# One ssh call: resolve the absolute results path and list run folders with their state.
-# Remote dir is expanded by the remote shell, so ~ means the Jetson user's home.
+# One ssh call. The path is expanded by the remote shell (~ = the Jetson user's home) and
+# symlinks are resolved (cd -P), so 'latest' maps to its real <host>_<stamp> folder.
+# Prints the absolute results folder, then one "<run> done|running" line per run.
 # shellcheck disable=SC2029
-LISTING=$(ssh "$HOST" "cd $REMOTE_DIR 2>/dev/null || { echo 'NO_DIR'; exit 0; }
-  pwd
-  for d in *_*/; do
-    d=\${d%/}
-    [ -d \"\$d\" ] && [ ! -L \"\$d\" ] || continue
-    [ -f \"\$d/exit_code\" ] && echo \"\$d done\" || echo \"\$d running\"
-  done")
-[ "$LISTING" != "NO_DIR" ] || { echo "No results directory at $HOST:$REMOTE_DIR" >&2; exit 1; }
+LISTING=$(ssh "$HOST" "cd -P $REMOTE_DIR 2>/dev/null || { echo 'NO_DIR'; exit 0; }
+  state() { [ -f \"\$1/exit_code\" ] && echo \"\$1 done\" || echo \"\$1 running\"; }
+  if [ -f exit_code ] || [ -f results.csv ] || [ -f worker.pid ]; then
+    run=\$(basename \"\$PWD\"); cd ..; pwd; state \"\$run\"
+  else
+    pwd
+    for d in *_*/; do
+      d=\${d%/}
+      [ -d \"\$d\" ] && [ ! -L \"\$d\" ] || continue
+      state \"\$d\"
+    done
+  fi")
+if [ "$LISTING" = "NO_DIR" ]; then
+  echo "No such folder on the Jetson: $HOST:$REMOTE_DIR" >&2
+  [[ $REMOTE_DIR == *[\[\]]* ]] && echo "Drop the square brackets; they only mark the argument as optional." >&2
+  exit 1
+fi
 ABS_DIR=$(head -n1 <<< "$LISTING")
 
 copied=0 skipped=0 running=0
@@ -32,7 +52,7 @@ while read -r run state; do
     echo "skip  $run (still running on the Jetson)"; running=$((running + 1)); continue
   fi
   if [ -f "$DATA/$run/exit_code" ] && [ "${FORCE:-0}" != "1" ]; then
-    skipped=$((skipped + 1)); continue
+    echo "have  $run (already copied; FORCE=1 to re-copy)"; skipped=$((skipped + 1)); continue
   fi
   echo "copy  $run"
   rm -rf "${DATA:?}/$run"

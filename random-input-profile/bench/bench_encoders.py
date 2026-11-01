@@ -35,6 +35,7 @@ MODELS = {
     "dinov3_s16": ("dinov3", "dinov3_vits16", 224, 224),
     "dinov3_splus16": ("dinov3", "dinov3_vits16plus", 224, 224),
     "dinov3_b16": ("dinov3", "dinov3_vitb16", 224, 224),
+    "dinov3_l16": ("dinov3", "dinov3_vitl16", 224, 224),
     "convnext_t": ("dinov3", "dinov3_convnext_tiny", 224, 224),
     "convnext_s": ("dinov3", "dinov3_convnext_small", 224, 224),
     "convnext_b": ("dinov3", "dinov3_convnext_base", 224, 224),

@@ -81,6 +81,17 @@ cd random-input-profile
 
 Later, to pick up new changes: `cd ~/SocialDivine && git pull && cd random-input-profile`.
 
+**If `git pull` asks for your username and token every time,** the clone uses HTTPS. Switch it to SSH with the deploy key from above (create and add the key first if you haven't):
+
+```bash
+cd ~/SocialDivine
+git remote set-url origin git@github.com:ManjotSingh08x/SocialDivine.git
+ssh -T git@github.com        # expect "Hi ManjotSingh08x/SocialDivine! You've successfully authenticated"
+git pull                     # no prompt from now on
+```
+
+To keep HTTPS instead, `git config --global credential.helper 'cache --timeout=86400'` remembers the token in memory for 24 h. Avoid `credential.helper store` on a shared Jetson: it saves the token in plain text in `~/.git-credentials`.
+
 ## 4. Choose the base image (once)
 
 The container's PyTorch must match the board's L4T release. That's the `REVISION` from step 2.
@@ -175,14 +186,14 @@ When it works, test the upload by itself:
 bash upload.sh results/latest
 ```
 
-## 7. Full run (about 30–40 minutes)
+## 7. Full run (about 35–45 minutes)
 
 ```bash
 cd ~/SocialDivine/random-input-profile
 bash run.sh
 ```
 
-It runs 2 input sizes (224×224 and 336×336) × 10 models × 2 precisions (fp32 and fp16), which is 40 runs. Each run times 100 images for at least 5 s, with a 20 s cooldown between runs. Each header shows `[k/40] … | elapsed | ETA | failed`.
+It runs 2 input sizes (224×224 and 336×336) × 11 models × 2 precisions (fp32 and fp16), which is 44 runs. Each run times 100 images for at least 5 s, with a 20 s cooldown between runs. Each header shows `[k/44] … | elapsed | ETA | failed`.
 
 **You can disconnect now.** Close the terminal, or press Ctrl-C to stop the log view. The run continues in the background. To check on it later:
 
@@ -231,7 +242,8 @@ It copies every finished run from the Jetson's `~/SocialDivine/random-input-prof
 - Runs already copied are skipped, so running it again only fetches new runs. Use `FORCE=1 bash pull_results.sh box@white` to copy everything again.
 - A run still in progress is skipped with a note. Pull again once it has finished.
 - The `latest` shortcut is ignored, since it is only a pointer to one of the runs.
-- If the repo isn't at `~/SocialDivine` on the Jetson, give the results path as a second argument: `bash pull_results.sh box@white /path/to/random-input-profile/results`.
+- Only the newest run: `bash pull_results.sh box@white latest`.
+- One specific run, or a results folder somewhere other than `~/SocialDivine/random-input-profile/results`: give its path as the second argument, e.g. `bash pull_results.sh box@white '~/SocialDivine/random-input-profile/results/white_20261102_005348'`. Quote paths that start with `~` so the Jetson expands them, not your laptop. Don't type the square brackets from the usage line.
 
 ### Copy results by hand with scp
 
