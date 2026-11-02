@@ -8,7 +8,9 @@ Usage: python analyze.py [data_dir] [out_dir] [--all] [--e2e START:END ...]
   --e2e     pairs of mark names timed per item for end-to-end latency
             (default: query_sent:result_received)
 
-Writes summary.csv (one row per label x component), per_repeat.csv, per_item.csv, flags.csv.
+Writes summary.csv (one row per label x component), per_repeat.csv, per_item.csv, flags.csv,
+and charts in out_dir/plots/ (see plots.py; --no-plots to skip). Encoder sweeps (components named
+<model>.<precision>.<hw>) also get encoder_summary.csv and per-encoder charts.
 """
 import argparse
 import json
@@ -133,15 +135,17 @@ def analyse_run(run_dir, e2e_pairs):
         })
     for a, b in e2e_pairs:
         marks = ev[ev["kind"] == "mark"]
-        sent = marks[marks["component"] == a].drop_duplicates(["repeat", "item"]).set_index(["repeat", "item"])["t_ns"]
-        got = marks[marks["component"] == b].drop_duplicates(["repeat", "item"]).set_index(["repeat", "item"])["t_ns"]
+        # keyed by pid too: separate processes (e.g. one per encoder configuration) reuse item numbers
+        key_cols = ["repeat", "pid", "item"]
+        sent = marks[marks["component"] == a].drop_duplicates(key_cols).set_index(key_cols)["t_ns"]
+        got = marks[marks["component"] == b].drop_duplicates(key_cols).set_index(key_cols)["t_ns"]
         for key, t1 in got.items():
             if key in sent.index:
                 t0 = sent[key]
                 power = window_mean(sys_s, "power_in_mw", t0, t1)
                 lat = (t1 - t0) / 1e6
                 items.append({"run": run_dir.name, "label": label, "repeat": key[0],
-                              "component": f"end_to_end:{a}->{b}", "item": key[1], "pid": np.nan,
+                              "component": f"end_to_end:{a}->{b}", "item": key[2], "pid": np.nan,
                               "t_start_ns": t0, "t_end_ns": t1, "failed": False, "latency_ms": lat,
                               "gpu_util_pct": window_mean(sys_s, "gpu_load_pct", t0, t1), "power_in_mw": power,
                               "energy_mj": power * lat / 1000 if not np.isnan(power) else np.nan})
@@ -287,6 +291,7 @@ def main():
     p.add_argument("out_dir", nargs="?", default=str(HERE / "out"))
     p.add_argument("--all", action="store_true", help="analyse every run under analysis/data")
     p.add_argument("--e2e", action="append", default=None, metavar="START:END")
+    p.add_argument("--no-plots", action="store_true", help="skip the charts")
     args = p.parse_args()
     pairs = [tuple(x.split(":", 1)) for x in (args.e2e or ["query_sent:result_received"])]
     if args.data_dir is None:
@@ -332,6 +337,10 @@ def main():
         print("\nmonitor footprint:")
         print(pd.DataFrame(daemons).to_string(index=False))
     print(f"\n-> {out}/summary.csv, per_repeat.csv, per_item.csv, flags.csv, daemon.csv")
+    if not args.no_plots:
+        import plots  # matplotlib only needed for charts
+        names = plots.make_all(summary, run_dirs, out / "plots")
+        print(f"-> {out}/plots/: {', '.join(names)}")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,13 @@ How we develop and test on our own hardware. For the organizers' evaluation envi
 
 ## Workflow
 
-1. Develop and test on the laptop, using a Python 3.10 environment, the same Python version as the evaluation stack.
+1. Develop and test on the laptop, in the repo's single Python 3.10 venv (the evaluation stack's version). Set it up once from the repo root:
+   ```bash
+   uv venv --python 3.10 .venv
+   uv pip install -r requirements.txt   # all tools' laptop-side requirements + pytest
+   source .venv/bin/activate
+   ```
+   When a tool's `analysis/requirements.txt` changes, re-run the `uv pip install` line. `.venv/` is git-ignored.
 2. Push to the private GitHub repo `ManjotSingh08x/SocialDivine`.
 3. On the Jetson, run `git pull`. The clone uses a read-only SSH deploy key, so no token prompts.
 4. Run the tool on the Jetson. Its `run.sh` / `run_eval.sh` can run in the background, and `--attach` reconnects after an SSH drop.

@@ -187,3 +187,32 @@ def test_runner_and_analysis(tmp_path, sock_path):
     assert enc["startup_s_n"] == 2 and enc["load_sum_mb_median"] > 20
     per_repeat = pd.read_csv(out / "per_repeat.csv")
     assert sorted(per_repeat[per_repeat["component"] == "encoder"]["repeat"].astype(str)) == ["1", "2"]
+    plots = {p.name for p in (out / "plots").glob("*.png")}
+    assert {"latency_t.png", "load_memory_t.png", "startup_t.png"} <= plots
+    assert any(p.startswith("timeline_") for p in plots)
+
+
+def test_encoder_sweep_charts(daemon, tmp_path):
+    pytest.importorskip("matplotlib")
+    pd = pytest.importorskip("pandas")
+    # Stand-in for encoder_pipeline.py: one process per configuration, named <model>.<precision>.<hw>.
+    code = (
+        "import sys, time, pipemon as pm\n"
+        "name, ms = sys.argv[1], float(sys.argv[2])\n"
+        "pm.loading(name); buf = bytearray(8 << 20); buf[::4096] = b'1' * 2048; pm.ready(name)\n"
+        "for q in range(4):\n"
+        "    with pm.span(name, item=q):\n"
+        "        time.sleep(ms / 1000)\n"
+    )
+    env = {**daemon.env(), "PYTHONPATH": str(ROOT / "python")}
+    for name, ms in [("modela.fp32.224", 20), ("modela.fp16.224", 10), ("modelb.fp32.224", 30),
+                     ("modela.fp16.336", 15)]:
+        subprocess.run([sys.executable, "-c", code, name, str(ms)], env=env, check=True)
+    daemon.stop()
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, str(ROOT / "analysis" / "analyze.py"), str(daemon.out), str(out)],
+                   check=True, capture_output=True)
+    enc = pd.read_csv(out / "plots" / "encoder_summary.csv")
+    assert set(enc["model"]) == {"modela", "modelb"} and set(enc["hw"]) == {224, 336}
+    plots = {p.name for p in (out / "plots").glob("*.png")}
+    assert {"encoder_latency.png", "encoder_memory.png", "encoder_startup.png", "encoder_latency_vs_memory.png"} <= plots
