@@ -277,7 +277,7 @@ Smoke runs (`SMOKE=1`) end up in `analysis/data/` like any other run. Delete the
 
 ```bash
 cd SocialDivine/random-input-profile/analysis
-pip install -r requirements.txt
+source ~/Files/Code/InterIIT/SocialDivine/.venv/bin/activate   # the repo's single venv (setup: docs/dev_setup.md)
 bash pull_results.sh box@white       # Jetson -> analysis/data/ over SSH (your user@host)
 python analyze.py                    # -> analysis/out/
 ```

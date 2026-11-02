@@ -99,6 +99,28 @@ column -s, -t < results/latest/events.csv | grep -E "load_start|ready|span_end" 
 - **`nvmap_kb` on the `ready` row should be non-zero:** the model and CUDA context allocated on the GPU. If it's empty or 0, nvmap isn't readable or parsed; send me the step 3 output.
 - **Compare `rss_kb` and `nvmap_kb` at `ready`.** If `rss_kb` jumped by roughly the same amount as `nvmap_kb`, GPU memory is also counted in RSS, so the `_sum` columns double-count. Tell me, and the analysis will use the larger of the two instead of their sum.
 
+## 5b. All candidate encoders (the full sweep)
+
+This runs every candidate (DINOv2 S/B/L, DINOv3 S/S+/B/L, ConvNeXt T/S/B/L) in fp32 and fp16 at 224×224 and 336×336: 44 configurations. Each configuration gets its own fresh container, which loads the model, then times 100 queries. The whole sweep repeats `-n` times, giving median and p99 over the repeats.
+
+Quick check first, about a minute:
+```bash
+IMG=random-input-profile:7764ea0-6876159
+MODELS=dinov3_s16 SIZES=224 QUERIES=10 bash run_eval.sh -n 1 --label sweep_smoke --image "$IMG" -- bash examples/encoder_sweep.sh "$IMG"
+```
+
+Full sweep:
+```bash
+bash run_eval.sh -n 3 --label encoder_sweep --image "$IMG" -- bash examples/encoder_sweep.sh "$IMG"
+```
+
+- **Time:** expect very roughly 30–60 minutes per repeat, dominated by model loading and the large fp32 models at 336. That is my estimate, not a measurement; `-n 1` first tells you the real time.
+- **Disconnecting:** you can disconnect; `bash run_eval.sh --attach` shows the log again, with a `--- [k/44] model.precision.size` line per configuration.
+- **Failures:** a configuration that fails, e.g. out of memory, is logged as `FAILED`, recorded with a `config_failed` mark, and skipped. The sweep continues.
+- **Narrowing the sweep:** put `MODELS=…`, `PRECISIONS=…`, `SIZES=…`, `QUERIES=…` or `CONFIG_COOLDOWN_S=…` in front of the command.
+
+Then analyse on the laptop (step 8). Because components are named `model.precision.size`, the analysis adds the encoder charts and `plots/encoder_summary.csv`.
+
 ## 6. Your own pipeline
 
 1. Copy `python/pipemon.py` into your image, or mount it as in step 5. Add `pm.register`/`loading`/`ready`/`span` calls (see the README) around each component, plus `pm.mark("query_sent"/"result_received", item=…)` in the eval script for end-to-end latency.
@@ -126,7 +148,7 @@ Don't start a second run while one is active: two runs would share the GPU, and 
 
 ```bash
 cd ~/Files/Code/InterIIT/SocialDivine/pipemon/analysis
-pip install -r requirements.txt
+source ~/Files/Code/InterIIT/SocialDivine/.venv/bin/activate   # the repo's single venv (setup: docs/dev_setup.md)
 bash pull_results.sh box@white.goose-salary.ts.net          # every finished run -> analysis/data/
 bash pull_results.sh box@white.goose-salary.ts.net latest   # or only the newest
 python analyze.py                                           # the latest run -> analysis/out/
@@ -143,6 +165,20 @@ It prints a summary table and writes these to `analysis/out/`:
 | `per_repeat.csv`, `per_item.csv` | the values behind those statistics |
 | `flags.csv` | anything to distrust: not 15 W, throttling, failed repeats or spans, unmatched spans, overlapping components in one process, malformed messages |
 | `daemon.csv` | the monitor's own CPU time and memory per run |
+| `plots/` | charts (below) |
+
+Charts in `analysis/out/plots/` (skip them with `--no-plots`):
+
+| Chart | Shows |
+|---|---|
+| `timeline_<run>.png` | the latest analysed run's last repeat: a row per component (grey = loading, blue = processing an item) above memory (RAM and GPU), GPU load and module power on the same time axis |
+| `latency_<label>.png` | per-component latency: bar = median, whisker = p99 |
+| `load_memory_<label>.png` | memory each component adds while loading, RAM + GPU stacked |
+| `startup_<label>.png` | seconds from process start to `ready` and to the first result |
+| `encoder_latency.png` | encoder sweeps: latency per model, fp32 vs fp16, one panel per input size |
+| `encoder_memory.png`, `encoder_startup.png`, `encoder_energy.png`, `encoder_gpu_util.png` | the same layout for peak memory, time to first result, energy per image and GPU load |
+| `encoder_latency_vs_memory.png` | latency vs peak memory per model (log scales, Pareto front labelled) |
+| `encoder_summary.csv` | the encoder rows of `summary.csv` with `model`, `precision` and `hw` columns |
 
 Smoke and fake runs end up in `analysis/data/` too. Delete their folders, or filter on the `label` column, before comparing real components.
 

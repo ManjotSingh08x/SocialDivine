@@ -9,6 +9,9 @@ that is real startup cost a standalone encoder pays. In a single process with se
 components, it is attributed to whichever component loads first.
 
     python3 encoder_pipeline.py --model dinov3_s16 --hw 224 --precision fp16 --queries 50
+
+The pipemon component is named <model>.<precision>.<hw> (e.g. dinov3_s16.fp16.224), so a sweep
+over configurations gives one row per configuration and analyze.py draws the encoder charts.
 """
 import argparse
 import importlib
@@ -42,11 +45,12 @@ def main():
     p.add_argument("--queries", type=int, default=50)
     p.add_argument("--warmup", type=int, default=3, help="forward passes during loading, before ready")
     p.add_argument("--models-dir", default=os.environ.get("MODELS_DIR", "/opt/models"))
+    p.add_argument("--component", default="", help="pipemon component name (default <model>.<precision>.<hw>)")
     args = p.parse_args()
 
     repo, entry = MODELS[args.model]
     repo_dir = os.path.join(args.models_dir, repo)
-    name = "encoder"
+    name = args.component or f"{args.model}.{args.precision}.{args.hw}"
     pm.register(name, paths=[repo_dir])
     pm.loading(name)
     import torch  # inside the load phase on purpose (see module docstring)

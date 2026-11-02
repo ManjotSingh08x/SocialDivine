@@ -70,6 +70,18 @@ What `run_eval.sh` does:
 
 `--no-checks` is a laptop dry run: no Jetson checks, no sudo, and the socket goes under `$XDG_RUNTIME_DIR`.
 
+## Charts (laptop)
+
+`analysis/analyze.py` writes charts to `analysis/out/plots/` (`--no-plots` skips them):
+- **For any pipeline:**
+  - a **timeline** of the last repeat: a Gantt row per component (loading, then each processed item) above memory, GPU load and power
+  - per-component **latency** (median with a p99 whisker)
+  - **load footprint** (RAM + GPU)
+  - **startup** (ready, and first result)
+- **For an encoder sweep** (component names of the form `<model>.<precision>.<hw>`): per-model charts for latency, peak memory, time to first result, energy and GPU load, one panel per input size with fp32 and fp16 side by side. Also a latency-vs-memory scatter with the Pareto front labelled, and `encoder_summary.csv`.
+
+Run `examples/encoder_sweep.sh` under `run_eval.sh` to sweep all candidate encoders (`RUN_ON_JETSON.md`, step 5b).
+
 ## Output files (`results/<host>_<stamp>/`)
 
 | File | Contents |
@@ -110,7 +122,7 @@ The daemon is single-threaded: it waits on the socket and its timers, and re-rea
 ## Tests (laptop)
 
 ```bash
-pip install pytest pandas
+source .venv/bin/activate      # from the repo root; the single venv (setup: docs/dev_setup.md)
 pytest pipemon/tests
 ```
 
