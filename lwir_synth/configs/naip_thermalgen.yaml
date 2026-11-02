@@ -12,8 +12,7 @@ naip:
   min_coverage: 0.99         # fraction of the AOI a year's tiles must cover to be "full"
   eo_gsd_m: 0.6              # stored EO grid; finer NAIP (0.3 m) is area-averaged down
   chunk_px: 2048             # write window; memory ~ 4 * chunk_px^2 bytes
-  download_items: true       # download source COGs (~0.2-0.5 GB each) before warping; faster
-  keep_downloads: false      # delete them after the AOI mosaic is written
+  keep_downloads: false      # source COGs (~0.2-0.5 GB each) are downloaded, then deleted
 
 # 10 x 10 km AOIs. Chosen for dry/sub-tropical mixed land cover (fields, scrub, suburbs,
 # highways, water) as rough analogues of the dev region; edit freely.

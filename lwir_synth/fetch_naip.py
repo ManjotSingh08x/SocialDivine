@@ -9,6 +9,7 @@ Business Center / USGS); declare it in LICENSES.md.
 """
 
 import argparse
+import calendar
 import json
 import time
 import urllib.request
@@ -92,25 +93,44 @@ def choose_year(cfg, items, grid):
     raise RuntimeError(f"no NAIP year reaches min_coverage; years {sorted(by_year)}")
 
 
-def sas_token(cfg):
-    with urllib.request.urlopen(cfg["naip"]["token_url"], timeout=60) as r:
-        return json.load(r)["token"]
+class SasToken:
+    """Planetary Computer SAS token; they expire ~15 min after issue, so refresh before use."""
+
+    def __init__(self, url, margin_s=180):
+        self.url, self.margin_s, self.token, self.expiry = url, margin_s, None, 0.0
+
+    def get(self, force=False):
+        if force or self.token is None or time.time() > self.expiry - self.margin_s:
+            with urllib.request.urlopen(self.url, timeout=60) as r:
+                d = json.load(r)
+            self.token = d["token"]
+            exp = d.get("msft:expiry")
+            self.expiry = (time.time() + 600 if exp is None else
+                           calendar.timegm(time.strptime(exp[:19], "%Y-%m-%dT%H:%M:%S")))
+        return self.token
 
 
-def download(url, dest, tries=4):
-    """Stream a file to disk in 8 MB pieces (bounded memory); resumes nothing, retries whole file."""
+def download(href, token, dest, tries=4):
+    """Stream a file to disk in 8 MB pieces (bounded memory), signing each attempt afresh.
+
+    A SAS token is checked when the request starts, so a download that outlives the token
+    still completes; a 403 forces a token refresh before the retry.
+    """
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
+    force = False
     for k in range(tries):
         try:
+            url = href + "?" + token.get(force=force)
             with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:
                 while block := r.read(8 << 20):
                     f.write(block)
             part.replace(dest)
             return dest
-        except OSError:
+        except OSError as e:
+            force = getattr(e, "code", None) == 403
             if k == tries - 1:
                 raise
             time.sleep(2 ** k)
@@ -147,18 +167,16 @@ def fetch_aoi(cfg, aoi, overwrite=False):
     year, items, cov = choose_year(cfg, items, grid)
     print(f"[{aoi['id']}] EPSG:{grid.epsg} {grid.width}x{grid.height} px @ {grid.gsd_m} m, "
           f"NAIP {year}: {len(items)} items, coverage {cov:.3f}")
-    token = sas_token(cfg)
+    token = SasToken(cfg["naip"]["token_url"])
     boxes = [(it, item_utm_bounds(it, grid)) for it in items]
     cache = Path(cfg["output_root"]) / "naip" / "_download_cache"
     sources = {}
-    for it, _ in boxes:
+    for i, (it, _) in enumerate(boxes, 1):
+        # Whole-file download: much faster than remote range reads, and immune to token expiry
+        # during the (long) warp.
         href = it["assets"]["image"]["href"]
-        if cfg["naip"].get("download_items", True):
-            # Whole-file download is much faster than many remote range reads during warping.
-            print(f"[{aoi['id']}] downloading {href.rsplit('/', 1)[-1]}", flush=True)
-            sources[it["id"]] = str(download(href + "?" + token, cache / href.rsplit("/", 1)[-1]))
-        else:
-            sources[it["id"]] = href + "?" + token
+        print(f"[{aoi['id']}] downloading {i}/{len(boxes)} {href.rsplit('/', 1)[-1]}", flush=True)
+        sources[it["id"]] = str(download(href, token, cache / href.rsplit("/", 1)[-1]))
 
     profile = dict(driver="GTiff", width=grid.width, height=grid.height, count=4, dtype="uint8",
                    crs=f"EPSG:{grid.epsg}", transform=grid.transform, nodata=0, tiled=True,
@@ -209,7 +227,7 @@ def fetch_aoi(cfg, aoi, overwrite=False):
             vrt.close()
             src.close()
     tmp.replace(out)
-    if cfg["naip"].get("download_items", True) and not cfg["naip"].get("keep_downloads", False):
+    if not cfg["naip"].get("keep_downloads", False):
         for path in sources.values():
             Path(path).unlink(missing_ok=True)
     meta = dict(aoi=aoi, epsg=grid.epsg, bounds=grid.bounds, gsd_m=grid.gsd_m, naip_year=year,
