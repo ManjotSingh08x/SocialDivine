@@ -16,11 +16,15 @@ git push -u origin pipeline-monitor
 ```bash
 ssh box@white.goose-salary.ts.net
 cd ~/SocialDivine
-git fetch origin pipeline-monitor
-git switch pipeline-monitor 2>/dev/null || git switch -c pipeline-monitor --track origin/pipeline-monitor
+git remote set-branches --add origin pipeline-monitor   # needed if the repo was cloned with --single-branch
+git fetch origin
+git branch -r | grep pipeline-monitor                  # must show origin/pipeline-monitor; if not, step 0 wasn't pushed
+git switch pipeline-monitor                            # first time: creates it from origin/pipeline-monitor
 git pull
 cd pipemon
 ```
+
+Always give `git switch` the branch name on its own, as above. `git switch -c pipeline-monitor --track` with nothing after `--track` creates a copy of the branch you're currently on instead. If that happened, run `git switch drone-encoder-profiling && git branch -D pipeline-monitor` and repeat the steps above.
 
 ## 2. Build (once per change, takes a second)
 
