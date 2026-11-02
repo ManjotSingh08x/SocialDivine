@@ -1,0 +1,6 @@
+# Added on top of ThermalGen's env.yml (which provides torch, diffusers, torchdiffeq, timm, ...).
+rasterio>=1.3
+pyproj>=3.6
+PyYAML>=6
+matplotlib>=3.7
+numpy>=1.24

@@ -154,3 +154,25 @@ dataset card licence before redistributing anything derived from it.
   modality and a non-existent shard (both exit 1).
 - Not checked: S2L2A/S2L1C percentile-stretch path and non-optical modalities;
   world-file placement in QGIS.
+
+## 2026-11-02 — NAIP → ThermalGen LWIR map translation (`lwir_synth/`)
+
+Plan steps M1 (NAIP) and M3-B (learned translator), in the §1b "translate the map
+once, render views later" form. See `lwir_synth/README.md` for run instructions.
+
+- `fetch_naip.py`: Planetary Computer STAC + anonymous SAS token (no extra deps);
+  latest NAIP year covering ≥ 99 % of the AOI; chunked warp to a 0.6 m WGS84-UTM
+  4-band GeoTIFF with overviews. Four 10 × 10 km AOIs in the config (Temecula CA,
+  SW Phoenix AZ, Rio Grande TX, east Tampa FL); all have ≥ 0.6 m NAIP in recent years.
+- `translate_thermalgen.py`: wraps `ThermalGenSIT` from ThermalGen's
+  `thermalgen_demo.py` (commit 681f8f9) with configurable ODE sampler, explicit
+  per-AOI shared latent noise, style index (1 = BosonPlus day, 2 = BosonPlus night).
+  512 px crops at 1 m → 256 px model input (ThermalGen STGL training scale, ~1 m/px
+  maps per arXiv 2306.02994), stride 256, Hann overlap-add in a rolling strip buffer
+  (bounded memory). uint16 GeoTIFF, nodata 0, manifest CSV + metadata JSON.
+- `view_pairs.py`: windowed, overview-backed EO/LWIR viewer (laptop-safe).
+- Checked: `tests/test_lwir_synth.py` (blender exactness and coverage, grids);
+  NAIP fetch on two small AOIs; stub translator end to end; ThermalGen-B-2 on CPU,
+  4 crops per style, 4 Euler steps (wiring only). Visual check: EO and LWIR registered.
+- Not checked: GPU run, XL model, dopri5 timing, cfg > 1, a full 10 km AOI, whether
+  shared noise removes tone drift, output realism vs dev frames (G1/G2).
