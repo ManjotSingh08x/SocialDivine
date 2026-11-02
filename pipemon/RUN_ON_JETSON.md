@@ -125,8 +125,11 @@ cd ~/Files/Code/InterIIT/SocialDivine/pipemon/analysis
 pip install -r requirements.txt
 bash pull_results.sh box@white.goose-salary.ts.net          # every finished run -> analysis/data/
 bash pull_results.sh box@white.goose-salary.ts.net latest   # or only the newest
-python analyze.py                                           # -> analysis/out/
+python analyze.py                                           # the latest run -> analysis/out/
+python analyze.py --all                                     # every run in analysis/data/, compared by label
 ```
+
+`pull_results.sh` keeps `analysis/data/latest` pointing at the newest copied run, so `analyze.py` with no arguments always analyses the latest results. Runs already copied are skipped. A run still in progress on the Jetson is skipped too; pull again when it has finished.
 
 It prints a summary table and writes these to `analysis/out/`:
 

@@ -60,5 +60,12 @@ while read -r run state; do
   copied=$((copied + 1))
 done < <(tail -n +2 <<< "$LISTING")
 
+# analysis/data/latest -> newest copied run (by the <stamp> in <host>_<YYYYmmdd_HHMMSS>), so the
+# analysis can always default to it.
+newest=$(find "$DATA" -mindepth 1 -maxdepth 1 -type d -name '*_*' -printf '%f\n' \
+  | sed -E 's/^(.*)_([0-9]{8}_[0-9]{6})$/\2 \1_\2/' | sort | tail -n1 | cut -d' ' -f2)
+[ -n "$newest" ] && ln -sfn "$newest" "$DATA/latest"
+
 echo "Copied $copied, already present $skipped, still running $running. Runs in $DATA:"
 ls "$DATA"
+[ -n "$newest" ] && echo "latest -> $newest"

@@ -1,8 +1,9 @@
 """Per-component summary of pipemon runs (run on the laptop).
 
-Usage: python analyze.py [data_dir] [out_dir] [--e2e START:END ...]
-  data_dir  folder searched recursively for run folders containing events.csv
-            (default: analysis/data, filled by pull_results.sh)
+Usage: python analyze.py [data_dir] [out_dir] [--all] [--e2e START:END ...]
+  data_dir  a run folder, or a folder searched recursively for run folders containing events.csv
+            (default: analysis/data/latest, the newest run copied by pull_results.sh)
+  --all     analyse every run under analysis/data instead of only the latest
   out_dir   default: analysis/out
   --e2e     pairs of mark names timed per item for end-to-end latency
             (default: query_sent:result_received)
@@ -282,13 +283,17 @@ def summarise(per_item, per_repeat, disk, images):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("data_dir", nargs="?", default=str(HERE / "data"))
+    p.add_argument("data_dir", nargs="?", default=None)
     p.add_argument("out_dir", nargs="?", default=str(HERE / "out"))
+    p.add_argument("--all", action="store_true", help="analyse every run under analysis/data")
     p.add_argument("--e2e", action="append", default=None, metavar="START:END")
     args = p.parse_args()
     pairs = [tuple(x.split(":", 1)) for x in (args.e2e or ["query_sent:result_received"])]
+    if args.data_dir is None:
+        args.data_dir = str(HERE / "data" if args.all else HERE / "data" / "latest")
 
-    run_dirs = sorted({f.parent for f in Path(args.data_dir).rglob("events.csv")})
+    # resolve() so the 'latest' link and the run it points to are not counted twice
+    run_dirs = sorted({f.parent.resolve() for f in Path(args.data_dir).resolve().rglob("events.csv")})
     if not run_dirs:
         sys.exit(f"no run folders with events.csv under {args.data_dir}; run pull_results.sh first")
     out = Path(args.out_dir)
