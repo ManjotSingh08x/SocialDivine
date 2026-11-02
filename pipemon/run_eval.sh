@@ -16,7 +16,7 @@
 #   --hwm-reset          exact per-span RSS peaks via VmHWM (only for non-nested spans)
 #   --foreground         don't detach
 #   --no-checks          laptop dry run: no Jetson checks, no sudo, socket under $XDG_RUNTIME_DIR
-# Environment: COOLDOWN_S (20), TEMP_START_MAX_C (60), PIPEMON_SOCK (/run/pipemon/pipemon.sock),
+# Environment: COOLDOWN_S (5), TEMP_START_MAX_C (60), PIPEMON_SOCK (/run/pipemon/pipemon.sock),
 #              PIPEMON_RESULTS (results folder, default ./results).
 #
 # A containerised command must mount the socket directory, e.g.
@@ -26,7 +26,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BIN="$HERE/bin/pipemon"
 RESULTS_ROOT=${PIPEMON_RESULTS:-$HERE/results}
 LATEST="$RESULTS_ROOT/latest"
-COOLDOWN_S=${COOLDOWN_S:-20}
+COOLDOWN_S=${COOLDOWN_S:-5}
 TEMP_START_MAX_C=${TEMP_START_MAX_C:-60}
 
 die() { echo "ERROR: $*" >&2; exit 1; }

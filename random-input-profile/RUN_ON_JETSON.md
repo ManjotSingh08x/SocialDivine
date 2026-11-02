@@ -193,7 +193,7 @@ cd ~/SocialDivine/random-input-profile
 bash run.sh
 ```
 
-It runs 2 input sizes (224×224 and 336×336) × 11 models × 2 precisions (fp32 and fp16), which is 44 runs. Each run times 100 images for at least 5 s, with a 20 s cooldown between runs. Each header shows `[k/44] … | elapsed | ETA | failed`.
+It runs 2 input sizes (224×224 and 336×336) × 11 models × 2 precisions (fp32 and fp16), which is 44 runs. Each run times 100 images for at least 5 s, with a 5 s cooldown between runs. Each header shows `[k/44] … | elapsed | ETA | failed`.
 
 **You can disconnect now.** Close the terminal, or press Ctrl-C to stop the log view. The run continues in the background. To check on it later:
 
