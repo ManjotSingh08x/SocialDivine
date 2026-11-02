@@ -84,16 +84,34 @@ class Satellite:
 
 @torch.inference_mode()
 def encode(model, processor, images, size_hw, device, dtype, n_skip):
-    """Return (CLS, mean of patch tokens) as float32 numpy arrays."""
+    """Return (global token, mean of spatial tokens) as float32 numpy arrays.
+
+    ViTs (DINOv2-reg, DINOv3): last_hidden_state is [CLS, registers, patches]; n_skip = 1 + registers.
+    CNNs returning a (B, C, H, W) map: the global token is pooler_output (else the spatial mean).
+    """
     pixels = processor(images=[Image.fromarray(im) for im in images],
                        size={"height": size_hw[0], "width": size_hw[1]}, do_resize=True,
                        do_center_crop=False, return_tensors="pt")["pixel_values"]
-    tokens = model(pixel_values=pixels.to(device, dtype)).last_hidden_state.float()
+    out = model(pixel_values=pixels.to(device, dtype))
+    tokens = out.last_hidden_state.float()
+    if tokens.ndim == 4:
+        spatial = tokens.flatten(2).mean(2)
+        pooled = getattr(out, "pooler_output", None)
+        glob = pooled.float().flatten(1) if pooled is not None else spatial
+        return glob.cpu().numpy(), spatial.cpu().numpy()
     return tokens[:, 0].cpu().numpy(), tokens[:, n_skip:].mean(1).cpu().numpy()
 
 
-def similarity_report(ir, eo):
-    """Cosine matrix (rows IR, cols EO) and retrieval statistics of the true EO patch (the diagonal)."""
+def similarity_report(ir, eo, dist_m, tolerances, ir_mean=None, eo_mean=None):
+    """Cosine matrix (rows IR, cols EO) and retrieval statistics of the true EO patch (the diagonal).
+
+    ir_mean / eo_mean, if given, are subtracted before normalising (per-modality centring). Without it,
+    the IR-EO modality offset dominates and a few EO patches become the nearest neighbour of most queries.
+    dist_m[i, j] is the ground distance between frame centres; since frames overlap, success@K within a
+    tolerance (any of the top K EO patches lies within tol m of the truth) is reported besides exact rank.
+    """
+    if ir_mean is not None:
+        ir, eo = ir - ir_mean, eo - eo_mean
     ir = ir / np.linalg.norm(ir, axis=1, keepdims=True)
     eo = eo / np.linalg.norm(eo, axis=1, keepdims=True)
     sim = ir @ eo.T
@@ -101,14 +119,41 @@ def similarity_report(ir, eo):
     diag = np.diag(sim)
     off = sim[~np.eye(n, dtype=bool)]
     ranks = 1 + (sim > diag[:, None]).sum(1)  # 1 = true EO patch is the most similar
+    nearest = np.bincount(sim.argmax(1), minlength=n)
+    order = np.argsort(-sim, axis=1)
     summary = {
+        "n_candidates": n,
         "matched_mean": float(diag.mean()), "matched_std": float(diag.std()),
         "unmatched_mean": float(off.mean()) if off.size else None,
         "unmatched_std": float(off.std()) if off.size else None,
         "top1": float((ranks == 1).mean()), "top5": float((ranks <= 5).mean()),
+        "top10pct": float((ranks <= max(1, round(0.1 * n))).mean()),
         "mean_rank": float(ranks.mean()), "chance_mean_rank": (n + 1) / 2,
+        "max_queries_sharing_one_nearest_eo": int(nearest.max()),
+        "distinct_nearest_eo": int((nearest > 0).sum()),
     }
+    for tol in tolerances:
+        near = dist_m < tol
+        for k in (1, 5):
+            hit = near[np.arange(n)[:, None], order[:, :k]].any(1)
+            summary[f"success@{k}_within_{tol:g}m"] = float(hit.mean())
+        summary[f"chance_one_candidate_within_{tol:g}m"] = float(near.mean())
     return sim, diag, ranks, summary
+
+
+def heldout_centred_report(ir, eo, dist_m, tolerances):
+    """Two-fold centring: means from even-indexed frames centre odd-indexed ones and vice versa.
+
+    Each fold retrieves among its own n/2 candidates; scalar statistics are averaged over the folds.
+    Avoids estimating the centring means from the frames being evaluated.
+    """
+    folds = [np.arange(len(ir)) % 2 == p for p in (0, 1)]
+    reports = []
+    for fit, test in (folds, folds[::-1]):
+        reports.append(similarity_report(ir[test], eo[test], dist_m[np.ix_(test, test)], tolerances,
+                                         ir[fit].mean(0), eo[fit].mean(0))[3])
+    return {k: (float(np.mean([r[k] for r in reports])) if reports[0][k] is not None else None)
+            for k in reports[0]}
 
 
 def main():
@@ -129,7 +174,8 @@ def main():
                         help="Central crop of the undistorted frame (edges are vignetted / black after undistort).")
     parser.add_argument("--no-undistort", action="store_true")
     parser.add_argument("--size", type=int, nargs=2, default=[256, 320], metavar=("H", "W"),
-                        help="Encoder input size; multiples of 16, ideally same aspect ratio as --crop.")
+                        help="Encoder input size; multiples of the model's patch size (16 DINOv3, 14 DINOv2), "
+                             "ideally the same aspect ratio as --crop.")
     parser.add_argument("--percentiles", type=float, nargs=2, default=[2, 98])
     parser.add_argument("--model", default="artifacts/dinov3/model-sat",
                         help="Local dir or HF id, e.g. facebook/dinov3-vitl16-pretrain-sat493m")
@@ -137,10 +183,10 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--tolerances", type=float, nargs="+", default=[25, 50, 100],
+                        help="Ground distances (m) for success@K: a retrieved EO patch this close counts as correct.")
     parser.add_argument("--output", type=Path, default=Path("artifacts/dinov3/ir-eo-similarity"))
     args = parser.parse_args()
-    if any(s % 16 for s in args.size):
-        parser.error("--size must be multiples of the patch size 16.")
     if args.use_match_offset and args.height_source != "match":
         parser.error("--use-match-offset requires --height-source match.")
 
@@ -177,9 +223,12 @@ def main():
         precision = ("bf16" if torch.cuda.is_bf16_supported() else "fp16") if device.type == "cuda" else "fp32"
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
     processor = AutoImageProcessor.from_pretrained(args.model, local_files_only=args.local_files_only)
-    model = AutoModel.from_pretrained(args.model, torch_dtype=dtype,
+    model = AutoModel.from_pretrained(args.model, dtype=dtype,
                                       local_files_only=args.local_files_only).to(device).eval()
-    n_skip = 1 + getattr(model.config, "num_register_tokens", 0)
+    n_skip = 1 + (getattr(model.config, "num_register_tokens", 0) or 0)
+    patch = getattr(model.config, "patch_size", None)
+    if isinstance(patch, int) and any(s % patch for s in args.size):
+        parser.error(f"--size {args.size} must be multiples of this model's patch size {patch}.")
 
     feats = {"ir_cls": [], "ir_mean": [], "eo_cls": [], "eo_mean": []}
     for start in range(0, len(ir_imgs), args.batch_size):
@@ -192,18 +241,32 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "pairs").mkdir(exist_ok=True)
-    summary = {"model": args.model, "precision": precision, "n": len(info), "crop_wh": crop,
+    summary = {"model": args.model, "model_type": model.config.model_type, "global_token_skip": n_skip,
+               "precision": precision, "n": len(info), "crop_wh": crop,
                "encoder_input_hw": args.size, "height_source": args.height_source,
                "use_match_offset": args.use_match_offset, "undistort": not args.no_undistort,
                "eo_bands": sat.bands, "eo_stretch": sat.stretch, "ir_stretch": "per-frame percentile",
                "percentiles": args.percentiles, "embeddings": {}}
+    E = np.array([rec["E"] for rec in info])
+    N = np.array([rec["N"] for rec in info])
+    dist_m = np.hypot(E[:, None] - E, N[:, None] - N)
     for kind in ("cls", "mean"):
-        sim, diag, ranks, stats = similarity_report(feats[f"ir_{kind}"], feats[f"eo_{kind}"])
+        ir, eo = feats[f"ir_{kind}"], feats[f"eo_{kind}"]
+        sim, diag, ranks, raw = similarity_report(ir, eo, dist_m, args.tolerances)
+        sim_c, diag_c, ranks_c, centred = similarity_report(ir, eo, dist_m, args.tolerances,
+                                                            ir.mean(0), eo.mean(0))
         np.save(args.output / f"similarity_{kind}.npy", sim)
-        summary["embeddings"][kind] = stats
+        np.save(args.output / f"similarity_{kind}_centred.npy", sim_c)
+        summary["embeddings"][kind] = {
+            "raw": raw,
+            "centred_in_sample": centred,  # means from the evaluated frames themselves: optimistic
+            "centred_heldout_2fold": heldout_centred_report(ir, eo, dist_m, args.tolerances) if len(ir) >= 4 else None,
+        }
         for i, rec in enumerate(info):
             rec[f"cos_{kind}"] = float(diag[i])
             rec[f"rank_{kind}"] = int(ranks[i])
+            rec[f"cos_{kind}_centred"] = float(diag_c[i])
+            rec[f"rank_{kind}_centred"] = int(ranks_c[i])
     np.savez(args.output / "embeddings.npz", **feats)
 
     with (args.output / "pairs.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -215,11 +278,17 @@ def main():
         sep = np.full((crop[1], 4, 3), 255, np.uint8)
         Image.fromarray(np.hstack([ir, sep, eo])).save(args.output / "pairs" / rec["filename"])
 
-    for kind, s in summary["embeddings"].items():
-        print(f"[{kind}] matched cos {s['matched_mean']:.3f} +/- {s['matched_std']:.3f} | "
-              f"unmatched {s['unmatched_mean']:.3f} +/- {s['unmatched_std']:.3f} | "
-              f"top1 {s['top1']:.2f} top5 {s['top5']:.2f} | mean rank {s['mean_rank']:.1f} "
-              f"(chance {s['chance_mean_rank']:.1f})")
+    tol = args.tolerances[min(1, len(args.tolerances) - 1)]
+    for kind, variants in summary["embeddings"].items():
+        for variant, s in variants.items():
+            if s is None:
+                continue
+            print(f"[{kind:4s} {variant:21s}] matched cos {s['matched_mean']:.3f} | "
+                  f"unmatched {s['unmatched_mean']:.3f} | top1 {s['top1']:.3f} top5 {s['top5']:.3f} | "
+                  f"mean rank {s['mean_rank']:.1f} / chance {s['chance_mean_rank']:.1f} | "
+                  f"success@1/@5 <{tol:g} m {s[f'success@1_within_{tol:g}m']:.3f}/"
+                  f"{s[f'success@5_within_{tol:g}m']:.3f} | one EO nearest for "
+                  f"{s['max_queries_sharing_one_nearest_eo']:.0f} queries")
     print(f"Wrote {args.output}")
 
 
