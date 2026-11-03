@@ -119,6 +119,8 @@ bash run_eval.sh -n 3 --label encoder_sweep --image "$IMG" -- bash examples/enco
 - **Failures:** a configuration that fails, e.g. out of memory, is logged as `FAILED`, recorded with a `config_failed` mark, and skipped. The sweep continues.
 - **Narrowing the sweep:** put `MODELS=…`, `PRECISIONS=…`, `SIZES=…`, `QUERIES=…` or `CONFIG_COOLDOWN_S=…` in front of the command.
 
+**Checking the GPU is used:** every configuration's log ends with `… on cuda: median … ms`. Without CUDA, `encoder_pipeline.py` refuses to run (`CUDA is not available, refusing to benchmark on the CPU`), and the sweep records that configuration as failed. `flags.csv` also lists any component that reported a non-CUDA device, or whose GPU load stayed below 5 % during its work. The `xFormers is not available` warnings from DINOv2 are harmless: it falls back to PyTorch's built-in attention on the GPU, as in the old benchmark.
+
 Then analyse on the laptop (step 8). Because components are named `model.precision.size`, the analysis adds the encoder charts and `plots/encoder_summary.csv`.
 
 ## 6. Your own pipeline
@@ -193,6 +195,7 @@ Smoke and fake runs end up in `analysis/data/` too. Delete their folders, or fil
 | `daemon failed to start` | Read `results/latest/daemon.log` |
 | `WARNING: the docker run command does not mount /run/pipemon` | Add `-v /run/pipemon:/run/pipemon`; without it the container's events are dropped |
 | Events missing for a container | Check `PIPEMON_SOCK` isn't set to another path inside the container, and that the image's Python can `import pipemon` (`PYTHONPATH`) |
+| `CUDA is not available, refusing to benchmark on the CPU` | The container lacks `--runtime nvidia`, or the image's torch has no CUDA build for this JetPack |
 | `nvmap_kb` empty everywhere | `sudo bin/pipemon probe`; nvmap needs root and debugfs (`sudo mount -t debugfs none /sys/kernel/debug` if `/sys/kernel/debug` is empty) |
 | `disk … error=No_such_file_or_directory` in `flags.csv` | The registered path doesn't exist inside the container, or the process had exited by the time it registered |
 | `--attach` says the worker is not running and left no exit code | The Jetson rebooted or the run was killed; partial results are in `results/latest/` |

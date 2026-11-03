@@ -167,6 +167,18 @@ def analyse_run(run_dir, e2e_pairs):
             if r.t_end_ns > latest_end:
                 latest_end, latest_comp = r.t_end_ns, r.component
 
+    # Wrong device: components that reported a non-CUDA device (encoder_pipeline.py sends this mark),
+    # and components whose GPU load stayed near zero while they worked.
+    for r in ev[(ev["kind"] == "mark") & (ev["component"] == "device")].drop_duplicates("item").itertuples():
+        if parse_extra(r.extra).get("device", "cuda") != "cuda":
+            flag(f"ran on {parse_extra(r.extra).get('device')}, not the GPU", r.item)
+    if not per_item.empty and sys_s["gpu_load_pct"].notna().any():
+        comp_spans = per_item[per_item["pid"].notna() & ~per_item["failed"]]
+        for comp, util in comp_spans.groupby("component")["gpu_util_pct"].median().items():
+            if util < 5:
+                flag(f"GPU load stayed at {util:.1f}% (median) during its spans: expected if it is CPU-only, "
+                     "otherwise check it is not running on the CPU", comp)
+
     # throttling: GPU clock during this run's spans
     if not per_item.empty and sys_s["gpu_freq_mhz"].notna().any():
         mask = np.zeros(len(sys_s), dtype=bool)

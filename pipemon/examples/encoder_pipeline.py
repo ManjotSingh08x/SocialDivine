@@ -46,6 +46,7 @@ def main():
     p.add_argument("--warmup", type=int, default=3, help="forward passes during loading, before ready")
     p.add_argument("--models-dir", default=os.environ.get("MODELS_DIR", "/opt/models"))
     p.add_argument("--component", default="", help="pipemon component name (default <model>.<precision>.<hw>)")
+    p.add_argument("--allow-cpu", action="store_true", help="run on the CPU if CUDA is unavailable (laptop tests)")
     args = p.parse_args()
 
     repo, entry = MODELS[args.model]
@@ -58,6 +59,11 @@ def main():
     sys.path.insert(0, repo_dir)
     model = getattr(importlib.import_module(f"{repo}.hub.backbones"), entry)(pretrained=False)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gpu = torch.cuda.get_device_name() if dev.type == "cuda" else "none"
+    pm.mark("device", item=name, device=dev.type, gpu=gpu)
+    if dev.type != "cuda" and not args.allow_cpu:
+        sys.exit(f"{name}: CUDA is not available, refusing to benchmark on the CPU "
+                 "(container started without --runtime nvidia? pass --allow-cpu for laptop tests)")
     dtype = torch.float16 if args.precision == "fp16" and dev.type == "cuda" else torch.float32
     model = model.to(dev, dtype).eval()
     fwd = getattr(model, "forward_features", model)
