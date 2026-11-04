@@ -1,8 +1,10 @@
 """Laptop side: lossless compression of the whole map vs tile size, and the sampled tile stores for the Jetson.
 
-Cuts the satellite array into square tiles of each size in --tile-m and skips tiles that are
-more than --skip-zero-frac nodata (0 in every band of the variant; edge-tile padding counts as
-nodata). Every kept tile is encoded once per codec (timed), then decoded in memory (timed, warm)
+Cuts the satellite array into square tiles of each size in --tile-m and skips tiles whose zero
+fraction is above --skip-zero-frac (default 10 %). Zero means edge-tile padding (past the scene
+border) or nodata (0 in every band of the variant), so no tile that is mostly padding or nodata
+enters the results. tile_counts.csv lists, per size, the possible (grid) tiles, how many were
+skipped (and how many of those for padding alone) and how many were kept. Every kept tile is encoded once per codec (timed), then decoded in memory (timed, warm)
 and compared with the source, so each row also proves the codec is lossless on this data. Only
 the codec calls are timed, not reading the source or the comparison.
 
@@ -16,8 +18,8 @@ Input: a (bands, H, W) uint16 .npy from extract_bands.py (memmapped) with meta.j
 Variants: b1 = band 1 (stand-in for the 1-band panchromatic product), all6 = all bands,
 band-planar (C, h, w) per tile.
 
-Writes to --out: compress_summary.csv (one row per variant/size/codec), tiles_<variant>.csv.gz
-(one row per tile and codec) and bench_meta.json.
+Writes to --out: compress_summary.csv (one row per variant/size/codec), tile_counts.csv (one row
+per variant/size), tiles_<variant>.csv.gz (one row per tile and codec) and bench_meta.json.
 """
 import argparse
 import csv
@@ -43,7 +45,7 @@ TILE_M = (1000, 500, 400, 300, 200, 100, 50, 10)
 SUMMARY_FIELDS = [
     "variant", "bands", "tile_m", "tile_px", "tile_m_actual", "codec",
     "n_tiles", "n_kept", "n_skipped", "valid_km2_kept",
-    "map_raw_bytes", "kept_raw_bytes", "map_comp_bytes", "ratio", "comp_B_per_valid_px",
+    "map_raw_bytes", "kept_raw_bytes", "map_comp_bytes", "ratio", "ratio_valid", "comp_B_per_valid_px",
     "tile_raw_bytes", "tile_comp_bytes_mean", "tile_comp_bytes_std",
     "tile_enc_ms_mean", "tile_enc_ms_std", "map_enc_s", "map_enc_wall_s",
     "tile_dec_ms_mean", "tile_dec_ms_std", "map_dec_s",
@@ -51,6 +53,10 @@ SUMMARY_FIELDS = [
     "enc_MBps", "dec_MBps",
     "n_ship", "ship_bytes", "ship_dec_ms_mean",
     "ext100_n_tiles", "ext100_comp_bytes", "ext100_index_bytes", "ext100_enc_s",
+]
+COUNT_FIELDS = [
+    "variant", "tile_m", "tile_px", "tile_m_actual", "n_tiles", "n_edge", "n_skipped", "n_skipped_padding",
+    "n_kept", "n_kept_full_valid", "kept_km2", "valid_km2_kept", "scene_valid_km2", "coverage_pct",
 ]
 TILE_FIELDS = ["tile_m", "codec", "row", "col", "zero_frac", "shipped", "comp_bytes", "enc_ns", "dec_ns"]
 
@@ -84,6 +90,32 @@ def zero_fractions(mask, tp):
         strip[:part.shape[0], :w] = part
         frac[r] = strip.reshape(tp, nc, tp).sum(axis=(0, 2)) / (tp * tp)
     return frac
+
+
+def padding_fractions(h, w, tp):
+    """Fraction of every tile of side tp that lies past the raster border (zero padding)."""
+    nr, nc = grid(h, w, tp)
+    rows = np.minimum(tp, h - np.arange(nr) * tp)[:, None]
+    cols = np.minimum(tp, w - np.arange(nc) * tp)[None, :]
+    return 1 - rows * cols / (tp * tp)
+
+
+def tile_counts(variant, tile_m, tp, gsd, frac, pad, skip, scene_valid_px):
+    """Possible vs kept tiles at one size. frac/pad: per-tile zero and padding fractions.
+
+    n_skipped_padding counts skipped tiles whose edge padding alone is above the threshold."""
+    keep = frac <= skip
+    side = tp * gsd
+    valid_m2 = float(np.sum(1 - frac[keep])) * side * side
+    return {
+        "variant": variant, "tile_m": tile_m, "tile_px": tp, "tile_m_actual": round(side, 3),
+        "n_tiles": int(frac.size), "n_edge": int((pad > 0).sum()), "n_skipped": int((~keep).sum()),
+        "n_skipped_padding": int((pad > skip).sum()),
+        "n_kept": int(keep.sum()), "n_kept_full_valid": int((keep & (frac == 0)).sum()),
+        "kept_km2": float(keep.sum()) * side * side / 1e6, "valid_km2_kept": valid_m2 / 1e6,
+        "scene_valid_km2": scene_valid_px * gsd * gsd / 1e6,
+        "coverage_pct": 100 * valid_m2 / (scene_valid_px * gsd * gsd) if scene_valid_px else float("nan"),
+    }
 
 
 def read_tile(strip, c, tp):
@@ -176,6 +208,8 @@ def summarise(variant, n_bands, tile_m, tp, gsd, codec, n_tiles, kept_frac, map_
         "valid_km2_kept": valid_m2 / 1e6,
         "map_raw_bytes": map_raw, "kept_raw_bytes": kept_raw, "map_comp_bytes": map_comp,
         "ratio": kept_raw / map_comp if map_comp else float("nan"),
+        # raw bytes of the valid pixels only over compressed bytes: the zeros left in kept tiles don't help it
+        "ratio_valid": (valid_m2 / (gsd * gsd)) * n_bands * 2 / map_comp if map_comp else float("nan"),
         # compressed bytes per nonzero pixel of the kept tiles: content only, without padding and nodata
         "comp_B_per_valid_px": map_comp / (valid_m2 / (gsd * gsd)) if valid_m2 else float("nan"),
         "tile_raw_bytes": tile_raw, "tile_comp_bytes_mean": cm, "tile_comp_bytes_std": cs,
@@ -201,7 +235,8 @@ def main(argv=None):
     ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))
     ap.add_argument("--tile-m", nargs="+", type=float, default=list(TILE_M))
     ap.add_argument("--codecs", nargs="+", default=list(CODECS), choices=list(CODECS))
-    ap.add_argument("--skip-zero-frac", type=float, default=0.85, help="skip tiles with more than this fraction of zero pixels")
+    ap.add_argument("--skip-zero-frac", type=float, default=0.10,
+                    help="skip tiles with more than this fraction of zero pixels (edge padding + nodata)")
     ap.add_argument("--ship-max-tiles", type=int, default=300)
     ap.add_argument("--ship-max-raw-mb", type=float, default=48)
     ap.add_argument("--ship-min-tiles", type=int, default=3)
@@ -250,9 +285,12 @@ def main(argv=None):
 
     n_jobs = len(a.variants) * len(a.tile_m) * len(a.codecs)
     rng = np.random.default_rng(a.seed)
-    with open(os.path.join(a.out, "compress_summary.csv"), "w", newline="") as sf:
+    with open(os.path.join(a.out, "compress_summary.csv"), "w", newline="") as sf, \
+            open(os.path.join(a.out, "tile_counts.csv"), "w", newline="") as cf:
         sw = csv.DictWriter(sf, fieldnames=SUMMARY_FIELDS)
         sw.writeheader()
+        cw = csv.DictWriter(cf, fieldnames=COUNT_FIELDS)
+        cw.writeheader()
         k = 0
         for variant in a.variants:
             bands = VARIANTS[variant]
@@ -260,6 +298,7 @@ def main(argv=None):
             map_raw = n_bands * H * W * 2
             log(f"== variant {variant}: {n_bands} band(s), {map_raw / 1e9:.2f} GB raw; building zero mask")
             mask = zero_mask(src, bands)
+            scene_valid_px = int((~mask).sum())
             log(f"   valid area {float((~mask).sum()) * gsd * gsd / 1e6:.2f} km2 of {H * W * gsd * gsd / 1e6:.2f} km2")
             with gzip.open(os.path.join(a.out, f"tiles_{variant}.csv.gz"), "wt", newline="") as tf:
                 tw = csv.writer(tf)
@@ -267,12 +306,18 @@ def main(argv=None):
                 for tile_m in a.tile_m:
                     tp = tile_px_for(tile_m, gsd)
                     frac = zero_fractions(mask, tp)
-                    kept = [(int(r), int(c)) for r, c in zip(*np.nonzero(frac <= a.skip_zero_frac))]
+                    keep = frac <= a.skip_zero_frac
+                    counts = tile_counts(variant, tile_m, tp, gsd, frac, padding_fractions(H, W, tp), a.skip_zero_frac, scene_valid_px)
+                    cw.writerow(counts)
+                    cf.flush()
+                    kept = [(int(r), int(c)) for r, c in zip(*np.nonzero(keep))]
                     kept_frac = np.array([frac[r, c] for r, c in kept])
                     n_ship = ship_count(len(kept), n_bands * tp * tp * 2, a.ship_max_tiles, a.ship_max_raw_mb, a.ship_min_tiles)
                     ship = set(rng.choice(len(kept), size=n_ship, replace=False).tolist()) if n_ship else set()
-                    log(f"   {tile_m:g} m = {tp} px: {frac.size} tiles, {len(kept)} kept, "
-                        f"{frac.size - len(kept)} skipped, {n_ship} shipped")
+                    log(f"   {tile_m:g} m = {tp} px: {frac.size} possible tiles, {len(kept)} kept "
+                        f"({counts['n_kept_full_valid']} fully valid), {counts['n_skipped']} skipped "
+                        f"({counts['n_skipped_padding']} at the scene edge), covering {counts['coverage_pct']:.1f} % "
+                        f"of the valid area; {n_ship} shipped")
                     for codec in a.codecs:
                         k += 1
                         log(f"[{k}/{n_jobs}] {variant} {tile_m:g}m {codec} | elapsed {time.time() - t_start:.0f} s")
