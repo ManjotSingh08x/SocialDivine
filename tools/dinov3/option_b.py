@@ -17,6 +17,7 @@ problem statement. Ground truth (lat_gtruth/lon_gtruth) is read only by `query` 
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -258,6 +259,14 @@ def cmd_build(args):
     enc = make_encoder(args)
     # "size" from this script's levels; "tile_px" from tools/option_b/satellite_grid.py levels (used by infer.py)
     size, b = int(cfg.get("size", cfg.get("tile_px", 0))), sat.src.bounds
+    qdb = None
+    if args.qdrant_url or args.qdrant_path:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "option_b"))
+        import vector_db as vdb
+        qdb = vdb.connect(args.qdrant_url, args.qdrant_path)
+        if args.recreate and qdb.collection_exists(args.collection):
+            qdb.delete_collection(args.collection)
+        map_id = args.map_id or Path(args.tif).stem
     for k, g in enumerate(cfg["gsd_m"]):
         side = size * g
         stride = side * (1 - args.overlap)
@@ -275,8 +284,11 @@ def cmd_build(args):
                     descs.append(enc(batch)); batch = []
         if batch:
             descs.append(enc(batch))
-        np.save(args.work / f"L{k}_desc.npy", np.concatenate(descs).astype(np.float16))
-        pd.DataFrame(recs).to_csv(args.work / f"L{k}_tiles.csv", index=False)
+        D, T = np.concatenate(descs), pd.DataFrame(recs)
+        np.save(args.work / f"L{k}_desc.npy", D.astype(np.float16))
+        T.to_csv(args.work / f"L{k}_tiles.csv", index=False)
+        if qdb is not None:  # also push this level to Qdrant (tools/option_b/vector_db.py)
+            vdb.upsert_level(qdb, args.collection, D, T, k, g, size, sat.src.crs.to_string(), map_id, args.model)
         print(f"L{k}: {g:.3f} m/px  {len(recs)} tiles of {side:.0f} m, stride {stride:.0f} m", flush=True)
     info = {"tif": str(args.tif), "crs": sat.src.crs.to_string(), "bands": sat.bands, "stretch_low": sat.low,
             "stretch_high": sat.high, "percentiles": args.percentiles, "overlap": args.overlap,
@@ -411,6 +423,11 @@ def main():
     p.add_argument("--overlap", type=float, default=0.5)
     p.add_argument("--min-valid", type=float, default=0.5, help="Skip tiles with less valid map data.")
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--qdrant-url", help="Also write tiles to this Qdrant server (API key: $QDRANT_API_KEY)")
+    p.add_argument("--qdrant-path", type=Path, help="Also write tiles to an embedded Qdrant folder")
+    p.add_argument("--collection", default="sat_tiles")
+    p.add_argument("--map-id", help="Map name stored with every tile (default: GeoTIFF file stem)")
+    p.add_argument("--recreate", action="store_true", help="Delete the Qdrant collection first")
     p.set_defaults(func=cmd_build)
 
     p = sub.add_parser("query", help="Localise thermal frames against the stored tiles.")
