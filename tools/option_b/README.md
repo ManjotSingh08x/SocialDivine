@@ -6,10 +6,11 @@ Three scripts in `tools/option_b/`:
 |---|---|
 | `query_image_preprocessor.py` | Preprocesses one thermal (LWIR) query frame using the logic of `preprocessing-2.ipynb`: undistort → normalise → viewing rays → height above ground → north-up image. |
 | `satellite_grid.py` | Option B: finds each query's largest valid north-up square, builds the scale ladder (GSD levels) and lays out the satellite tile grid at every level. No encoding. |
-| `infer.py` | End to end for one LWIR frame: metadata row → preprocessing (saved) → north-up square → DINOv3 → top-K tiles (level, tile row/col, x/y). See Section 8. |
+| `infer.py` | End to end for one LWIR frame: metadata row → preprocessing (saved) → north-up square → DINOv3 CLS → Qdrant top-K tiles (level, scale, top-left lat/lon). See Section 8. |
+| `vector_db.py` | Qdrant collection of the tile CLS tokens + their position/scale payload: create, upsert, ingest an existing build folder, filtered search. See Section 8. |
 | `visualise_query_patch.py` | For a few frames, shows the original query, the preprocessed query, and the coarse satellite tile of the Option B grid that contains it. |
 
-The scripts import each other, so keep them in the same folder. No DINOv3 / torch is needed.
+The scripts import each other, so keep them in the same folder. Only `infer.py` needs DINOv3 / torch; `infer.py` and `vector_db.py` need `qdrant-client`.
 
 **Testing so far:** only on synthetic inputs (a random 16-bit image, a synthetic sloping DEM and a random-pixel GeoTIFF). Known-answer checks passed. Nothing has been run on the dev data.
 
@@ -215,21 +216,63 @@ artifacts/option-b/
 
 ## 8. End-to-end inference: `infer.py`
 
-### One-time: build the tile index on the Option B levels
+Query → preprocessing → DINOv3 CLS token → coarse retrieval in a **Qdrant** vector database → `candidates.csv` with the
+top-left corner of each top-K tile.
+
+### Setup
+
+```bash
+python -m pip install "qdrant-client>=1.12"
+docker run -p 6333:6333 -v qdrant_storage:/qdrant/storage qdrant/qdrant   # server mode
+```
+
+Every script that talks to Qdrant takes `--qdrant-url http://host:6333` (server; API key from `$QDRANT_API_KEY`)
+**or** `--qdrant-path DIR` (embedded, no server: fine for tests and small maps, slow for a big map), plus
+`--collection` (default `sat_tiles`).
+
+### What is stored (`vector_db.py`)
+
+One collection holds all levels. One **point per tile**:
+
+| Part | Content |
+|---|---|
+| vector | L2-normalised DINOv3 CLS token of the 256-px tile (`last_hidden_state[:, 0]`), cosine distance |
+| `level`, `gsd_m`, `tile_px`, `tile_side_m` | scale: index level, m/px, tile size in px and metres |
+| `tile_row`, `tile_col` | grid position at that level (row 0 = north, col 0 = west) |
+| `top_left_lat`, `top_left_lon` | north-west corner, WGS84 |
+| `top_left_E`, `top_left_N`, `centre_E`, `centre_N`, `crs` | the same in the map CRS (metres) |
+| `centre_lat`, `centre_lon`, `centre_geo` | tile centre, WGS84 (`centre_geo` has a geo index for `--radius-m`) |
+| `valid_fraction`, `map_id`, `model` | share of map data, map name (GeoTIFF stem), encoder used |
+
+Point ids are `uuid5(map_id / gsd / row / col)`, so rebuilding or re-ingesting **overwrites** a tile instead of
+duplicating it. Payload indexes: `level` (integer), `map_id` (keyword), `centre_geo` (geo).
+
+Before this change the CLS tokens lived only in `L{k}_desc.npy` with positions in `L{k}_tiles.csv`, joined by row
+order. Those files are still written by `build`, as a backup and for `ingest`.
+
+### One-time: build the tiles into Qdrant
 
 ```bash
 python tools/option_b/satellite_grid.py levels --out artifacts/option-b-index
 python tools/dinov3/option_b.py build --work artifacts/option-b-index \
-    --tif data-reference/small_sat_area/PNEO3_acq20260114_dela3b31007.tif --model artifacts/dinov3/model-sat
+    --tif data-reference/small_sat_area/PNEO3_acq20260114_dela3b31007.tif --model artifacts/dinov3/model-sat \
+    --qdrant-url http://localhost:6333
 ```
 
-`build` reads `tile_px` from this `levels.json` and writes `build.json`, `L{k}_desc.npy` and `L{k}_tiles.csv`.
-(`option_b.py query` cannot use this folder, because it needs the `frame_wh`/`margin_px` keys of its own `levels`.)
+`build` writes `build.json`, `L{k}_desc.npy`, `L{k}_tiles.csv` and, with `--qdrant-url`/`--qdrant-path`, upserts
+each level into the collection (`--recreate` empties it first, `--map-id` names the map).
+If the tiles were already encoded, load them without re-encoding:
+
+```bash
+python tools/option_b/vector_db.py ingest --index artifacts/option-b-index --qdrant-url http://localhost:6333
+python tools/option_b/vector_db.py info --qdrant-url http://localhost:6333
+```
 
 ### Per frame
 
 ```bash
-python tools/option_b/infer.py data-reference/d1/images/<frame>.png --index artifacts/option-b-index \
+python tools/option_b/infer.py data-reference/d1/images/<frame>.png \
+    --levels artifacts/option-b-index/levels.json --qdrant-url http://localhost:6333 \
     --model artifacts/dinov3/model-sat
 ```
 
@@ -237,27 +280,50 @@ python tools/option_b/infer.py data-reference/d1/images/<frame>.png --index arti
 2. Runs `query_image_preprocessor.preprocess` (DEM-based AGL; `--dem none` or `--agl-m` as in Section 2) and saves
    everything to `<out>/preprocessed/`.
 3. Reloads `north_up.npy` + `north_up_valid.png`, takes the largest fully valid north-up square and picks the
-   finest index level whose GSD fits it into one tile.
-4. Resamples the square to that GSD (multiple of 16 px, ≤ tile size), applies a 2–98 % stretch to 8-bit grey × 3, and encodes it with DINOv3
-   (the same `Encoder` as `option_b.py`); saved as `<out>/query_square.png`.
-5. Cosine similarity against that level's tiles → top K (`--top-k`, default 3; `--radius-m` limits to tiles
-   near `lat_sc`/`lon_sc`).
+   finest level of `levels.json` whose GSD fits it into one tile.
+4. Resamples the square to that GSD (multiple of 16 px, ≤ tile size), applies a 2–98 % stretch to 8-bit grey × 3,
+   and encodes it with DINOv3 (the same `Encoder` as `option_b.py`) → CLS token; the image is saved as
+   `<out>/query_square.png`.
+5. Qdrant search filtered to `level == k` → top K (`--top-k`, default 3). `--radius-m R` adds a geo filter: tile
+   centre within R m of (`lat_sc`, `lon_sc`). `--map-id` restricts to one map. `--exact` uses brute-force search
+   instead of the approximate HNSW index (use it for evaluation, so recall is not mixed with index errors).
 
-Output in `<out>/` (default `artifacts/inference/<frame stem>/`): `candidates.csv` and `result.json`, one entry per candidate:
+`infer.py` needs only `levels.json` and Qdrant: no `.npy`, tile CSV or GeoTIFF. It stops if the collection's GSD
+for the chosen level differs from `levels.json` (the collection was built from another ladder) and warns if the
+tiles were encoded with a different model.
+
+Output in `<out>/` (default `artifacts/inference/<frame stem>/`): `candidates.csv` and `result.json`, one row per
+candidate:
 
 | Column | Meaning |
 |---|---|
-| `rank`, `level`, `level_gsd_m` | rank 1 = best; index level and its m/px |
-| `tile_row`, `tile_col` | grid position at that level (row 0 = north, col 0 = west) |
-| `tile_centre_x`, `tile_centre_y` | tile centre easting / northing in the map CRS (EPSG:32643 for the dev map) |
-| `tile_centre_px_x`, `tile_centre_px_y` | tile centre column / row in the satellite GeoTIFF |
-| `tile_left/right/bottom/top`, `tile_side_m` | tile bounds in map metres |
+| `rank` | 1 = best |
+| `level`, `gsd_m`, `tile_px`, `tile_side_m` | scale of the tile |
+| **`top_left_lat`, `top_left_lon`** | **north-west corner of the tile, WGS84** |
 | `cos` | cosine similarity |
-| `uav_x`, `uav_y`, `uav_lat`, `uav_lon` | implied UAV nadir: tile centre minus the query square's offset from the nadir |
+| `tile_row`, `tile_col` | grid position at that level |
+| `centre_lat`, `centre_lon` | tile centre, WGS84 |
+| `uav_lat`, `uav_lon` | implied UAV nadir: tile centre minus the query square's offset from the nadir |
+| `valid_fraction`, `map_id`, `point_id` | map data share, map name, Qdrant point id |
 | `err_m`, `gt_inside_tile` | only with `--report-error` (reads `lat_gtruth`/`lon_gtruth` after the prediction) |
 
-`desc_index` is the row in `L{k}_desc.npy` / `L{k}_tiles.csv`. Because `build` skips tiles with too little map
-data, it is not a row-major grid id.
+**Cutting the tile out of the map from the top-left corner.** The tile is a square of `tile_side_m` metres that is
+axis-aligned in the **map CRS** (`crs` in `result.json`, EPSG:32643 for the dev map), not in lat/lon. To get its exact
+extent, convert `top_left_lat/lon` to the map CRS and take `[E, E + tile_side_m] × [N − tile_side_m, N]`. A lat/lon
+box built from the corner and a size would be slightly rotated and skewed (UTM grid convergence), so its far
+corners would be off.
 
-**Checked:** one real dev frame, real DEM and real map grid, with a stub encoder and a planted descriptor: the planted tile came back at rank 1 with the correct
-row/col, and the ground truth lay inside it (8.9 m error). **Not checked:** real DINOv3 weights or a real index.
+**Checked (embedded Qdrant, stub encoder, no real DINOv3 weights):**
+- `ingest` of the real dev map grid (5 levels, 19,083 tiles, random 1024-d descriptors): per-level counts equal the
+  tile tables; re-ingesting leaves the count at 19,083 (no duplicates).
+- One real dev frame, real DEM: with a descriptor planted at the tile holding the ground-truth square, that tile
+  came back at rank 1 (cos 1.000), with ground truth inside it and 8.9 m error, the same result as the earlier `.npy` path.
+- `top_left_lat/lon` converted back to UTM equals `satellite_grid.py`'s independent `left`/`top` for every
+  candidate to < 1 mm.
+- `--radius-m 300` returned only tiles within 300 m. The pool held 51 tiles against 52 by UTM distance, because Qdrant
+  measures great-circle distance and UTM scale differs slightly from 1.
+- `option_b.py build --qdrant-path` on the real GeoTIFF (coarsest level, 437 tiles): every tile is in Qdrant, and a
+  tile's own descriptor retrieves it.
+
+**Not checked:** a Qdrant server (only embedded mode), HNSW (approximate) search on a big collection (embedded
+mode is always exact), and real DINOv3 retrieval quality.
