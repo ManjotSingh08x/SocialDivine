@@ -59,7 +59,20 @@ def mb(b):
     return f"{b / 1e6:,.1f}"
 
 
-def report(df, lap_meta, jet_meta, jet_run_meta, path):
+def counts_table(counts, variant):
+    """Possible vs kept tiles per size for one variant."""
+    c = counts[counts["variant"] == variant].sort_values("tile_m", ascending=False)
+    cols = ["tile", "possible (grid)", "edge tiles", "skipped", "of which padding > threshold", "kept (valid)",
+            "kept fully valid", "kept area km²", "valid area covered"]
+    out = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    for _, r in c.iterrows():
+        out.append(f"| {r['tile_m']:g} m ({r['tile_px']:.0f} px) | {r['n_tiles']:.0f} | {r['n_edge']:.0f} | {r['n_skipped']:.0f} | "
+                   f"{r['n_skipped_padding']:.0f} | **{r['n_kept']:.0f}** | {r['n_kept_full_valid']:.0f} | "
+                   f"{r['kept_km2']:.2f} | {r['coverage_pct']:.1f} % of {r['scene_valid_km2']:.2f} km² |")
+    return out
+
+
+def report(df, counts, skip, lap_meta, jet_meta, jet_run_meta, path):
     has_j = "jetson_n_sample" in df
     lines = ["# Lossless tile compression vs tile size", ""]
     lines += [f"- **Compression (laptop):** run `{lap_meta['run']}` on {lap_meta['cpu']}, single-threaded. "
@@ -75,17 +88,20 @@ def report(df, lap_meta, jet_meta, jet_run_meta, path):
                   "cold sequential pass's per-tile mean × the map's kept tiles (extrapolated)."]
     else:
         lines += ["- **Decompression (Jetson):** no Jetson run found for these stores; the decode columns are the laptop's (in memory, warm)."]
-    lines += ["- **Ratio** is kept raw bytes (padding and nodata included) over compressed bytes, so large tiles look better "
-              "than their content does: zeros compress to almost nothing. **B / valid px** (compressed bytes per nonzero pixel; raw is "
-              "2 B per band) compares tile sizes on content alone.",
-              "- **Skip rule:** tiles with more than 85 % zero (nodata) pixels are not stored. Edge tiles are zero-padded to full size.",
+    lines += [f"- **Skip rule:** a tile is left out of everything (not compressed, stored or counted) when more than "
+              f"{skip * 100:g} % of its pixels are zero: zero padding past the scene border, or nodata. The tile-count table "
+              "per variant shows possible vs kept tiles per size.",
+              "- **Ratio (valid)** is the raw bytes of the valid pixels only over the compressed bytes, so the up to "
+              f"{skip * 100:g} % of zeros left in kept tiles don't flatter it. **B / valid px** is compressed bytes per valid "
+              "pixel (raw is 2 B per band).",
               "- **100 km:** scaled by the valid area of the kept tiles, assuming a fully valid 100 × 100 km map that compresses like this scene.",
               "- Single-tile columns are mean ± std over tiles. Raw tile size is fixed per row (std 0), and decompressed tiles equal it when lossless.", ""]
     for variant, sub in df.groupby("variant", sort=False):
         first = sub.iloc[0]
         lines += [f"## {VARIANT_TITLE.get(variant, variant)}", "",
-                  f"Whole map raw: **{mb(first['map_raw_bytes'])} MB** ({first['bands']} band(s) × uint16). ", ""]
-        cols = ["tile", "codec", "tiles kept / total", "raw tile MB", "map comp MB", "ratio", "B / valid px", "comp tile KB",
+                  f"Whole map raw: **{mb(first['map_raw_bytes'])} MB** ({first['bands']} band(s) × uint16). ", "",
+                  "**Tiles possible vs kept**", ""] + counts_table(counts, variant) + ["", "**Compression and decompression**", ""]
+        cols = ["tile", "codec", "tiles kept / total", "raw tile MB", "map comp MB", "ratio (valid)", "B / valid px", "comp tile KB",
                 "enc ms / tile", "map enc s"]
         if has_j:
             cols += ["n sample", "J read ms / tile", "J dec ms / tile", "J map read+dec s", "J dec tile MB", "J lossless"]
@@ -95,7 +111,7 @@ def report(df, lap_meta, jet_meta, jet_run_meta, path):
         lines += ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
         for _, r in sub.iterrows():
             cells = [f"{r['tile_m']:g} m ({r['tile_px']:.0f} px)", r["codec"], f"{r['n_kept']:.0f} / {r['n_tiles']:.0f}",
-                     f"{r['tile_raw_bytes'] / 1e6:.3g}", mb(r["map_comp_bytes"]), f"{r['ratio']:.2f}", f"{r['comp_B_per_valid_px']:.3f}",
+                     f"{r['tile_raw_bytes'] / 1e6:.3g}", mb(r["map_comp_bytes"]), f"{r['ratio_valid']:.3f}", f"{r['comp_B_per_valid_px']:.3f}",
                      pm(r["tile_comp_bytes_mean"] / 1e3, r["tile_comp_bytes_std"] / 1e3),
                      pm(r["tile_enc_ms_mean"], r["tile_enc_ms_std"]), f"{r['map_enc_s']:.3g}"]
             if has_j:
@@ -177,6 +193,7 @@ def main():
     lap = find_laptop(a.laptop)
     lap_meta = json.loads((lap / "bench_meta.json").read_text())
     df = pd.read_csv(lap / "compress_summary.csv")
+    counts = pd.read_csv(lap / "tile_counts.csv")
     print(f"laptop compress run: {lap}")
     jet = find_jetson(a.jetson, lap_meta["run"])
     jet_meta = jet_run_meta = None
@@ -199,10 +216,11 @@ def main():
     else:
         print("no Jetson decode run for these stores in analysis/data (pull_results.sh); laptop columns only")
     df.to_csv(out / "combined.csv", index=False)
-    report(df, lap_meta, jet_meta, jet_run_meta, out / "report.md")
+    report(df, counts, lap_meta["args"]["skip_zero_frac"], lap_meta, jet_meta, jet_run_meta, out / "report.md")
+    counts.to_csv(out / "tile_counts.csv", index=False)
 
-    lines_vs_size(df, "ratio", None, "compression ratio (raw / compressed)",
-                  "Lossless compression ratio vs tile size (kept tiles)", out / "ratio.png", logy=False)
+    lines_vs_size(df, "ratio_valid", None, "compression ratio (valid raw / compressed)",
+                  "Lossless compression ratio vs tile size (valid pixels of the kept tiles)", out / "ratio.png", logy=False)
     lines_vs_size(df, "comp_B_per_valid_px", None, "compressed bytes per valid pixel",
                   "Compressed size per valid (nonzero) pixel: content only, without padding and nodata",
                   out / "bytes_per_valid_px.png", logy=False)

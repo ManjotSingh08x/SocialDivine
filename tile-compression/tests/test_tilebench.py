@@ -62,20 +62,34 @@ def compress(tmp_path, arr, *extra, gsd=1.0):
 
 
 def test_skip_boundary(tmp_path):
-    # 10 x 20 px, two 10 x 10 tiles: left exactly 85 % zeros (kept), right 86 % (skipped).
-    arr = np.zeros((1, 10, 20), dtype=np.uint16)
-    left = np.zeros(100, dtype=np.uint16); left[:15] = 7
-    right = np.zeros(100, dtype=np.uint16); right[:14] = 7
-    arr[0, :, :10], arr[0, :, 10:] = left.reshape(10, 10), right.reshape(10, 10)
-    (r,), _, _ = compress(tmp_path, arr, "--variants", "b1", "--tile-m", "10", "--codecs", "zstd-3")
+    # 10 x 20 px, two 10 x 10 tiles: left exactly 10 % zeros (kept), right 11 % (skipped).
+    arr = np.full((1, 10, 20), 7, dtype=np.uint16)
+    arr[0, :, :10].flat[:10] = 0
+    arr[0, :, 10:].flat[:11] = 0
+    (r,), out, _ = compress(tmp_path, arr, "--variants", "b1", "--tile-m", "10", "--codecs", "zstd-3")
     assert (int(r["n_tiles"]), int(r["n_kept"]), int(r["n_skipped"])) == (2, 1, 1)
+    assert float(r["ratio_valid"]) == pytest.approx(90 * 2 / int(r["map_comp_bytes"]))
+
+
+def test_padding_counts(tmp_path):
+    # 25 x 25 px of valid data, 10 px tiles: 3 x 3 grid; the last row/column has 50 % padding,
+    # the corner 75 %; with the 10 % rule only the 4 interior tiles are kept.
+    arr = np.full((1, 25, 25), 5, dtype=np.uint16)
+    pad = cb.padding_fractions(25, 25, 10)
+    assert pad[0, 0] == 0 and pad[0, 2] == pytest.approx(0.5) and pad[2, 2] == pytest.approx(0.75)
+    _, out, _ = compress(tmp_path, arr, "--variants", "b1", "--tile-m", "10", "--codecs", "lz4")
+    with open(out / "tile_counts.csv") as f:
+        (c,) = list(csv.DictReader(f))
+    assert (int(c["n_tiles"]), int(c["n_edge"]), int(c["n_skipped"]), int(c["n_skipped_padding"]),
+            int(c["n_kept"]), int(c["n_kept_full_valid"])) == (9, 5, 5, 5, 4, 4)
+    assert float(c["coverage_pct"]) == pytest.approx(100 * 400 / 625)
 
 
 def test_end_to_end(tmp_path):
     rng = np.random.default_rng(1)
     arr = rng.integers(1, 4096, size=(6, 45, 70), dtype=np.uint16)
     arr[:, :, 50:] = 0                                   # nodata on the right
-    rows, out, stores = compress(tmp_path, arr, "--tile-m", "20", "10", "--codecs", "zstd-3", "lz4",
+    rows, out, stores = compress(tmp_path, arr, "--tile-m", "20", "10", "--codecs", "zstd-3", "lz4", "--skip-zero-frac", "0.85",
                                  "--ship-max-tiles", "4", "--ship-min-tiles", "2")
     assert len(rows) == 2 * 2 * 2                        # variants x sizes x codecs
     assert set(rows[0]) == set(cb.SUMMARY_FIELDS)

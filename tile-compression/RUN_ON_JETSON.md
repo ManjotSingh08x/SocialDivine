@@ -60,17 +60,17 @@ What happens:
 1. **Checks.** It confirms JetPack 6, Docker and the stores, then switches to 15 W, so **type your sudo password if asked**. It refuses to run if `jetson_clocks` has locked the clocks. It prints the disk the stores are on.
 2. It prints `Running in the background; safe to disconnect` and starts showing the log.
 3. **`Step 1/2`**: Docker build. The first build pip-installs the three codecs from PyPI.
-4. **`Step 2/2`**: one block per store (`[k/80] b1 100m zstd-3: …`), then a line with cold random read and decode ms per tile, warm read ms, the whole-map estimate and `lossless N/N`.
+4. **`Step 2/2`**: one block per store (`[k/32] b1 100m lz4: …`), then a line with cold random read and decode ms per tile, warm read ms, the whole-map estimate and `lossless N/N`.
 
 Check: every store says `lossless N/N`, and `warm read` is clearly below the cold `read`. If the two are about equal, the page-cache eviction didn't work, and the read times aren't cold.
 
 ## 5. Full run
 
-On the laptop, about 2–2.5 h, mostly `zstd-19` on `all6`:
+On the laptop, about 15 min with lz4 only. `laptop_all.sh` deletes old results, stores and smoke runs first (`clean.sh`):
 
 ```bash
 cd tile-compression
-bash run_laptop.sh               # -> results/<host>_<stamp>/ and data/stores (~3.5 GB)
+bash laptop_all.sh               # clean, tests, compress -> results/<host>_<stamp>/ + data/stores (~2.5 GB), laptop report
 bash ship_stores.sh              # replaces the Jetson's data/stores
 ```
 
@@ -81,7 +81,7 @@ cd ~/SocialDivine/tile-compression
 bash run.sh
 ```
 
-There are 80 stores (2 variants × 8 sizes × 5 codecs). With the 2 s cooldown before each, expect something like 10–20 min, depending on the disk. **You can disconnect.** To check on it later: `bash run.sh --attach`.
+There are 32 stores (2 variants × 16 sizes × lz4). With the 2 s cooldown before each, expect something like 5–10 min, depending on the disk. **You can disconnect.** To check on it later: `bash run.sh --attach`.
 
 Variations:
 
