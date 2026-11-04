@@ -29,6 +29,7 @@ How we develop and test on our own hardware. For the organizers' evaluation envi
 |---|---|
 | `random-input-profile/` | Encoder benchmark: the candidate encoders at batch 1 on random input, run in Docker on the Jetson. Runbook: `random-input-profile/RUN_ON_JETSON.md` |
 | `pipemon/` | Low-overhead pipeline monitor: a C daemon on the Jetson host plus a Python shim. Measures per-component memory, startup time, latency and disk |
+| `tile-compression/` | Lossless compression of the satellite map vs tile size (1 km to 10 m): sizes and compression time on the laptop, cold disk read + decompression time on the Jetson. Runbook: `tile-compression/RUN_ON_JETSON.md` |
 | `encoder_benchmark/` | The original encoder-latency example, kept unchanged |
 | `geoloc/`, `plan.md` (branch `Blastoise`) | Geo-localisation pipeline: config, tiling, descriptor store, retrieval, contracts. Design decisions are the ADRs in `plan.md` |
 | `docs/` | This documentation |

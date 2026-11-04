@@ -1,0 +1,5 @@
+# Codecs for tilebench.py, pinned so the laptop and the Jetson image run identical builds.
+# All three ship manylinux wheels for x86_64 and aarch64 on Python 3.10 (works with numpy 1.26).
+zstandard==0.25.0
+lz4==4.4.5
+blosc2==4.3.3
