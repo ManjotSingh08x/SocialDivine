@@ -6,6 +6,7 @@ Three scripts in `tools/option_b/`:
 |---|---|
 | `query_image_preprocessor.py` | Preprocesses one thermal (LWIR) query frame using the logic of `preprocessing-2.ipynb`: undistort → normalise → viewing rays → height above ground → north-up image. |
 | `satellite_grid.py` | Option B: finds each query's largest valid north-up square, builds the scale ladder (GSD levels) and lays out the satellite tile grid at every level. No encoding. |
+| `infer.py` | End to end for one LWIR frame: metadata row → preprocessing (saved) → north-up square → DINOv3 → top-K tiles (level, tile row/col, x/y). See Section 8. |
 | `visualise_query_patch.py` | For a few frames, shows the original query, the preprocessed query, and the coarse satellite tile of the Option B grid that contains it. |
 
 The scripts import each other, so keep them in the same folder. No DINOv3 / torch is needed.
@@ -209,3 +210,54 @@ artifacts/option-b/
 ## 7. Relation to earlier files
 
 `tools/dinov3/option_b.py` and `visualise_footprints.py` model the **full distorted lens** (projecting the raw image border), use AGL = `alt`, and also include DINOv3 encoding and retrieval. The files here instead follow the notebook's preprocessing (undistort to the same K, DEM-based AGL) and stop at the grid, with no encoding. The two give **different squares and levels** for the same frame, so don't mix their `levels.json` files.
+
+---
+
+## 8. End-to-end inference: `infer.py`
+
+### One-time: build the tile index on the Option B levels
+
+```bash
+python tools/option_b/satellite_grid.py levels --out artifacts/option-b-index
+python tools/dinov3/option_b.py build --work artifacts/option-b-index \
+    --tif data-reference/small_sat_area/PNEO3_acq20260114_dela3b31007.tif --model artifacts/dinov3/model-sat
+```
+
+`build` reads `tile_px` from this `levels.json` and writes `build.json`, `L{k}_desc.npy` and `L{k}_tiles.csv`.
+(`option_b.py query` cannot use this folder, because it needs the `frame_wh`/`margin_px` keys of its own `levels`.)
+
+### Per frame
+
+```bash
+python tools/option_b/infer.py data-reference/d1/images/<frame>.png --index artifacts/option-b-index \
+    --model artifacts/dinov3/model-sat
+```
+
+1. Finds the frame's row in `metadata.csv` (default: next to the image; `--metadata` to override).
+2. Runs `query_image_preprocessor.preprocess` (DEM-based AGL; `--dem none` or `--agl-m` as in Section 2) and saves
+   everything to `<out>/preprocessed/`.
+3. Reloads `north_up.npy` + `north_up_valid.png`, takes the largest fully valid north-up square and picks the
+   finest index level whose GSD fits it into one tile.
+4. Resamples the square to that GSD (multiple of 16 px, ≤ tile size), applies a 2–98 % stretch to 8-bit grey × 3, and encodes it with DINOv3
+   (the same `Encoder` as `option_b.py`); saved as `<out>/query_square.png`.
+5. Cosine similarity against that level's tiles → top K (`--top-k`, default 3; `--radius-m` limits to tiles
+   near `lat_sc`/`lon_sc`).
+
+Output in `<out>/` (default `artifacts/inference/<frame stem>/`): `candidates.csv` and `result.json`, one entry per candidate:
+
+| Column | Meaning |
+|---|---|
+| `rank`, `level`, `level_gsd_m` | rank 1 = best; index level and its m/px |
+| `tile_row`, `tile_col` | grid position at that level (row 0 = north, col 0 = west) |
+| `tile_centre_x`, `tile_centre_y` | tile centre easting / northing in the map CRS (EPSG:32643 for the dev map) |
+| `tile_centre_px_x`, `tile_centre_px_y` | tile centre column / row in the satellite GeoTIFF |
+| `tile_left/right/bottom/top`, `tile_side_m` | tile bounds in map metres |
+| `cos` | cosine similarity |
+| `uav_x`, `uav_y`, `uav_lat`, `uav_lon` | implied UAV nadir: tile centre minus the query square's offset from the nadir |
+| `err_m`, `gt_inside_tile` | only with `--report-error` (reads `lat_gtruth`/`lon_gtruth` after the prediction) |
+
+`desc_index` is the row in `L{k}_desc.npy` / `L{k}_tiles.csv`. Because `build` skips tiles with too little map
+data, it is not a row-major grid id.
+
+**Checked:** one real dev frame, real DEM and real map grid, with a stub encoder and a planted descriptor: the planted tile came back at rank 1 with the correct
+row/col, and the ground truth lay inside it (8.9 m error). **Not checked:** real DINOv3 weights or a real index.

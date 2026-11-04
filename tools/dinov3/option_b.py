@@ -256,7 +256,8 @@ def cmd_build(args):
     cfg = json.loads((args.work / "levels.json").read_text(encoding="utf-8"))
     sat = SatMap(args.tif, args.rgb_bands, args.percentiles)
     enc = make_encoder(args)
-    size, b = cfg["size"], sat.src.bounds
+    # "size" from this script's levels; "tile_px" from tools/option_b/satellite_grid.py levels (used by infer.py)
+    size, b = int(cfg.get("size", cfg.get("tile_px", 0))), sat.src.bounds
     for k, g in enumerate(cfg["gsd_m"]):
         side = size * g
         stride = side * (1 - args.overlap)
@@ -300,7 +301,7 @@ def cmd_query(args):
     views = args.work / "query_views"
     views.mkdir(exist_ok=True)
 
-    recs = []
+    recs, topk_recs = [], []
     for row in meta.itertuples():
         cn, ce, side = square_geometry(row, cfg)
         k = int(choose_level(levels, side / cfg["size"]))
@@ -316,6 +317,17 @@ def cmd_query(args):
             e0, n0 = to_map.transform(row.lon_sc, row.lat_sc)
             keep = np.hypot(cand.centre_E - e0, cand.centre_N - n0) <= args.radius_m
         idx = np.flatnonzero(keep)[np.argsort(-sim[keep])[:args.top_k]]
+        if len(idx) == 0:  # no stored tile within --radius-m (or the level has no tiles): no estimate
+            rec = {"filename": row.filename, "alt": row.alt, "level": k, "gsd_m": g, "query_px": px,
+                   "square_side_m": side, "n_candidates": 0, "top1_cos": np.nan, "margin_cos": np.nan,
+                   "est_lat": np.nan, "est_lon": np.nan, "est_E": np.nan, "est_N": np.nan}
+            if hasattr(row, "lat_gtruth"):  # counted as a miss at every tolerance
+                rec.update(err_top1_m=np.nan, err_best_topk_m=np.nan,
+                           tile_stride_m=cfg["size"] * g * (1 - build["overlap"]))
+            recs.append(rec)
+            print(f"{row.filename}  L{k} {g:.2f} m/px  no candidate tiles"
+                  + (f" within {args.radius_m:g} m of (lat_sc, lon_sc)" if args.radius_m else ""), flush=True)
+            continue
         est_E = cand.centre_E.values[idx] - ce  # tile centre = square centre -> shift back to the nadir
         est_N = cand.centre_N.values[idx] - cn
         lon, lat = to_wgs.transform(est_E[0], est_N[0])
@@ -323,23 +335,43 @@ def cmd_query(args):
                "square_side_m": side, "n_candidates": int(keep.sum()), "top1_cos": float(sim[idx[0]]),
                "margin_cos": float(sim[idx[0]] - sim[idx[1]]) if len(idx) > 1 else np.nan,
                "est_lat": lat, "est_lon": lon, "est_E": est_E[0], "est_N": est_N[0]}
+        # Top-k tiles: idx indexes L{k}_tiles.csv rows (row 0 = north, col 0 = west); tiles below
+        # --min-valid were skipped at build time, so idx is not a row-major grid id.
+        side_tile = cfg["size"] * g
+        top = cand.iloc[idx]
+        topk = pd.DataFrame({"filename": row.filename, "rank": np.arange(1, len(idx) + 1), "level": k,
+                             "desc_index": idx, "tile_row": top["row"].values, "tile_col": top["col"].values,
+                             "tile_centre_E": top.centre_E.values, "tile_centre_N": top.centre_N.values,
+                             "tile_left": top.centre_E.values - side_tile / 2,
+                             "tile_right": top.centre_E.values + side_tile / 2,
+                             "tile_bottom": top.centre_N.values - side_tile / 2,
+                             "tile_top": top.centre_N.values + side_tile / 2,
+                             "tile_valid_fraction": top.valid_fraction.values,
+                             "cos": sim[idx], "est_E": est_E, "est_N": est_N})
         if hasattr(row, "lat_gtruth"):  # evaluation only
             gE, gN = to_map.transform(row.lon_gtruth, row.lat_gtruth)
             err = np.hypot(est_E - gE, est_N - gN)
             rec.update(err_top1_m=err[0], err_best_topk_m=err.min(), tile_stride_m=cfg["size"] * g * (1 - build["overlap"]))
+            topk["err_m"] = err
         recs.append(rec)
+        topk_recs.append(topk)
         print(f"{row.filename}  L{k} {g:.2f} m/px {px}px  cos {rec['top1_cos']:.3f}"
               + (f"  err {rec['err_top1_m']:.0f} m (best of top-{args.top_k}: {rec['err_best_topk_m']:.0f} m)"
                  if "err_top1_m" in rec else ""), flush=True)
 
     res = pd.DataFrame(recs)
     res.to_csv(args.work / "results.csv", index=False)
+    (pd.concat(topk_recs, ignore_index=True) if topk_recs else pd.DataFrame()).to_csv(args.work / "topk.csv", index=False)
+    n_empty = int((res.n_candidates == 0).sum())
+    if n_empty:
+        print(f"{n_empty} of {len(res)} frames had no candidate tiles (no estimate; counted as misses below)")
     if "err_top1_m" in res:
-        for tol in args.tolerances:
+        for tol in args.tolerances:  # NaN <= tol is False, so frames without candidates count as misses
             print(f"within {tol:g} m: top-1 {(res.err_top1_m <= tol).mean():.3f}  "
                   f"top-{args.top_k} {(res.err_best_topk_m <= tol).mean():.3f}")
-        print(f"median top-1 error {res.err_top1_m.median():.0f} m over {len(res)} frames")
-    print(f"Wrote {args.work / 'results.csv'} and rendered queries to {views}")
+        print(f"median top-1 error {res.err_top1_m.median():.0f} m over {res.err_top1_m.notna().sum()} frames "
+              "with an estimate")
+    print(f"Wrote {args.work / 'results.csv'}, {args.work / 'topk.csv'} and rendered queries to {views}")
 
 
 def main():

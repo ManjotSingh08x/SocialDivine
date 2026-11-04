@@ -33,7 +33,7 @@ satellite.tif ─► build ◄──────┘                       footpr
 |---|---|---|
 | `levels` | `metadata.csv` (pose, altitude, camera) | `levels.json` (level GSDs + geometry settings), `frames.csv` (per-frame square and chosen level) |
 | `build` | `levels.json`, satellite GeoTIFF, DINOv3 weights | `L{k}_desc.npy` (float16 `[n_tiles, 1024]`), `L{k}_tiles.csv` (tile centres), `build.json` |
-| `query` | `levels.json`, `build.json`, `L{k}_*`, frames + metadata, DINOv3 weights | `results.csv` (estimate per frame), `query_views/` (the rendered query squares) |
+| `query` | `levels.json`, `build.json`, `L{k}_*`, frames + metadata, DINOv3 weights | `results.csv` (estimate per frame), `topk.csv` (top-K tiles per frame: rank, grid row/col, bounds, cosine, error if ground truth), `query_views/` (the rendered query squares) |
 
 ```bash
 python tools/dinov3/option_b.py levels --metadata data-reference/d1/images/metadata.csv
