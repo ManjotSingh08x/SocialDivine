@@ -1,0 +1,99 @@
+--- a/src/config/default.py
++++ b/src/config/default.py
+@@ -196,8 +196,9 @@
+     """Get a yacs CfgNode object with default values for my_project."""
+     # Return a clone so that the defaults will not be altered
+     # This is for the "local variable" use pattern
++    config = _CN.clone()
+     if inference:
+-        _CN.XOFTR.COARSE.INFERENCE = True
+-        _CN.XOFTR.MATCH_COARSE.INFERENCE = True
+-        _CN.XOFTR.FINE.INFERENCE = True
+-    return _CN.clone()
++        config.XOFTR.COARSE.INFERENCE = True
++        config.XOFTR.MATCH_COARSE.INFERENCE = True
++        config.XOFTR.FINE.INFERENCE = True
++    return config
+--- a/src/utils/data_io.py
++++ b/src/utils/data_io.py
+@@ -23,11 +23,10 @@
+     Pre-propcess data from different sources
+     """
+ 
+-    def __init__(self, model, config, ckpt=None):
++    def __init__(self, model, config, ckpt=None, device=None):
+         super().__init__()
+ 
+-        self.device = torch.device('cuda:{}'.format(0) if torch.cuda.is_available() else 'cpu')
+-        torch.set_grad_enabled(False)
++        self.device = torch.device(device if device is not None else ('cuda:0' if torch.cuda.is_available() else 'cpu'))
+         self.model = model
+         self.config = config
+         self.img0_size = config['img0_resize'] 
+@@ -37,9 +36,9 @@
+         self.coarse_scale = config['coarse_scale']
+ 
+         if ckpt:
+-            ckpt_dict = torch.load(ckpt)
++            ckpt_dict = torch.load(ckpt, map_location='cpu', weights_only=True)
+             self.model.load_state_dict(ckpt_dict['state_dict'])
+-            self.model = self.model.eval().to(self.device)
++        self.model = self.model.eval().to(self.device)
+ 
+     def preprocess_image(self, img, device, resize=None, df=None, padding=None, cam_K=None, dist=None, gray_scale=True):
+         # xoftr takes grayscale input images
+@@ -63,6 +62,8 @@
+         if df is not None:
+             w_new, h_new = map(lambda x: int(x // df * df), [w_new, h_new])
+         
++        if min(w_new, h_new) <= 0:
++            raise ValueError("Image aspect ratio produces a zero-sized resized dimension")
+         img = cv2.resize(img, (w_new, h_new))
+         scale = np.array([w/w_new, h/h_new], dtype=np.float32)
+         if padding:  # padding
+@@ -73,9 +74,9 @@
+             mask = None
+         # img = transforms.functional.to_tensor(img).unsqueeze(0).to(device)
+         if len(img.shape) == 2:  # grayscale image
+-            img = torch.from_numpy(img)[None][None].cuda().float() / 255.0
++            img = torch.from_numpy(img)[None][None].to(device).float() / 255.0
+         else:  # Color image
+-            img = torch.from_numpy(img).permute(2, 0, 1)[None].float() / 255.0
++            img = torch.from_numpy(img).permute(2, 0, 1)[None].to(device).float() / 255.0
+         return img, scale, mask, new_K, img_undistorted
+     
+     def from_cv_imgs(self, img0, img1, K0=None, K1=None, dist0=None, dist1=None):
+@@ -106,8 +107,11 @@
+ 
+         img0 = cv2.imread(img0_pth, imread_flag)
+         img1 = cv2.imread(img1_pth, imread_flag)
++        if img0 is None or img1 is None:
++            raise ValueError(f"Cannot decode image pair: {img0_pth}, {img1_pth}")
+         return self.from_cv_imgs(img0, img1, K0=K0, K1=K1, dist0=dist0, dist1=dist1)
+ 
++    @torch.inference_mode()
+     def match_images(self, image0, image1, mask0, mask1):
+         batch = {'image0': image0, 'image1': image1}
+         if mask0 is not None:  # img_padding is True
+--- a/src/utils/metrics.py
++++ b/src/utils/metrics.py
+@@ -143,7 +143,7 @@
+         if ret is None:
+             data['R_errs'].append(np.inf)
+             data['t_errs'].append(np.inf)
+-            data['inliers'].append(np.array([]).astype(np.bool))
++            data['inliers'].append(np.array([]).astype(bool))
+         else:
+             R, t, inliers = ret
+             t_err, R_err = relative_pose_error(T_0to1[bs], R, t, ignore_gt_t_thr=0.0)
+--- a/src/xoftr/xoftr_module/fine_matching.py
++++ b/src/xoftr/xoftr_module/fine_matching.py
+@@ -84,7 +84,7 @@
+             # 1. confidence thresholding
+             mask = conf_matrix_fine > self.fine_thr
+ 
+-            if mask.sum() == 0:
++            if mask.sum() == 0 and not self.inference:
+                 mask[0,0,0] = 1
+                 conf_matrix_fine[0,0,0] = 1
+ 
