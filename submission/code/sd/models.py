@@ -25,6 +25,23 @@ def seed_all(seed):
     torch.backends.cudnn.benchmark = False
 
 
+def drop_page_cache(*paths):
+    """Ask the kernel to drop cached pages of files already read into memory.
+
+    On Jetson the GPU allocator (NvMap) cannot reclaim page cache: a 1.2 GB weight file that was just read
+    can make the next CUDA allocation fail ("NVML_SUCCESS == r" assert). Works on a read-only file system.
+    """
+    for p in paths:
+        try:
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except (OSError, AttributeError):
+            pass
+
+
 def pick_device(device="auto"):
     if device == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -53,8 +70,10 @@ class DinoEncoder:
         self.model = AutoModel.from_pretrained(model_dir, local_files_only=True)
         if self.model.config.model_type != "dinov3_vit":
             raise ValueError(f"{model_dir} is not a DINOv3 ViT checkpoint")
-        # cast before the move: on Jetson the fp32 copy (1.2 GB) can fail to get NvMap memory
-        self.model.to(self.dtype).to(self.device).eval()
+        # cast before the move, and drop the weight file from the page cache: both keep NvMap allocations small
+        self.model.to(self.dtype)
+        drop_page_cache(*(os.path.join(model_dir, f) for f in os.listdir(model_dir)))
+        self.model.to(self.device).eval()
 
     @torch.inference_mode()
     def __call__(self, tiles_u8):
@@ -98,7 +117,9 @@ class XoFTRMatcher:
         cfg["fine"]["denser"] = False
         model = XoFTR(config=cfg)
         # official checkpoint (trusted file); Lightning extras need weights_only=False
-        state = torch.load(checkpoint or settings.XOFTR_CKPT, map_location="cpu", weights_only=False)
+        ckpt = checkpoint or settings.XOFTR_CKPT
+        state = torch.load(ckpt, map_location="cpu", weights_only=False)
+        drop_page_cache(ckpt)
         model.load_state_dict(state["state_dict"] if "state_dict" in state else state, strict=True)
         self.device = pick_device(device)
         self.model = model.eval().to(self.device)

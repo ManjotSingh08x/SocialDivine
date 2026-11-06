@@ -103,15 +103,16 @@ landing within 8σ is above 2/3 (<i>p</i>·≥0 + (1−<i>p</i>)·(−20) &lt; 0
 The candidate with the most homography inliers is accepted only if <b>all</b> of these hold:</p>
 <table>
   <tr><th>Check</th><th>Threshold</th><th>Why</th></tr>
-  <tr><td>Inliers (MAGSAC, 3 px)</td><td class="n">≥ 25</td><td>Few inliers = chance agreement</td></tr>
-  <tr><td>Inlier ratio</td><td class="n">≥ 0.25</td><td>Matches on a wrong crop are mostly outliers</td></tr>
+  <tr><td>Inliers (MAGSAC, 3 px)</td><td class="n">≥ 40</td><td>Few inliers = chance agreement</td></tr>
+  <tr><td>Inlier ratio</td><td class="n">off</td><td>Removed after the ablation: with the 1.5× upsampled query, correct fits also have low ratios</td></tr>
   <tr><td>Homography scale √|det A|</td><td class="n">0.7–1.4</td><td>Both images are at the same GSD by construction</td></tr>
   <tr><td>Homography rotation</td><td class="n">≤ 30°</td><td>Both images are north-up from the attitude</td></tr>
   <tr><td>UAV pixel inside the crop</td><td>—</td><td>No extrapolation</td></tr>
   <tr><td>Answer within 5.5 km of the prior</td><td>—</td><td>Contract of the search centre</td></tr>
 </table>
 <p>The scale and rotation checks are free consequences of the metadata normalisation and remove most wrong
-matches that still have many inliers. The confidence written in the RESULT line is min(1, inliers / 120).
+matches that still have many inliers. Without the reject step, 45 of 60 frames get a wrong answer (−20 each); with it,
+none do. The confidence written in the RESULT line is min(1, inliers / 120).
 Thresholds were chosen on the development set; the sweep is in <code>evidence/ablation_study.csv</code>
 <span class="todo">{{REJECT_SWEEP_SUMMARY}}</span>.</p>
 

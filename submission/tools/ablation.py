@@ -14,6 +14,7 @@ for every image, the retrieval-only estimate ("ret") and every fine-matching can
   top1 / top3               only the first 1 / 3 retrieval candidates go to fine matching
   inliers>=T                the reject threshold MIN_INLIERS = T (other checks unchanged)
   inliers_only              reject on the inlier count alone (no ratio / scale / rotation / prior checks)
+  without_<check>           one reject check removed, the others kept
 
 The offline variants are exact for these decisions, except that the full run stops trying candidates early
 (strong match or time budget); a variant never sees candidates the run did not try. Variants that change the
@@ -52,14 +53,14 @@ def read_results(run):
         return {r["filename"]: (r["status"], r["lat"], r["lon"]) for r in csv.DictReader(f)}
 
 
-def pick(tried, ranks=None, min_inliers=None, only_inliers=False, reject=True):
+def pick(tried, ranks=None, min_inliers=None, only_inliers=False, reject=True, ignore=()):
     """Best candidate under a variant rule -> (lat, lon), or None for no_match."""
     min_inliers = DEFAULT_MIN if min_inliers is None else min_inliers
     best = None
     for rank, inl, _ratio, _scale, _rot, fail, lat, lon in tried:
         if lat is None or (ranks is not None and rank >= ranks):
             continue
-        other = [] if only_inliers else [c for c in fail if c != "inliers"]
+        other = [] if only_inliers else [c for c in fail if c != "inliers" and c not in ignore]
         ok = (not other and inl >= min_inliers) or not reject
         if best is None or (ok, inl) > best[0]:
             best = ((ok, inl), lat, lon)
@@ -68,7 +69,7 @@ def pick(tried, ranks=None, min_inliers=None, only_inliers=False, reject=True):
     return best[1], best[2]
 
 
-DEFAULT_MIN = 25
+DEFAULT_MIN = 40
 
 
 def evaluate(name, answers, meta, sc):
@@ -98,7 +99,7 @@ def main():
     ap.add_argument("metadata")
     ap.add_argument("--score-py", required=True)
     ap.add_argument("--out", default="ablation_study.csv")
-    ap.add_argument("--min-inliers", type=int, default=25, help="MIN_INLIERS of the full run")
+    ap.add_argument("--min-inliers", type=int, default=40, help="MIN_INLIERS of the full run")
     ap.add_argument("--extra", action="append", default=[], help="NAME=RUN_DIR of a separately run variant")
     a = ap.parse_args()
     global DEFAULT_MIN
@@ -130,6 +131,10 @@ def main():
     for t in (10, 15, 25, 40, 60, 100):
         variant(f"inliers>={t}", min_inliers=t)
     variant(f"inliers_only>={a.min_inliers}", only_inliers=True, min_inliers=a.min_inliers)
+    for check in ("ratio", "scale", "rot", "inside", "prior"):
+        variant(f"without_{check}_check", ignore=(check,))
+    for t in (25, 40, 60):
+        variant(f"without_ratio,inliers>={t}", ignore=("ratio",), min_inliers=t)
     for spec in a.extra:
         name, run = spec.split("=", 1)
         rows.append(evaluate(name, from_results(read_results(run)), meta, sc))
