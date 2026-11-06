@@ -62,19 +62,45 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("artifacts/dinov3/ir-eo-models"))
     parser.add_argument("--weights-root", type=Path,
                         help="Use <root>/<key> as a local model folder when it exists (offline).")
+    parser.add_argument("--gsd", type=float, nargs="+",
+                        help="Sweep fixed GSDs (m/px; passed as --target-gsd). Each GSD gets <output>/gsd_<g>/ "
+                             "and the combined table <output>/comparison_gsd.csv. Default: native GSD only.")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Print the commands only.")
     args, extra = parser.parse_known_args()
     extra = [a for a in extra if a != "--"]
     if "--tolerances" not in extra:
         extra += ["--tolerances", "25", str(TOL), "100"]
+    if not args.gsd:
+        run_sweep(args, extra, args.output)
+        return
+    combined = []
+    for g in args.gsd:
+        print(f"\n######## target GSD {g:g} m/px ########", flush=True)
+        combined += [{"gsd_m": g, **r} for r in run_sweep(args, extra + ["--target-gsd", str(g)],
+                                                          args.output / f"gsd_{g:g}")]
+    if combined:
+        with (args.output / "comparison_gsd.csv").open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(combined[0]))
+            writer.writeheader()
+            writer.writerows(combined)
+        sel = [r for r in combined if r["embedding"] == "mean" and r["variant"] == "centred_heldout_2fold"]
+        print("\n== rank_ratio by GSD (held-out centred, mean of spatial tokens; 1 = chance, lower is better) ==")
+        print(f"{'model':16s}" + "".join(f"{f'{g:g} m':>9s}" for g in args.gsd))
+        for key in args.models:
+            cells = {r["gsd_m"]: r["rank_ratio"] for r in sel if r["model"] == key}
+            print(f"{key:16s}" + "".join(f"{cells[g]:9.3f}" if g in cells else f"{'-':>9s}" for g in args.gsd))
+        print(f"Wrote {args.output / 'comparison_gsd.csv'}")
 
+
+def run_sweep(args, extra, output):
+    """Run every model into output/<key>, write output/comparison.csv and return its rows."""
     script = Path(__file__).with_name("ir_eo_similarity.py")
-    args.output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     status = []
     for key in args.models:
         model_id, size = MODELS[key]
-        out = args.output / key
+        out = output / key
         local = args.weights_root / key if args.weights_root else None
         cmd = [sys.executable, str(script), "--n", str(args.n), "--output", str(out),
                "--size", str(size[0]), str(size[1]),
@@ -96,11 +122,11 @@ def main():
 
     rows = []
     for key in args.models:
-        path = args.output / key / "summary.json"
+        path = output / key / "summary.json"
         if path.exists():
             rows += table_rows(key, json.loads(path.read_text(encoding="utf-8")))
     if rows:
-        with (args.output / "comparison.csv").open("w", newline="", encoding="utf-8") as stream:
+        with (output / "comparison.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
@@ -110,9 +136,10 @@ def main():
                         key=lambda r: r["rank_ratio"]):
             print(f"{r['model']:16s} {r['rank_ratio']:10.3f} {r['top5']:6.3f} "
                   f"{r[f'success@1_{TOL}m']:12.3f} {r[f'success@5_{TOL}m']:12.3f}")
-        print(f"Wrote {args.output / 'comparison.csv'}")
+        print(f"Wrote {output / 'comparison.csv'}")
     for s in status:
         print(f"{s['model']:16s} {s['status']:20s} {s['seconds']:8.1f} s")
+    return rows
 
 
 if __name__ == "__main__":

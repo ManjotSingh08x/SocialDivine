@@ -173,6 +173,10 @@ def main():
     parser.add_argument("--crop", type=int, nargs=2, default=[200, 160], metavar=("W", "H"),
                         help="Central crop of the undistorted frame (edges are vignetted / black after undistort).")
     parser.add_argument("--no-undistort", action="store_true")
+    parser.add_argument("--target-gsd", type=float, default=None, metavar="M_PER_PX",
+                        help="Resample both IR crop and EO patch to this GSD, keeping each frame's ground footprint "
+                             "(crop x native GSD). The encoder input size (--size) is unchanged, so this only "
+                             "changes the resolution of the content. Default: native GSD (height / fx).")
     parser.add_argument("--size", type=int, nargs=2, default=[256, 320], metavar=("H", "W"),
                         help="Encoder input size; multiples of the model's patch size (16 DINOv3, 14 DINOv2), "
                              "ideally the same aspect ratio as --crop.")
@@ -208,10 +212,19 @@ def main():
         gsd = h_m / row.cam_fx
         rot = (row.yaw - 180 + rot_offset) % 360
         E, N = sat.to_utm.transform(row.lon_gtruth, row.lat_gtruth)
-        eo, valid = sat.patch(E, N, gsd, rot, crop, (offset[0] / gsd, offset[1] / gsd))
-        ir_imgs.append(load_ir(args.images / row.filename, row, crop, not args.no_undistort, args.percentiles))
+        ir = load_ir(args.images / row.filename, row, crop, not args.no_undistort, args.percentiles)
+        px, eo_gsd = crop, gsd
+        if args.target_gsd:
+            # Same ground footprint, crop * gsd / target pixels. The EO GSD is set from the rounded width so
+            # its footprint matches the IR crop exactly in width (height differs by < 1 target pixel).
+            px = tuple(max(1, round(c * gsd / args.target_gsd)) for c in crop)
+            eo_gsd = crop[0] * gsd / px[0]
+            ir = cv2.resize(ir, px, interpolation=cv2.INTER_AREA if px[0] < crop[0] else cv2.INTER_CUBIC)
+        eo, valid = sat.patch(E, N, eo_gsd, rot, px, (offset[0] / eo_gsd, offset[1] / eo_gsd))
+        ir_imgs.append(ir)
         eo_imgs.append(eo)
         info.append({"filename": row.filename, "E": E, "N": N, "height_m": h_m, "gsd_m": gsd,
+                     "sample_gsd_m": eo_gsd, "sample_w_px": px[0], "sample_h_px": px[1],
                      "rot_deg": rot, "footprint_w_m": crop[0] * gsd, "footprint_h_m": crop[1] * gsd,
                      "eo_valid_fraction": valid})
         if valid < 0.95:
@@ -242,7 +255,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "pairs").mkdir(exist_ok=True)
     summary = {"model": args.model, "model_type": model.config.model_type, "global_token_skip": n_skip,
-               "precision": precision, "n": len(info), "crop_wh": crop,
+               "precision": precision, "n": len(info), "crop_wh": crop, "target_gsd_m": args.target_gsd,
                "encoder_input_hw": args.size, "height_source": args.height_source,
                "use_match_offset": args.use_match_offset, "undistort": not args.no_undistort,
                "eo_bands": sat.bands, "eo_stretch": sat.stretch, "ir_stretch": "per-frame percentile",
@@ -275,7 +288,7 @@ def main():
         writer.writerows(info)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     for rec, ir, eo in zip(info, ir_imgs, eo_imgs):  # side-by-side IR | EO for visual alignment checks
-        sep = np.full((crop[1], 4, 3), 255, np.uint8)
+        sep = np.full((ir.shape[0], 4, 3), 255, np.uint8)
         Image.fromarray(np.hstack([ir, sep, eo])).save(args.output / "pairs" / rec["filename"])
 
     tol = args.tolerances[min(1, len(args.tolerances) - 1)]
