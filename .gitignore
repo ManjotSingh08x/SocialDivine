@@ -3,6 +3,7 @@ CLAUDE.md
 .cursor/
 .aider*
 
+refdata/
 data/
 datasets/
 reference/

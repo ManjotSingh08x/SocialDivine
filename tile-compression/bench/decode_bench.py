@@ -14,8 +14,9 @@ manifest.json). For every store (variant, tile size, codec), single-threaded:
 3. warm pass: random order again without eviction. The page cache now holds the file, so this
    shows how much of the cold read time is the disk; if cold ~= warm, the eviction did not work.
 
-Every decoded tile is checked (untimed) against the length and blake2b hash of its raw bytes from
-the manifest. Writes decode_summary.csv (one row per store), decode_tiles.csv.gz (one row per
+Every decoded tile is checked (untimed) against the length and blake2b hash in the manifest: the
+raw tile for a lossless codec, the laptop's decoded tile for a lossy one (lossless_ok then counts
+tiles that decode bit-identically to the laptop; quality vs the source is measured on the laptop). Writes decode_summary.csv (one row per store), decode_tiles.csv.gz (one row per
 tile and pass) and bench_meta.json to --out.
 """
 import argparse
@@ -31,11 +32,11 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-from tilecodecs import CODECS, cpu_model, versions
+from tilecodecs import CODECS, as_array, cpu_model, nbytes, versions
 
 PASSES = ("cold_random", "cold_seq", "warm_random")
 SUMMARY_FIELDS = [
-    "variant", "bands", "tile_m", "tile_px", "codec", "n_tiles", "n_kept", "n_sample",
+    "variant", "bands", "tile_m", "tile_px", "codec", "lossy", "n_tiles", "n_kept", "n_sample",
     "tile_raw_bytes", "sample_comp_bytes_mean", "sample_comp_bytes_std", "map_comp_bytes",
 ]
 for _p in PASSES:
@@ -61,7 +62,7 @@ def evict(path):
         os.close(fd)
 
 
-def run_pass(path, entries, order, decode, advice, evict_each=False):
+def run_pass(path, entries, order, decode, shape, advice, evict_each=False):
     """Read and decode entries[order] from path. Returns read_ns, dec_ns, decoded outputs (in order) and wall ns.
 
     evict_each: drop the file from the page cache before every tile; the wall time then includes
@@ -80,7 +81,7 @@ def run_pass(path, entries, order, decode, advice, evict_each=False):
             t0 = time.perf_counter_ns()
             blob = os.pread(fd, length, off)
             t1 = time.perf_counter_ns()
-            out = decode(blob)
+            out = decode(blob, shape)
             t2 = time.perf_counter_ns()
             read_ns[k], dec_ns[k], outs[k] = t1 - t0, t2 - t1, out
         wall = time.perf_counter_ns() - t_wall
@@ -99,13 +100,14 @@ def bench_store(stores_dir, s, warmup, rng):
     entries = s["entries"]
     n = len(entries)
     decode = CODECS[s["codec"]]()[1]
-    tile_raw = int(np.prod(s["tile_shape"])) * 2
+    shape = tuple(s["tile_shape"])
+    tile_raw = int(np.prod(shape)) * 2
     if n:  # untimed warm-up of the decoder on the first tile; the eviction below drops what it cached
         with open(path, "rb") as f:
             f.seek(entries[0][2])
             blob = f.read(entries[0][3])
         for _ in range(warmup):
-            decode(blob)
+            decode(blob, shape)
 
     results, ok, dec_bytes = {}, np.ones(n, dtype=bool), np.zeros(n, dtype=np.int64)
     rand_order = rng.permutation(n)
@@ -114,18 +116,18 @@ def bench_store(stores_dir, s, warmup, rng):
             evict(path)
         order = np.arange(n) if p == "cold_seq" else rand_order
         advice = os.POSIX_FADV_SEQUENTIAL if p == "cold_seq" else os.POSIX_FADV_RANDOM
-        read_ns, dec_ns, outs, wall = run_pass(path, entries, order, decode, advice, evict_each=p == "cold_random")
+        read_ns, dec_ns, outs, wall = run_pass(path, entries, order, decode, shape, advice, evict_each=p == "cold_random")
         for k, i in enumerate(order):  # untimed check against the manifest
-            out = outs[k]
-            dec_bytes[i] = len(out)
-            ok[i] &= len(out) == tile_raw and hashlib.blake2b(out, digest_size=16).hexdigest() == entries[i][4]
+            out = np.ascontiguousarray(as_array(outs[k], shape))
+            dec_bytes[i] = nbytes(outs[k])
+            ok[i] &= out.nbytes == tile_raw and hashlib.blake2b(out.data, digest_size=16).hexdigest() == entries[i][4]
         del outs
         results[p] = (order, read_ns, dec_ns, wall)
 
     comp = np.array([e[3] for e in entries], dtype=np.int64)
     row = {
         "variant": s["variant"], "bands": s["bands"], "tile_m": s["tile_m"], "tile_px": s["tile_px"],
-        "codec": s["codec"], "n_tiles": s["n_tiles"], "n_kept": s["n_kept"], "n_sample": n,
+        "codec": s["codec"], "lossy": int(s.get("lossy", False)), "n_tiles": s["n_tiles"], "n_kept": s["n_kept"], "n_sample": n,
         "tile_raw_bytes": tile_raw, "map_comp_bytes": s["map_comp_bytes"],
     }
     row["sample_comp_bytes_mean"], row["sample_comp_bytes_std"] = stats(comp)
@@ -212,11 +214,12 @@ def main(argv=None):
                     e = s["entries"][i]
                     tw.writerow([s["variant"], s["tile_m"], s["codec"], p, e[0], e[1], int(comp[i]), int(read_ns[j]), int(dec_ns[j])])
             if row["lossless_ok"] != row["n_sample"]:
-                log(f"   WARNING: {row['n_sample'] - row['lossless_ok']} tiles did not match the manifest hash")
+                what = "the laptop's decode" if row["lossy"] else "the raw tile"
+                log(f"   WARNING: {row['n_sample'] - row['lossless_ok']} tiles did not decode to {what} (manifest hash)")
             log(f"   cold random: read {row['cold_random_read_ms_mean']:.3f}±{row['cold_random_read_ms_std']:.3f} ms, "
                 f"decode {row['cold_random_dec_ms_mean']:.3f}±{row['cold_random_dec_ms_std']:.3f} ms per tile; "
                 f"warm read {row['warm_random_read_ms_mean']:.3f} ms; whole map (est.) {row['map_total_s_est']:.2f} s; "
-                f"lossless {row['lossless_ok']}/{row['n_sample']}")
+                f"{'same as laptop' if row['lossy'] else 'lossless'} {row['lossless_ok']}/{row['n_sample']}")
     bench_meta["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     bench_meta["elapsed_s"] = round(time.time() - t_start, 1)
     json.dump(bench_meta, open(os.path.join(a.out, "bench_meta.json"), "w"), indent=2)
