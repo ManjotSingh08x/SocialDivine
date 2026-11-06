@@ -1,0 +1,6 @@
+# Laptop-side Python environment for the whole repo (analysis + tests). Set up once from the repo root:
+#   uv venv --python 3.10 .venv && uv pip install -r requirements.txt
+-r pipemon/analysis/requirements.txt
+-r random-input-profile/analysis/requirements.txt
+-r tile-compression/analysis/requirements.txt
+pytest
