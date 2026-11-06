@@ -14,7 +14,7 @@ CODE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DINOV3_DIR = os.path.join(MODELS_DIR, "dinov3")
 XOFTR_CKPT = os.path.join(MODELS_DIR, "xoftr", "weights_xoftr_640.ckpt")
-XOFTR_REPO = os.path.join(CODE_DIR, "XoFTR")
+XOFTR_REPO = os.environ.get("SD_XOFTR_REPO", os.path.join(CODE_DIR, "XoFTR"))
 
 # ---- map handling -------------------------------------------------------
 STRETCH_PERCENTILES = (2.0, 98.0)    # global map stretch, computed once in preprocess
@@ -31,7 +31,9 @@ TILE_MIN_VALID = 0.6                 # drop tiles with less valid map than this
 EMBED_BATCH = 32
 SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of (lat_sc, lon_sc)
 SEARCH_MARGIN_M = 500.0
-TOP_K = 8                            # candidates passed to fine matching
+TOP_K = 8                            # candidates passed to fine matching (budget permitting)
+MATCH_BATCH = 1                      # candidates per XoFTR pass (one query vs N same-size crops)
+XOFTR_BF16 = False                   # bf16 autocast for XoFTR (validate on the Orin before enabling)
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
 
 # ---- query ---------------------------------------------------------------

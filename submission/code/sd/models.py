@@ -136,14 +136,41 @@ class XoFTRMatcher:
             filled = np.pad(filled, ((0, ph - h), (0, pw - w)), mode="edge")
         return torch.from_numpy(filled)[None, None].to(self.device)
 
+    def _run(self, batch):
+        if settings.XOFTR_BF16 and self.device.type == "cuda":
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                self.model(batch)
+        else:
+            self.model(batch)
+
     @torch.inference_mode()
     def __call__(self, img0, mask0, img1, mask1):
         batch = {"image0": self._tensor(img0, mask0), "image1": self._tensor(img1, mask1)}
-        self.model(batch)
+        self._run(batch)
         p0 = batch["mkpts0_f"].float().cpu().numpy().astype(np.float64)
         p1 = batch["mkpts1_f"].float().cpu().numpy().astype(np.float64)
         conf = batch["mconf_f"].float().cpu().numpy().reshape(-1)
         return p0, p1, conf
+
+    @torch.inference_mode()
+    def match_many(self, img0, mask0, others):
+        """One query against several same-size images in one batched pass.
+
+        others: list of (img1, mask1), all of the same shape. Returns a list of (p0, p1, conf) per item.
+        XoFTR tags every match with its batch index (m_bids).
+        """
+        if not others:
+            return []
+        q = self._tensor(img0, mask0)
+        ims = torch.cat([self._tensor(i, m) for i, m in others], 0)
+        batch = {"image0": q.expand(len(others), -1, -1, -1).contiguous(), "image1": ims}
+        self._run(batch)
+        p0 = batch["mkpts0_f"].float().cpu().numpy().astype(np.float64)
+        p1 = batch["mkpts1_f"].float().cpu().numpy().astype(np.float64)
+        conf = batch["mconf_f"].float().cpu().numpy().reshape(-1)
+        bids = batch.get("m_bids")
+        bids = bids.cpu().numpy() if bids is not None else np.zeros(len(p0), int)
+        return [(p0[bids == b], p1[bids == b], conf[bids == b]) for b in range(len(others))]
 
 
 def warmup(encoder, matcher, log=print):
