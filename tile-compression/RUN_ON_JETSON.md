@@ -60,18 +60,18 @@ What happens:
 1. **Checks.** It confirms JetPack 6, Docker and the stores, then switches to 15 W, so **type your sudo password if asked**. It refuses to run if `jetson_clocks` has locked the clocks. It prints the disk the stores are on.
 2. It prints `Running in the background; safe to disconnect` and starts showing the log.
 3. **`Step 1/2`**: Docker build. The first build pip-installs the three codecs from PyPI.
-4. **`Step 2/2`**: one block per store (`[k/32] b1 100m lz4: …`), then a line with cold random read and decode ms per tile, warm read ms, the whole-map estimate and `lossless N/N`.
+4. **`Step 2/2`**: one block per store (`[k/256] b1 100m jpegls: …`), then a line with cold random read and decode ms per tile, warm read ms, the whole-map estimate and `lossless N/N`.
 
-Check: every store says `lossless N/N`, and `warm read` is clearly below the cold `read`. If the two are about equal, the page-cache eviction didn't work, and the read times aren't cold.
+Check: every store says `lossless N/N` (lossy codecs: `same as laptop N/N`), and `warm read` is clearly below the cold `read`. If the two are about equal, the page-cache eviction didn't work, and the read times aren't cold.
 
 ## 5. Full run
 
-On the laptop, about 15 min with lz4 only. `laptop_all.sh` deletes old results, stores and smoke runs first (`clean.sh`):
+On the laptop, about 2.5–3.5 h with the default codecs (`CODECS_ALL6` without `deflate` saves ~30–40 min). `laptop_all.sh` adds to the latest run by default; `bash laptop_all.sh --clear` deletes old results, stores and smoke runs first (`clean.sh`):
 
 ```bash
 cd tile-compression
-bash laptop_all.sh               # clean, tests, compress -> results/<host>_<stamp>/ + data/stores (~2.5 GB), laptop report
-bash ship_stores.sh              # replaces the Jetson's data/stores
+bash laptop_all.sh               # adds the missing codecs/sizes to the latest run (--clear: start over), laptop report
+bash ship_stores.sh              # sends only new or changed packs (--full: everything)
 ```
 
 On the Jetson:
@@ -81,7 +81,7 @@ cd ~/SocialDivine/tile-compression
 bash run.sh
 ```
 
-There are 32 stores (2 variants × 16 sizes × lz4). With the 2 s cooldown before each, expect something like 5–10 min, depending on the disk. **You can disconnect.** To check on it later: `bash run.sh --attach`.
+There are 256 stores: b1 has 16 sizes × 11 codecs, all6 has 16 × 5. With the 2 s cooldown before each, expect about 20–40 min, depending on the disk. **You can disconnect.** To check on it later: `bash run.sh --attach`.
 
 Variations:
 

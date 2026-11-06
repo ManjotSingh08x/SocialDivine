@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1
 COPY bench/requirements.txt /tmp/requirements.txt
 RUN (python3 -c "import numpy; print('numpy==' + numpy.__version__)" || true) > /tmp/constraints.txt \
  && pip3 install --no-cache-dir --index-url https://pypi.org/simple -c /tmp/constraints.txt -r /tmp/requirements.txt \
- && python3 -c "import zstandard, lz4.frame, blosc2, numpy; print('ok', numpy.__version__, blosc2.__version__)"
+ && python3 -c "import zstandard, lz4.frame, blosc2, imagecodecs, numpy; assert imagecodecs.JPEGLS.available and imagecodecs.JPEGXL.available; print('ok', numpy.__version__, imagecodecs.__version__)"
 
 WORKDIR /bench
 COPY bench/tilecodecs.py bench/decode_bench.py /bench/

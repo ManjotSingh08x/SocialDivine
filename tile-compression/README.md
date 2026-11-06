@@ -19,14 +19,25 @@ The work is split between two machines:
 - `b1`: band 1 only, a stand-in for the 1-band panchromatic Cartosat-3 product. The Pléiades values go up to ~25 000, so they are not 11-bit like Cartosat's; expect Cartosat to compress somewhat better.
 - `all6`: all 6 bands, stored band-planar `(C, h, w)` per tile.
 
-**Codecs:** all lossless and single-threaded. **The default is `lz4` only**, which had the lowest encode and decode latency of the five at every tile size in the first run. On this data it barely compresses (about 2.0 B per valid pixel, against 2 B raw; blosc2 gets about 1.15 B). Pick others with `CODECS="lz4 blosc2"`. zstd-19 on all6 alone takes about 6 h on the laptop.
+**Codecs:** all single-threaded. `b1` (the Cartosat-like band) gets every codec in `CODECS`. `all6` gets `CODECS_ALL6`, the lossless set only, to keep the laptop run to a few hours.
 
-| Key | What |
-|---|---|
-| `zstd-3`, `zstd-19` | Zstandard, levels 3 and 19 |
-| `blosc2` | Blosc2: bitshuffle (2-byte elements), then zstd level 5 |
-| `lz4` | LZ4 frame, default level (fastest decode) |
-| `deflate` | zlib level 6 (what PNG and GeoTIFF use) |
+| Key | Kind | What |
+|---|---|---|
+| `lz4` | lossless | LZ4 frame. Lowest latency, but ~1.0× on this data |
+| `blosc2` | lossless | bitshuffle (2-byte elements) + zstd level 5 |
+| `deflate` | lossless | zlib level 6 (what PNG and GeoTIFF use) |
+| `jpegls` | lossless | JPEG-LS (CharLS), per band |
+| `jpegls-near1/2/3` | near-lossless | JPEG-LS NEAR: **every pixel guaranteed within ±1/2/3 DN** |
+| `jxl` | lossless | JPEG-XL (libjxl), effort 3: about as small as effort 7 here, ~10× faster to encode |
+| `jxl-d0.5`, `jxl-d1`, `jxl-d2` | lossy | JPEG-XL at butteraugli distance 0.5 / 1 / 2 (lower is better), effort 3. Told the data's real bit depth, so quality is relative to the actual range. No error guarantee |
+| `zstd-3`, `zstd-19` | lossless | available, not in the defaults (zstd-19 on all6 takes ~6 h) |
+
+JPEG-LS and JPEG-XL code each band as its own grayscale image.
+
+**Quality (lossy codecs):** max absolute error (DN, and % of the peak), PSNR and SSIM, for the whole map and per tile (mean ± std). They are computed on the laptop over the **valid pixels only**: padding and nodata are excluded.
+- **Peak:** PSNR and SSIM use the 99.9th percentile of the variant's valid values, not the max. Here the max (~25 000) is far above typical values (~600–5000) and would make lossy codecs look much better than they are.
+- **SSIM:** a 7×7 uniform window, matching scikit-image's default (checked in the tests).
+- **Judge lossy settings by max error and by whether matching still works,** not by PSNR alone. JPEG-XL at d0.5 already has worst-pixel errors of ~150 DN.
 
 **Laptop: every kept tile of the scene.** Each tile is encoded once (timed), then decoded in memory (timed) and compared with the source. A tile that doesn't come back bit-identical shows up in `lossless_ok`. Only the codec call is timed, not reading the source.
 
@@ -38,7 +49,7 @@ The work is split between two machines:
 | `cold_seq` | file evicted once, then file order with readahead on | whole-map times: per-tile mean × the map's kept-tile count |
 | `warm_random` | random order, nothing evicted | a check: if warm ≈ cold, the eviction didn't work |
 
-Read (`pread`) and decode are timed separately per tile. Every decoded tile is checked against the length and blake2b hash of its raw bytes, which are recorded in `manifest.json` on the laptop.
+Read (`pread`) and decode are timed separately per tile. Every decoded tile is checked against the length and blake2b hash recorded in `manifest.json` on the laptop: of the raw tile for lossless codecs, and of the laptop's own decode for lossy ones. So the Jetson proves it decodes exactly what the quality was measured on.
 
 **Extrapolation to 100 km:** the compressed size and the times scale by `100 km² ÷ valid area of the kept tiles`. This assumes a fully valid 100 × 100 km map that compresses like this scene. `ext100_n_tiles` is the tile count at 100 km: about 10⁸ at 10 m, so the index alone (24 B per tile) is about 2.4 GB.
 
@@ -62,6 +73,8 @@ Read (`pread`) and decode are timed separately per tile. Every decoded tile is c
 | `bench_meta.json`, `run_meta.json` | power mode before and after, clocks, the disk the stores are on, versions, and which compress run made the stores |
 | `run.log`, `tegrastats.log` | console log; power, temperature and clocks |
 
+**Notebook** (`analysis/compression_visual.ipynb`, laptop): sample tiles before and after each codec. It has error maps and 4× zooms for the lossy ones, error histograms, size-vs-quality charts, gradient and ORB keypoint checks (a proxy for whether matching survives), and the run's statistics as tables and distributions. Open it in VS Code with the repo `.venv` kernel, or execute it headless with `cd tile-compression/analysis && ../../.venv/bin/jupyter-execute --inplace --timeout=-1 compression_visual.ipynb`. It is committed with its outputs, so it can be read on GitHub.
+
 **Analysis** (`analysis/out/`, from `analyze.py`):
 - `report.md`: one table per variant (tile size × codec) with every metric above. Laptop compression and Jetson decompression sit side by side.
 - `combined.csv`
@@ -83,8 +96,8 @@ Read (`pread`) and decode are timed separately per tile. Every decoded tile is c
 | `bench/tilecodecs.py` | the codecs, shared by both |
 | `bench/requirements.txt` | pinned codec versions, the same on both machines |
 | `config.env` | every setting; environment variables override |
-| `laptop_all.sh`, `clean.sh` | the whole laptop side in one go; delete old results, stores and smoke runs |
-| `run_laptop.sh`, `ship_stores.sh`, `run.sh` | laptop compress run, scp to the Jetson, Jetson run |
+| `laptop_all.sh`, `clean.sh` | the whole laptop side in one go. By default (`--add`) it adds only the missing (variant, size, codec) jobs to the latest run, in the same files; `--clear` deletes old results, stores and smoke runs and starts over |
+| `run_laptop.sh`, `ship_stores.sh`, `run.sh` | laptop compress run (`--add` to append), scp to the Jetson (only new or changed packs; `--full` resends all), Jetson run |
 | `analysis/` | `pull_results.sh`, `analyze.py` |
 | `tests/` | `pytest tile-compression/tests` |
 

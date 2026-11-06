@@ -12,11 +12,12 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bench"))
 import compress_bench as cb  # noqa: E402
 import decode_bench as db  # noqa: E402
-from tilecodecs import CODECS  # noqa: E402
+from tilecodecs import CODECS, LOSSY, as_array  # noqa: E402
 
 
 def test_tile_px_and_grid():
-    assert [cb.tile_px_for(m, 0.3) for m in cb.TILE_M] == [3333, 1667, 1333, 1000, 667, 333, 167, 33]
+    assert [cb.tile_px_for(m, 0.3) for m in (1000, 500, 400, 300, 200, 100, 50, 10)] == [3333, 1667, 1333, 1000, 667, 333, 167, 33]
+    assert len(cb.TILE_M) == 16
     assert cb.grid(13840, 22096, 3333) == (5, 7)
     assert cb.grid(100, 100, 50) == (2, 2)
 
@@ -45,11 +46,53 @@ def test_ship_count():
     assert cb.ship_count(2, 100_000_000, 300, 48, 3) == 2         # never more than kept
 
 
+def smooth_tile(bands=2, n=64, seed=0):
+    """11-bit image-like data (smooth + noise), so image codecs behave as on real tiles."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:n, 0:n]
+    base = 800 + 600 * np.sin(xx / 7.0) * np.cos(yy / 11.0)
+    return np.stack([np.clip(base + 40 * b + rng.normal(0, 15, (n, n)), 1, 2047) for b in range(bands)]).astype(np.uint16)
+
+
 @pytest.mark.parametrize("codec", list(CODECS))
 def test_codec_round_trip(codec):
-    enc, dec = CODECS[codec]()
-    x = np.random.default_rng(0).integers(0, 2048, size=(6, 33, 33), dtype=np.uint16)  # 11-bit
-    assert dec(enc(x.data)) == x.tobytes()
+    enc, dec = CODECS[codec](bits=11)
+    for x in (smooth_tile(6, 33), smooth_tile(1, 64)):
+        y = as_array(dec(enc(x), x.shape), x.shape)
+        err = np.abs(y.astype(np.int64) - x).max()
+        if codec not in LOSSY:
+            assert np.array_equal(y, x)
+        elif LOSSY[codec] is not None:
+            assert err <= LOSSY[codec]                      # JPEG-LS NEAR guarantee
+        else:
+            assert err < 400                                 # JPEG-XL lossy: close, no guarantee
+
+
+def test_ssim_matches_skimage():
+    from skimage.metrics import structural_similarity
+    x = smooth_tile(1, 80)[0]
+    y = np.clip(x.astype(np.int64) + np.random.default_rng(3).integers(-30, 31, x.shape), 0, 2047).astype(np.uint16)
+    ref = structural_similarity(x, y, data_range=2047)
+    pad = (cb.SSIM_WIN - 1) // 2
+    assert cb.ssim_map(x, y, 2047)[pad:-pad, pad:-pad].mean() == pytest.approx(ref, abs=1e-4)
+
+
+def test_lossy_quality_columns_and_jetson_check(tmp_path):
+    arr = np.concatenate([smooth_tile(6, 40, 1), np.zeros((6, 40, 40), dtype=np.uint16)], axis=2)  # right half nodata
+    rows, _, stores = compress(tmp_path, arr, "--tile-m", "20", "--codecs", "lz4", "jpegls-near2", "jxl-d1",
+                               "--codecs-for", "all6=lz4", "--skip-zero-frac", "0.5")
+    by = {(r["variant"], r["codec"]): r for r in rows}
+    assert set(by) == {("b1", "lz4"), ("b1", "jpegls-near2"), ("b1", "jxl-d1"), ("all6", "lz4")}
+    lz, near, jxl = by["b1", "lz4"], by["b1", "jpegls-near2"], by["b1", "jxl-d1"]
+    assert lz["lossy"] == "0" and float(lz["map_max_err"]) == 0 and float(lz["map_ssim"]) == 1
+    assert near["lossy"] == "1" and int(near["map_max_err"]) <= 2 and int(near["bound_ok"]) == int(near["n_kept"]) == 4
+    assert 0 < float(near["map_psnr_db"]) < 200 and 0.9 < float(near["map_ssim"]) <= 1
+    assert float(jxl["map_psnr_db"]) > 20 and float(jxl["psnr_peak"]) < 2048
+    db.main(["--stores", str(stores), "--out", str(tmp_path / "dec"), "--warmup", "1"])
+    with open(tmp_path / "dec" / "decode_summary.csv") as f:
+        drows = list(csv.DictReader(f))
+    assert all(int(d["lossless_ok"]) == int(d["n_sample"]) for d in drows)   # Jetson-side decode == laptop decode
+    assert {d["lossy"] for d in drows} == {"0", "1"}
 
 
 def compress(tmp_path, arr, *extra, gsd=1.0):
@@ -163,3 +206,68 @@ def test_power_mode_guard(tmp_path, monkeypatch):
     monkeypatch.setenv("POWER_MODE", "MAXN")
     with pytest.raises(SystemExit):
         db.main(["--stores", str(tmp_path), "--out", str(tmp_path / "o"), "--require-power-mode", "15W"])
+
+
+def test_append_adds_only_missing_jobs(tmp_path):
+    arr = np.concatenate([smooth_tile(6, 40, 4), np.zeros((6, 40, 20), dtype=np.uint16)], axis=2)
+    rows, out, stores = compress(tmp_path, arr, "--tile-m", "20", "10", "--codecs", "lz4", "--skip-zero-frac", "0.5")
+    first = json.loads((stores / "manifest.json").read_text())
+    ship0 = {(s["variant"], s["tile_m"]): {(e[0], e[1]) for e in s["entries"]} for s in first["stores"]}
+    lz4_pack = (stores / "b1_20m_lz4.pack").read_bytes()
+
+    # add a codec and a tile size; lz4 at 20/10 m must not run again
+    cb.main(["--input", str(tmp_path / "in.npy"), "--out", str(out), "--stores", str(stores), "--warmup", "1",
+             "--tile-m", "20", "10", "5", "--codecs", "lz4", "jpegls", "--skip-zero-frac", "0.5", "--append"])
+    with open(out / "compress_summary.csv") as f:
+        rows2 = list(csv.DictReader(f))
+    keys = [(r["variant"], float(r["tile_m"]), r["codec"]) for r in rows2]
+    assert len(keys) == len(set(keys)) == 2 * 3 * 2                      # no duplicates, every job once
+    assert rows2[:len(rows)] == rows                                     # old rows untouched
+    with open(out / "tile_counts.csv") as f:
+        assert sorted((r["variant"], float(r["tile_m"])) for r in csv.DictReader(f)) == sorted(
+            (v, t) for v in ("b1", "all6") for t in (20.0, 10.0, 5.0))
+    m = json.loads((stores / "manifest.json").read_text())
+    assert m["run"] == first["run"] and len(m["stores"]) == 12
+    for s in m["stores"]:
+        if (s["variant"], s["tile_m"]) in ship0:                         # new codec shipped on the same tiles
+            assert {(e[0], e[1]) for e in s["entries"]} == ship0[s["variant"], s["tile_m"]]
+    assert (stores / "b1_20m_lz4.pack").read_bytes() == lz4_pack       # old packs not rewritten
+    with gzip.open(out / "tiles_b1.csv.gz", "rt") as f:                 # appended gzip member reads as one file
+        lines = f.read().splitlines()
+    assert lines[0].startswith("tile_m,") and sum(l.startswith("tile_m,") for l in lines) == 1
+    meta = json.loads((out / "bench_meta.json").read_text())
+    assert len(meta["appends"]) == 1 and len(meta["appends"][0]["jobs"]) == 8   # per variant: jpegls x 2 sizes + both codecs at 5 m
+    assert meta["variant_codecs"]["b1"] == ["lz4", "jpegls"]
+    db.main(["--stores", str(stores), "--out", str(tmp_path / "dec"), "--warmup", "1"])   # Jetson side reads the merged manifest
+    with open(tmp_path / "dec" / "decode_summary.csv") as f:
+        assert all(int(d["lossless_ok"]) == int(d["n_sample"]) for d in csv.DictReader(f))
+
+    # nothing left: a second append runs no job
+    cb.main(["--input", str(tmp_path / "in.npy"), "--out", str(out), "--stores", str(stores), "--warmup", "1",
+             "--tile-m", "20", "10", "5", "--codecs", "lz4", "jpegls", "--skip-zero-frac", "0.5", "--append"])
+    with open(out / "compress_summary.csv") as f:
+        assert len(list(csv.DictReader(f))) == 12
+
+
+def test_append_refuses_changed_settings_and_redoes_interrupted_job(tmp_path):
+    arr = smooth_tile(1, 40, 5)
+    _, out, stores = compress(tmp_path, arr, "--variants", "b1", "--tile-m", "20", "--codecs", "lz4")
+    with pytest.raises(SystemExit):
+        cb.main(["--input", str(tmp_path / "in.npy"), "--out", str(out), "--stores", str(stores), "--variants", "b1",
+                 "--tile-m", "20", "--codecs", "lz4", "--skip-zero-frac", "0.5", "--append"])
+    # simulate an interrupted job: its store is in the manifest but its summary row never got written
+    m = json.loads((stores / "manifest.json").read_text())
+    ghost = dict(m["stores"][0], codec="jpegls", file="b1_20m_jpegls.pack")
+    m["stores"].append(ghost)
+    (stores / "manifest.json").write_text(json.dumps(m))
+    cb.main(["--input", str(tmp_path / "in.npy"), "--out", str(out), "--stores", str(stores), "--variants", "b1",
+             "--tile-m", "20", "--codecs", "lz4", "jpegls", "--append", "--warmup", "1"])
+    m = json.loads((stores / "manifest.json").read_text())
+    assert [s["codec"] for s in m["stores"]] == ["lz4", "jpegls"]       # ghost dropped, job redone once
+
+
+def test_append_without_run_refused(tmp_path):
+    np.save(tmp_path / "in.npy", smooth_tile(1, 20))
+    (tmp_path / "meta.json").write_text(json.dumps({"gsd": 1.0, "sha256": "x"}))
+    with pytest.raises(SystemExit):
+        cb.main(["--input", str(tmp_path / "in.npy"), "--out", str(tmp_path / "o"), "--stores", str(tmp_path / "s"), "--append"])
