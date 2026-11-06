@@ -8,12 +8,15 @@ AGENTS.md
 data/
 data-reference/
 datasets/
+data-ref2
 reference/
 ref_region/
 dev_set/
 blind_set/
 raw/
 ProblemStatement.pdf
+team_kit-20261106T094243Z-1-001/
+submission/
 
 *.tif
 *.tiff

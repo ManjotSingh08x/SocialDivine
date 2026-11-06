@@ -6,7 +6,6 @@ strictly >95% non-black, finite, unmasked pixels, full windows only.
 
 import argparse
 import csv
-from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -84,107 +83,93 @@ def main():
         parser.error("Choose a new empty output directory; partial runs must not be reused.")
     candidates = ([args.input] if args.input.is_file() else
                   sorted(path for path in args.input.rglob("*") if path.suffix.lower() in RASTER_SUFFIXES))
-    if not candidates:
-        parser.error("No satellite raster files found in input.")
+    # Exactly one satellite map is expected; rasters with < 3 bands (DEM/mono) are ignored.
+    rgb_rasters = []
+    for path in candidates:
+        with rasterio.open(path) as probe:
+            if probe.count >= 3:
+                rgb_rasters.append(path)
+            else:
+                print(f"Ignoring {path}: fewer than 3 bands (DEM/mono).", flush=True)
+    if len(rgb_rasters) != 1:
+        parser.error(f"Expected exactly one satellite map (>= 3 bands) in input, found {len(rgb_rasters)}: "
+                     f"{[str(p) for p in rgb_rasters]}. Point --input at the single map file.")
+    source_path = rgb_rasters[0]
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "patches").mkdir()
     (args.output / "masks").mkdir()
+    start = time.perf_counter()
+    size = args.patch_size
+    tiles = []
+    kept = rejected = 0
+    # Bound GDAL caching; read each full-width row strip once, not once per tile.
+    with rasterio.Env(GDAL_CACHEMAX=512 * 1024**2), rasterio.open(source_path) as src, \
+            (args.output / "patch_filter.csv").open("w", newline="", encoding="utf-8") as stream:
+        if src.crs is None or src.transform.is_identity:
+            raise ValueError(f"Missing usable affine georeferencing in {source_path}.")
+        bands = choose_bands(src, args.rgb_bands)
+        low, high, stretch = scene_stretch(src, bands, args.sample_side, args.percentiles)
+        crs_wkt = src.crs.to_wkt()
+        rows, cols = src.height // size, src.width // size
+        # Kept because anything that later reads pixels from the GeoTIFF must reuse this exact uint8 conversion.
+        source = {
+            "file": str(source_path.resolve()), "crs_wkt": crs_wkt, "rgb_bands": bands,
+            "stretch": stretch, "stretch_low": low.tolist(), "stretch_high": high.tolist(),
+            "percentiles": args.percentiles, "sample_side": args.sample_side,
+        }
+        print(f"Source: {source_path}; RGB={bands}; full windows={rows * cols}", flush=True)
+        writer = csv.DictWriter(stream, fieldnames=["row_off", "col_off", "valid_pixels",
+                                                   "total_pixels", "valid_fraction", "accepted", "file"])
+        writer.writeheader()
+        for row in range(rows):
+            row_off = row * size
+            strip_window = Window(0, row_off, cols * size, size)
+            strip = src.read(bands, window=strip_window)
+            masks = src.read_masks(bands, window=strip_window)
+            for col in range(cols):
+                col_off = col * size
+                raw = strip[:, :, col_off:col_off + size]
+                valid = valid_pixels(raw, masks[:, :, col_off:col_off + size])
+                count = int(valid.sum())
+                fraction = count / (size * size)
+                accepted = fraction > args.min_valid_fraction
+                filename = f"patches/r{row:05d}_c{col:05d}.png" if accepted else ""
+                writer.writerow({"row_off": row_off, "col_off": col_off, "valid_pixels": count,
+                                 "total_pixels": size * size, "valid_fraction": fraction,
+                                 "accepted": accepted, "file": filename})
+                if not accepted:
+                    rejected += 1
+                    continue
+                safe = np.where(valid[None], raw, 0).astype(np.float32)
+                scaled = np.clip((safe - low[:, None, None]) /
+                                 (high - low)[:, None, None], 0, 1)
+                rgb = np.rint(scaled * 255).astype(np.uint8)
+                rgb[:, ~valid] = 0
+                Image.fromarray(rgb.transpose(1, 2, 0)).save(args.output / filename)
+                mask_file = "masks/" + Path(filename).name
+                Image.fromarray(valid.astype(np.uint8) * 255).save(args.output / mask_file)
+                transform = src.window_transform(Window(col_off, row_off, size, size))
+                kept += 1
+                tiles.append({
+                    "file": filename, "sha256": sha256(args.output / filename),
+                    "source_window": {"col_off": col_off, "row_off": row_off, "width": size, "height": size},
+                    "width": size, "height": size, "valid_pixels": count,
+                    "valid_fraction": fraction, "valid_mask": mask_file,
+                    "valid_mask_sha256": sha256(args.output / mask_file),
+                    "crs_wkt": crs_wkt, "pixel_to_map_corner": list(transform)[:6],
+                })
+            print(f"  strip {row + 1}/{rows}: kept={kept}, rejected={rejected}", flush=True)
     manifest = {
-        "kind": "local_reference_patches", "source_root": str(args.input.resolve()),
-        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "kind": "local_reference_patches", "source": source,
         "patch_size": args.patch_size, "stride": args.patch_size,
         "min_valid_fraction_exclusive": args.min_valid_fraction,
         "validity_rule": "raw RGB: any channel nonzero, all channels finite, all RGB GDAL masks valid",
         "validity_before_uint8_conversion": True, "edge_policy": "discard incomplete right/bottom windows",
-        "licence": "User-supplied reference imagery; retain supplier terms. Not declared public domain.",
-        "sources": [], "skipped_sources": [], "tiles": [],
+        "tiles": tiles,
         "preparation_script_sha256": sha256(Path(__file__)),
     }
-    start = time.perf_counter()
-    size = args.patch_size
-    with (args.output / "patch_filter.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["source", "row_off", "col_off", "valid_pixels",
-                                                   "total_pixels", "valid_fraction", "accepted", "file"])
-        writer.writeheader()
-        # Bound GDAL caching; read each full-width row strip once, not once per tile.
-        with rasterio.Env(GDAL_CACHEMAX=512 * 1024**2):
-            for source_path in candidates:
-                with rasterio.open(source_path) as src:
-                    if src.count < 3:
-                        manifest["skipped_sources"].append({"file": str(source_path), "reason": "fewer than 3 bands (DEM/mono)"})
-                        continue
-                    if src.crs is None or src.transform.is_identity:
-                        raise ValueError(f"Missing usable affine georeferencing in {source_path}.")
-                    bands = choose_bands(src, args.rgb_bands)
-                    low, high, stretch = scene_stretch(src, bands, args.sample_side, args.percentiles)
-                    source_index = len(manifest["sources"])
-                    rows, cols = src.height // size, src.width // size
-                    source_info = {
-                        "file": str(source_path.resolve()), "file_size_bytes": source_path.stat().st_size,
-                        "file_mtime_ns": source_path.stat().st_mtime_ns,
-                        "width": src.width, "height": src.height, "band_count": src.count,
-                        "rgb_bands": bands, "rgb_dtypes": [src.dtypes[b - 1] for b in bands],
-                        "colorinterp": [colour.name for colour in src.colorinterp],
-                        "nodata": [str(src.nodatavals[b - 1]) for b in bands],
-                        "crs_wkt": src.crs.to_wkt(), "transform": list(src.transform)[:6],
-                        "stretch": stretch, "stretch_low": low.tolist(), "stretch_high": high.tolist(),
-                        "sample_side": args.sample_side, "percentiles": args.percentiles,
-                        "full_windows": rows * cols, "kept": 0, "rejected": 0,
-                        "discarded_right_pixels": src.width % size,
-                        "discarded_bottom_pixels": src.height % size,
-                    }
-                    manifest["sources"].append(source_info)
-                    print(f"Source: {source_path}; RGB={bands}; full windows={rows * cols}", flush=True)
-                    if not rows or not cols:
-                        continue
-                    for row in range(rows):
-                        row_off = row * size
-                        strip_window = Window(0, row_off, cols * size, size)
-                        strip = src.read(bands, window=strip_window)
-                        masks = src.read_masks(bands, window=strip_window)
-                        for col in range(cols):
-                            col_off = col * size
-                            raw = strip[:, :, col_off:col_off + size]
-                            valid = valid_pixels(raw, masks[:, :, col_off:col_off + size])
-                            count = int(valid.sum())
-                            fraction = count / (size * size)
-                            accepted = fraction > args.min_valid_fraction
-                            filename = f"patches/s{source_index:03d}_r{row:05d}_c{col:05d}.png" if accepted else ""
-                            writer.writerow({"source": str(source_path), "row_off": row_off,
-                                             "col_off": col_off, "valid_pixels": count,
-                                             "total_pixels": size * size, "valid_fraction": fraction,
-                                             "accepted": accepted, "file": filename})
-                            if not accepted:
-                                source_info["rejected"] += 1
-                                continue
-                            safe = np.where(valid[None], raw, 0).astype(np.float32)
-                            scaled = np.clip((safe - low[:, None, None]) /
-                                             (high - low)[:, None, None], 0, 1)
-                            rgb = np.rint(scaled * 255).astype(np.uint8)
-                            rgb[:, ~valid] = 0
-                            Image.fromarray(rgb.transpose(1, 2, 0)).save(args.output / filename)
-                            mask_file = "masks/" + Path(filename).name
-                            Image.fromarray(valid.astype(np.uint8) * 255).save(args.output / mask_file)
-                            transform = src.window_transform(Window(col_off, row_off, size, size))
-                            source_info["kept"] += 1
-                            manifest["tiles"].append({
-                                "file": filename, "sha256": sha256(args.output / filename),
-                                "area": source_path.stem, "source_index": source_index,
-                                "source_window": {"col_off": col_off, "row_off": row_off, "width": size, "height": size},
-                                "width": size, "height": size, "valid_pixels": count,
-                                "valid_fraction": fraction, "valid_mask": mask_file,
-                                "valid_mask_sha256": sha256(args.output / mask_file),
-                                "crs_wkt": src.crs.to_wkt(), "pixel_to_map_corner": list(transform)[:6],
-                            })
-                        print(f"  strip {row + 1}/{rows}: kept={source_info['kept']}, rejected={source_info['rejected']}", flush=True)
-                    (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     manifest["preparation_seconds"] = time.perf_counter() - start
-    manifest["summary"] = {
-        "full_windows": sum(src["full_windows"] for src in manifest["sources"]),
-        "kept": len(manifest["tiles"]),
-        "rejected": sum(src["rejected"] for src in manifest["sources"]),
-        "skipped_sources": len(manifest["skipped_sources"]),
-    }
+    manifest["summary"] = {"full_windows": rows * cols, "kept": kept, "rejected": rejected}
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     (args.output / "preparation_summary.json").write_text(
         json.dumps({**manifest["summary"], "preparation_seconds": manifest["preparation_seconds"]}, indent=2), encoding="utf-8")
