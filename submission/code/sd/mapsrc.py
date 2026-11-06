@@ -1,0 +1,181 @@
+"""Satellite map access: one north-up, metric grid for every crop.
+
+`MapSet.render(lat0, lon0, gsd, w, h)` returns a (h, w) float32 image in
+[0, 1] and a validity mask. Pixel (u, v) of the result sits at
+east = (u + 0.5 - w/2) * gsd, north = (h/2 - v - 0.5) * gsd metres from
+(lat0, lon0). Row 0 is the north edge. This is the same grid convention as
+the north-up query (sd/query.py), so the two images can be matched
+directly and a pixel of the crop converts to WGS84 exactly.
+
+Reading: fine crops come from the GeoTIFF itself (decimated by at most
+MAX_NATIVE_DECIMATION). Coarser crops come from the uint8 pyramid that
+code/preprocess writes, because a decimated read of a 0.3 m GeoTIFF
+without overviews touches every source pixel.
+"""
+import json
+import math
+import os
+
+import cv2
+import numpy as np
+import rasterio
+from rasterio.enums import ColorInterp, Resampling
+from rasterio.warp import transform_bounds
+from rasterio.windows import Window
+
+from . import geo, settings
+
+CTRL = 17  # control points per axis for the crop -> map pixel mapping
+
+
+def grey_bands(ds):
+    """1-based band indexes averaged into one grey channel."""
+    if ds.count == 1:
+        return [1]
+    ci = {c: i + 1 for i, c in enumerate(ds.colorinterp)}
+    if all(c in ci for c in (ColorInterp.red, ColorInterp.green, ColorInterp.blue)):
+        return [ci[ColorInterp.red], ci[ColorInterp.green], ci[ColorInterp.blue]]
+    return [1, 2, 3]
+
+
+def _interp_grid(g, h, w):
+    """Bilinear upsampling of a (CTRL, CTRL) grid sampled at linspace(0, w-1) x linspace(0, h-1)."""
+    xs = np.linspace(0, CTRL - 1, w)
+    ys = np.linspace(0, CTRL - 1, h)
+    x0 = np.minimum(xs.astype(int), CTRL - 2)
+    y0 = np.minimum(ys.astype(int), CTRL - 2)
+    fx, fy = (xs - x0)[None, :], (ys - y0)[:, None]
+    a = g[y0][:, x0]
+    b = g[y0][:, x0 + 1]
+    c = g[y0 + 1][:, x0]
+    d = g[y0 + 1][:, x0 + 1]
+    return ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy).astype(np.float32)
+
+
+class MapSource:
+    """One GeoTIFF of /data/map plus its stretch and (optional) pyramid."""
+
+    def __init__(self, path, stretch=None, pyramid=None):
+        self.path = path
+        self.ds = rasterio.open(path)
+        self.bands = grey_bands(self.ds)
+        self.nodata = self.ds.nodata
+        self.crs = self.ds.crs
+        self.inv = ~self.ds.transform
+        w, s, e, n = transform_bounds(self.crs, geo.WGS84, *self.ds.bounds, densify_pts=21)
+        self.bounds_wgs84 = (w, s, e, n)
+        self.stretch = stretch or compute_stretch(self.ds, self.bands, self.nodata)
+        self.pyramid = {}  # factor -> np.memmap (H/f, W/f) uint8; 0 = no data, 1..255 = 0..1
+        for f, p in (pyramid or {}).items():
+            if os.path.isfile(p):
+                self.pyramid[int(f)] = np.load(p, mmap_mode="r")
+
+    # -- reading -----------------------------------------------------------
+    def _native(self, c0, r0, c1, r1, q):
+        """Grey float [0,1] + valid of native window [c0,c1) x [r0,r1), decimated by integer q."""
+        win = Window(c0, r0, c1 - c0, r1 - r0)
+        oh, ow = max(1, math.ceil((r1 - r0) / q)), max(1, math.ceil((c1 - c0) / q))
+        data = self.ds.read(self.bands, window=win, out_shape=(len(self.bands), oh, ow),
+                            resampling=Resampling.average if q > 1 else Resampling.nearest).astype(np.float32)
+        valid = data[0] != (self.nodata if self.nodata is not None else 0)
+        grey = data.mean(axis=0)
+        lo, hi = self.stretch
+        img = np.clip((grey - lo) / (hi - lo), 0, 1)
+        img[~valid] = 0
+        return img, valid, (c1 - c0) / ow, (r1 - r0) / oh
+
+    def render(self, lat0, lon0, gsd, w, h):
+        """Crop (h, w) at gsd m/px centred on (lat0, lon0); (None, None) if it misses this map."""
+        u = np.linspace(0, w - 1, CTRL)
+        v = np.linspace(0, h - 1, CTRL)
+        uu, vv = np.meshgrid(u, v)
+        east = (uu + 0.5 - w / 2) * gsd
+        north = (h / 2 - vv - 0.5) * gsd
+        x, y = geo.local_to_crs(east, north, lat0, lon0, self.crs)
+        col, row = self.inv * (np.asarray(x), np.asarray(y))  # continuous, pixel centre at k + 0.5
+        cmin, cmax, rmin, rmax = col.min(), col.max(), row.min(), row.max()
+        if cmax < 0 or rmax < 0 or cmin > self.ds.width or rmin > self.ds.height:
+            return None, None
+        # native source pixels per output pixel
+        s = max(float(np.hypot(col[0, -1] - col[0, 0], row[0, -1] - row[0, 0])) / max(w - 1, 1), 1e-9)
+        c0, r0 = max(0, int(math.floor(cmin)) - 2), max(0, int(math.floor(rmin)) - 2)
+        c1, r1 = min(self.ds.width, int(math.ceil(cmax)) + 3), min(self.ds.height, int(math.ceil(rmax)) + 3)
+        if c1 <= c0 or r1 <= r0:
+            return None, None
+        factors = [f for f in self.pyramid if f <= s]
+        if s > settings.MAX_NATIVE_DECIMATION + 1 and factors:
+            f = max(factors)
+            p = self.pyramid[f]
+            pc0, pr0 = c0 // f, r0 // f
+            pc1, pr1 = min(p.shape[1], -(-c1 // f)), min(p.shape[0], -(-r1 // f))
+            block = np.asarray(p[pr0:pr1, pc0:pc1])
+            src = np.where(block > 0, (block.astype(np.float32) - 1) / 254, 0).astype(np.float32)
+            valid = block > 0
+            mx = (col / f - pc0 - 0.5)
+            my = (row / f - pr0 - 0.5)
+        else:
+            q = int(min(settings.MAX_NATIVE_DECIMATION, max(1, math.floor(s))))
+            src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
+            mx = (col - c0) / sx - 0.5
+            my = (row - r0) / sy - 0.5
+        map_x, map_y = _interp_grid(mx, h, w), _interp_grid(my, h, w)
+        img = cv2.remap(src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        cov = cv2.remap(valid.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        return img, cov >= 0.999
+
+
+class MapSet:
+    """All map files. Crops that cross files are filled from the next file where the first has no data."""
+
+    def __init__(self, sources):
+        self.sources = sources
+
+    @classmethod
+    def from_index(cls, index, map_dir=None, preprocess_dir=None):
+        map_dir = map_dir or settings.MAP_DIR
+        preprocess_dir = preprocess_dir or settings.PREPROCESS_DIR
+        out = []
+        for m in index["maps"]:
+            pyr = {f: os.path.join(preprocess_dir, p) for f, p in m.get("pyramid", {}).items()}
+            out.append(MapSource(os.path.join(map_dir, m["file"]), tuple(m["stretch"]), pyr))
+        return cls(out)
+
+    def render(self, lat0, lon0, gsd, w, h):
+        img = np.zeros((h, w), np.float32)
+        valid = np.zeros((h, w), bool)
+        half_m = 0.5 * math.hypot(w, h) * gsd
+        m_lat, m_lon = geo.m_per_deg(lat0)
+        dlat, dlon = half_m / m_lat, half_m / m_lon
+        for src in self.sources:
+            bw, bs, be, bn = src.bounds_wgs84
+            if lon0 + dlon < bw or lon0 - dlon > be or lat0 + dlat < bs or lat0 - dlat > bn:
+                continue
+            i, m = src.render(lat0, lon0, gsd, w, h)
+            if i is None:
+                continue
+            take = m & ~valid
+            img[take] = i[take]
+            valid |= take
+            if valid.all():
+                break
+        return img, valid
+
+
+def compute_stretch(ds, bands, nodata, percentiles=None):
+    """Global (lo, hi) of the grey channel from a <= 4096 px decimated read."""
+    lo_p, hi_p = percentiles or settings.STRETCH_PERCENTILES
+    scale = min(1.0, 4096 / max(ds.width, ds.height))
+    oh, ow = max(1, int(ds.height * scale)), max(1, int(ds.width * scale))
+    small = ds.read(bands, out_shape=(len(bands), oh, ow), resampling=Resampling.nearest).astype(np.float64)
+    valid = small[0] != (nodata if nodata is not None else 0)
+    grey = small.mean(axis=0)[valid]
+    if grey.size == 0:
+        raise ValueError(f"{ds.name}: no valid pixels")
+    lo, hi = np.percentile(grey, [lo_p, hi_p])
+    return float(lo), float(hi if hi > lo else lo + 1)
+
+
+def load_index(preprocess_dir=None):
+    with open(os.path.join(preprocess_dir or settings.PREPROCESS_DIR, "index.json")) as f:
+        return json.load(f)
