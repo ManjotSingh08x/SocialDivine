@@ -1,0 +1,5 @@
+# Use the existing torch/torchvision builds in /home/box/uav_env (including CUDA support).
+torch>=2.2,<3
+torchvision>=0.17,<1
+transformers==4.57.1
+Pillow>=10,<13
