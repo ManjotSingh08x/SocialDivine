@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Team 0000 Mid-Term Design Note</title>
+<style>
+  @page { size: A4; margin: 18mm 17mm 18mm 17mm; }
+  :root { --ink: #1b1f24; --muted: #5a6270; --rule: #d5d9df; --accent: #1f5f8b; --bg: #ffffff; }
+  body { font: 10.5pt/1.42 "Source Serif 4", "Georgia", serif; color: var(--ink); background: var(--bg); margin: 0; }
+  h1 { font: 600 20pt/1.2 "Inter", "Helvetica Neue", Arial, sans-serif; margin: 0 0 4pt; }
+  h2 { font: 600 13pt/1.25 "Inter", "Helvetica Neue", Arial, sans-serif; color: var(--accent); margin: 16pt 0 5pt;
+       border-bottom: 1px solid var(--rule); padding-bottom: 2pt; break-after: avoid; }
+  h3 { font: 600 10.5pt/1.3 "Inter", "Helvetica Neue", Arial, sans-serif; margin: 10pt 0 3pt; break-after: avoid; }
+  p, li { margin: 0 0 5pt; }
+  ul, ol { padding-left: 16pt; margin: 0 0 6pt; }
+  code, .mono { font: 9pt/1.3 "JetBrains Mono", "DejaVu Sans Mono", monospace; }
+  table { border-collapse: collapse; width: 100%; margin: 5pt 0 9pt; font-size: 9.2pt; break-inside: avoid; }
+  th, td { border-bottom: 1px solid var(--rule); padding: 3pt 5pt; text-align: left; vertical-align: top; }
+  th { font-family: "Inter", "Helvetica Neue", Arial, sans-serif; font-weight: 600; border-bottom: 1.5px solid var(--ink); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .title { break-after: page; padding-top: 70mm; }
+  .title .sub { color: var(--muted); font-size: 12pt; margin-bottom: 18pt; }
+  .meta td { border: 0; padding: 2pt 8pt 2pt 0; }
+  .todo { background: #fff3c4; padding: 0 2pt; }
+  figure { margin: 6pt 0 10pt; break-inside: avoid; }
+  figcaption { color: var(--muted); font-size: 9pt; }
+  pre.flow { font: 8.6pt/1.35 "DejaVu Sans Mono", monospace; background: #f5f7f9; border: 1px solid var(--rule);
+             padding: 6pt 8pt; white-space: pre; overflow: hidden; }
+</style>
+</head>
+<body>
+
+<section class="title">
+  <h1>UAV Visual Geo-Localisation — Mid-Term Design Note</h1>
+  <div class="sub">Thermal (LWIR) frame to optical satellite map, on a Jetson Orin NX 16 GB at 15 W</div>
+  <table class="meta">
+    <tr><td>Team</td><td><b>0000</b></td></tr>
+    <tr><td>Submission</td><td>Mid-term, Tech Meet 15.0, ideaForge UAV Visual Geo-Localisation</td></tr>
+    <tr><td>Freeze value</td><td class="mono"><span class="todo">{{FREEZE_VALUE}}</span></td></tr>
+    <tr><td>Evidence</td><td><code>evidence/</code> (harness run of <code>frozen/</code>, 15 W), <code>evidence/reproduce.sh</code></td></tr>
+  </table>
+</section>
+
+<h2>1. Approach</h2>
+<p>Each frame is localised on its own in three stages: <b>geometric normalisation</b> of the thermal frame using its
+metadata, <b>coarse retrieval</b> of the right satellite area inside the 5 km prior with a global descriptor, and
+<b>fine cross-modal matching</b> of the frame against satellite crops of the retrieved candidates. The fit gives the
+UAV position. A reject step decides between <code>match</code> and <code>no_match</code>.</p>
+
+<pre class="flow">16-bit LWIR 320x256 + metadata row
+  | undistort (K, k1-k3, p1-p2) -> 2-98 % stretch -> NED rays, R = Rz(yaw) Ry(pitch) Rx(roll), nadir mount
+  | flat ground at AGL = alt  ->  north-up image at GSD = AGL / fx, UAV nadir pixel known
+  v
+coarse:  north-up preview 256 x 256 -> DINOv3 ViT-L/16 CLS  --cosine-->  map tiles (11 GSD levels, 50 % overlap)
+         only tiles within 5 km + 0.5 km + footprint of (lat_sc, lon_sc); scale level from the preview GSD; NMS; top-8
+  v
+fine:    per candidate: satellite crop on the SAME north-up metric grid (query extent + 1/2 tile per side)
+         XoFTR (visible-thermal matcher) -> MAGSAC homography -> UAV nadir pixel -> crop pixel -> WGS84
+  v
+reject:  inliers, inlier ratio, homography scale ~1 and rotation < 30 deg, UAV inside crop, inside the prior</pre>
+
+<h3>1.1 Use of the metadata</h3>
+<ul>
+  <li><b>Camera model.</b> Lens distortion is removed with the supplied OpenCV coefficients before any geometry.</li>
+  <li><b>Attitude and altitude.</b> Every pixel ray is rotated into local NED with the body-to-NED attitude
+      (ZYX) and the nominal nadir mount, and intersected with flat ground at AGL = <code>alt</code>. The result is a
+      <i>north-up, metric</i> image whose scale is known. This removes rotation and scale from the cross-modal
+      problem, so the matcher only has to solve a near-translation, and the reject step can test that the fitted
+      homography really has scale ≈ 1 and small rotation.</li>
+  <li><b>Search prior.</b> Only tiles whose centre can lie within 5 km (+0.5 km margin + footprint offset) of
+      <code>(lat_sc, lon_sc)</code> are ranked, and an answer outside the prior is rejected.</li>
+  <li><b>Scale.</b> The tile level used for retrieval is the one closest (in log scale) to the query preview GSD.</li>
+</ul>
+
+<h3>1.2 One metric grid for map and query</h3>
+<p>Satellite crops are rendered on a local azimuthal-equidistant, north-up grid centred on each candidate
+(closed form on the WGS84 radii, within 3 cm of PROJ out to 5 km), whatever the CRS of the map. Tiles in
+preprocessing and crops at run time use the same renderer. A crop pixel therefore converts to WGS84 exactly,
+and a GeoTIFF in UTM or in geographic coordinates is handled the same way. Coarse crops are read from a uint8
+pyramid (factors 4–64) that preprocessing writes, because decimated reads of a 0.3 m GeoTIFF without overviews
+touch every source pixel.</p>
+
+<h3>1.3 Why these models</h3>
+<p><b>DINOv3</b> features are robust enough across appearance changes for a global descriptor; the thermal and the
+optical tile are compared at the same ground footprint, so the descriptor only has to recognise the layout (roads,
+field boundaries, built-up blocks). <b>XoFTR</b> is a detector-free matcher trained for visible–thermal pairs, which
+is the modality gap of this task; it gives the dense, sub-pixel correspondences needed for errors well below
+σ = √(8² + (3·GSD)²) m.</p>
+
+<h2>2. Data and models</h2>
+<p>See <code>DECLARATIONS.md</code>. Both models are used frozen, without fine-tuning. No public dataset and no
+synthetic data are used by the mid-term solution.</p>
+<table>
+  <tr><th>Component</th><th>Model / data</th><th>Licence</th></tr>
+  <tr><td>Retrieval</td><td>DINOv3 ViT-L/16 LVD-1689M (<code>facebook/dinov3-vitl16-pretrain-lvd1689m</code>)</td><td>DINOv3 License</td></tr>
+  <tr><td>Fine matching</td><td>XoFTR, 640 checkpoint (OnderT/XoFTR)</td><td>Apache-2.0</td></tr>
+  <tr><td>Development</td><td>Organisers' development frames and satellite map</td><td>Competition use only</td></tr>
+</table>
+
+<h2>3. Reject strategy</h2>
+<p>A wrong answer costs −20 and a perfect one earns +10, so answering is only worth it when the probability of
+landing within 8σ is above 2/3 (<i>p</i>·≥0 + (1−<i>p</i>)·(−20) &lt; 0 otherwise, before counting the +10/+6/+3 bands).
+The candidate with the most homography inliers is accepted only if <b>all</b> of these hold:</p>
+<table>
+  <tr><th>Check</th><th>Threshold</th><th>Why</th></tr>
+  <tr><td>Inliers (MAGSAC, 3 px)</td><td class="n">≥ 25</td><td>Few inliers = chance agreement</td></tr>
+  <tr><td>Inlier ratio</td><td class="n">≥ 0.25</td><td>Matches on a wrong crop are mostly outliers</td></tr>
+  <tr><td>Homography scale √|det A|</td><td class="n">0.7–1.4</td><td>Both images are at the same GSD by construction</td></tr>
+  <tr><td>Homography rotation</td><td class="n">≤ 30°</td><td>Both images are north-up from the attitude</td></tr>
+  <tr><td>UAV pixel inside the crop</td><td>—</td><td>No extrapolation</td></tr>
+  <tr><td>Answer within 5.5 km of the prior</td><td>—</td><td>Contract of the search centre</td></tr>
+</table>
+<p>The scale and rotation checks are free consequences of the metadata normalisation and remove most wrong
+matches that still have many inliers. The confidence written in the RESULT line is min(1, inliers / 120).
+Thresholds were chosen on the development set; the sweep is in <code>evidence/ablation_study.csv</code>
+<span class="todo">{{REJECT_SWEEP_SUMMARY}}</span>.</p>
+
+<h2>4. Results on the development set</h2>
+<p><span class="todo">{{RESULTS_TABLE}}</span> — from <code>evidence/score.json</code> (harness run of the frozen
+files, 15 W). The development <code>lat_sc</code> equals the ground truth; with the 5 km search over this map the
+whole map is searched anyway, and a run with search centres moved up to 5 km away
+(<code>tools/perturb_sc.py</code>, seed 0) is reported in the ablation.</p>
+
+<h3>4.1 Ablation</h3>
+<p><span class="todo">{{ABLATION_TABLE}}</span></p>
+
+<h2>5. Edge feasibility (Jetson Orin NX 16 GB, 15 W)</h2>
+<p><span class="todo">{{RUNTIME_TABLE}}</span> — from <code>evidence/runtime_profile.csv</code> and
+<code>summary.json</code> (idle values subtracted).</p>
+<h3>Optimisations applied</h3>
+<ul>
+  <li>Models loaded and warmed up once before <code>READY</code> (start-up is not timed). DINOv3 runs in
+      <b>bf16</b>: in fp16 its activations overflow to NaN on the Orin (every token), while bf16 matches fp32 to a
+      cosine of ≥ 0.9999 at half the memory. Non-finite tokens now stop preprocessing and start-up with an error.</li>
+  <li>Retrieval is a matrix product against tokens precomputed by <code>code/preprocess</code>, restricted to the prior.</li>
+  <li>The satellite crop is sized so XoFTR sees at most 640 px; the query is resampled to the same GSD instead
+      of being upsampled, so no XoFTR-internal resizing.</li>
+  <li>A per-image time budget (24 s of the 30 s) stops trying candidates; a strong match (≥ 120 inliers) stops early.</li>
+  <li>Coarse crops come from a uint8 pyramid instead of decimated reads of the full-resolution GeoTIFF.</li>
+  <li>Jetson memory: GPU models are allocated before the map is read (page cache can starve NvMap allocations),
+      and DINOv3 is cast to fp16 before it moves to the GPU.</li>
+</ul>
+
+<h2>6. Limitations</h2>
+<p>Measured failure modes are in <code>evidence/failure_analysis.md</code>. Expected behaviour by condition:</p>
+<table>
+  <tr><th>Condition</th><th>Effect</th><th>Behaviour</th></tr>
+  <tr><td>Open water, featureless terrain</td><td>No stable structure for either descriptor or matcher</td><td>Few inliers → <code>no_match</code></td></tr>
+  <tr><td>Cloud, haze (in the satellite map)</td><td>Masked texture in the crop</td><td>Lower inlier count → mostly <code>no_match</code></td></tr>
+  <tr><td>Night imagery</td><td>Thermal contrast inverts relative to day; DINOv3 retrieval degrades more than XoFTR</td><td>Retrieval misses → <code>no_match</code></td></tr>
+  <tr><td>Seasonal change</td><td>Vegetation and moisture change both modalities</td><td>Reduced retrieval recall</td></tr>
+  <tr><td>High altitude</td><td>Large footprints at coarse GSD, σ grows with GSD</td><td>Covered by coarse tile levels (up to 18 m/px); not in the development set</td></tr>
+  <tr><td>Strong relief, large tilt</td><td>Flat-ground assumption at AGL = alt breaks</td><td>Homography misfit → scale/rotation checks reject</td></tr>
+</table>
+
+<h2>7. Evolution to the final evaluation</h2>
+<ol>
+  <li>Use the DEM (<code>alt_takeoff_pt_dem</code> plus terrain) for the AGL and for an orthorectified query; the
+      team's preprocessor already supports a DEM.</li>
+  <li>Satellite-pretrained DINOv3 (SAT-493M) and thermal-aware retrieval (EO→IR translation of tiles, e.g. MINIMA), with an ablation.</li>
+  <li>Search two tile levels around the query scale; re-rank candidates with XoFTR inliers.</li>
+  <li>TensorRT engines for DINOv3 and XoFTR built at start-up, to cut latency and energy.</li>
+  <li>Calibrated confidence (logistic model on inliers, ratio, scale, rotation) to set the reject threshold at the
+      break-even point of the −20/+10 scoring.</li>
+  <li>Preprocessing of the full Cartosat-3 scenes (tile count and token storage scale with map area).</li>
+</ol>
+
+</body>
+</html>
