@@ -5,6 +5,7 @@ AGENTS.md
 .cursor/
 .aider*
 
+refdata/
 data/
 data-reference/
 datasets/

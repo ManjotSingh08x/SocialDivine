@@ -1,0 +1,9 @@
+pandas>=2.0
+matplotlib>=3.7
+rasterio>=1.3   # extract_bands.py only
+scipy>=1.10     # SSIM in compress_bench.py
+scikit-image>=0.22   # tests (reference SSIM) and the notebook (ORB, Sobel)
+ipykernel>=6    # run analysis/compression_visual.ipynb in VS Code / Jupyter
+nbclient>=0.9   # execute the notebook headless
+nbformat>=5
+-r ../bench/requirements.txt

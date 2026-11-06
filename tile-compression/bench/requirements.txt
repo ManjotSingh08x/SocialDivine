@@ -1,0 +1,6 @@
+# Codecs for compress_bench.py and decode_bench.py, pinned so the laptop and the Jetson image run
+# identical builds. All ship manylinux wheels for x86_64 and aarch64 on Python 3.10 (numpy 1.26 ok).
+zstandard==0.25.0
+lz4==4.4.5
+blosc2==4.3.3
+imagecodecs==2025.3.30   # JPEG-LS (CharLS), JPEG-XL (libjxl)
