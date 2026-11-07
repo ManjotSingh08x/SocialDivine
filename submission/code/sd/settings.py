@@ -53,6 +53,9 @@ XOFTR_BACKEND = "torch"              # + "autocast_bf16" / "autocast_fp16" / "co
 COMPILE_BACKEND = "inductor"         # torch.compile backend for "compile*" (inductor needs triton; or "cudagraphs")
 COMPILE_MODE = "default"             # inductor mode: "default" | "reduce-overhead" | "max-autotune-no-cudagraphs"
 DINO_COMPILE = False                 # torch.compile DINOv3 too (fixed 256x256 input; compiles in the warm-up)
+# DINOv3 precision on the GPU: "bf16" (validated) | "fp32" | "fp16" (overflows to NaN on the Orin). The preprocess
+# tokens and the queries must use the same one. SD_DINO_DTYPE overrides it (ablations only).
+DINO_DTYPE = os.environ.get("SD_DINO_DTYPE", "bf16")
 # Candidates per XoFTR call. 1 = one at a time (validated). > 1: the crops of one image share their size, so up to
 # this many go through XoFTR together; the time budget is checked per chunk. GPU memory bounds it.
 XOFTR_BATCH = 1
