@@ -3,10 +3,18 @@
 The `pipeline/` stages wired into the kit contract (`team_kit/interface/SPEC.md`):
 
 ```
-code/preprocess   map -> uint8 pyramid + 256 px tiles at 11 GSD levels -> DINOv3 CLS tokens   (once per map)
-code/run serve    per image: north-up query -> DINOv3 retrieval inside 5 km of lat_sc/lon_sc
-                  -> XoFTR on the top-K satellite crops -> MAGSAC homography -> UAV lat/lon
+code/preprocess   map -> uint8 pyramid + 256 px tiles at 11 GSD levels -> DINOv3 CLS tokens
+                  + mean token per level (sat_means.npz)                                    (once per map)
+code/run serve    per image: north-up query -> centred DINOv3 retrieval inside 5 km of lat_sc/lon_sc
+                  -> XoFTR (fp16) on the top-16 satellite crops -> MAGSAC homography -> UAV lat/lon
 ```
+
+Frozen 7 Nov 2026 (changes from the mid-term: centred descriptors, fp16 XoFTR, `TOP_K` 16; `MIN_INLIERS` stays
+40). Centring (`code/sd/centring.py`): query token minus the thermal mean of the 60 tuning frames
+(`code/sd/thermal_mean.json`, frozen), tile token minus its level's mean, then L2-normalised. Evidence for every
+setting: `results/README.md` (git-ignored). Ablation scripts that set only the value they test run on these
+frozen defaults: `scripts/jetson_ablations/sweep.sh` and `scripts/gpu_ablations/run_variant.sh` put the mid-term values underneath
+(in `sweep.sh` through `BASE_SETS`; `BASE_SETS=` runs on the frozen defaults).
 
 | File | From |
 |---|---|
@@ -14,6 +22,7 @@ code/run serve    per image: north-up query -> DINOv3 retrieval inside 5 km of l
 | `code/sd/models.py` | `pipeline/coarse_retrievel/inference.py`, `pipeline/fine_matching/inference.py`, `eo_ir_pipeline/xoftr_match.py` |
 | `code/sd/mapsrc.py`, `code/sd/build.py` | `pipeline/offline_grid_setup/prepare_reference.py` (tiles rendered on a local north-up metric grid, so any map CRS works) |
 | `code/sd/localise.py` | retrieval + `eo_ir_pipeline/xoftr_match.py` homography -> lat/lon, without the ground-truth crop centre |
+| `code/sd/centring.py`, `code/sd/thermal_mean.json` | centred retrieval descriptors |
 | `code/sd/settings.py` | every threshold and budget |
 
 `code/XoFTR/` (inference sources only) and `models/` are not in git. Fill them with

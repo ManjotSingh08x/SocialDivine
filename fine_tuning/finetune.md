@@ -125,3 +125,44 @@ python train.py --config config.yaml     # 40 epochs
 | `runs/20261107-060705` | Two-tower, 1-epoch test run | Not used; checkpoints removed. |
 
 The `runs/` folders are ignored by Git; the checkpoint has to be copied separately.
+
+## 6. Reproduce on our dev set (8 Nov 2026)
+
+The checkpoint is not in git (`fine_tuning/weights/` is ignored): put `best.pt` of run `20261107-172737` at
+`fine_tuning/weights/best.pt.zip` (SHA-256 `55eb46dc700904101d55aef1c9598b78bbcfa251a17926f4e9c593191dab47f8`).
+Both commands use the local base model `submission/models/dinov3` (no download) and need `torchvision` in the repo
+`.venv` (`uv pip install --python .venv/bin/python --no-deps torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126`).
+
+### 6.1 The tile-retrieval table (`refdata/finetuneresults .csv`)
+
+```bash
+bash fine_tuning/repro_tile_retrieval.sh            # -> refdata/finetune_repro/{summary.csv, per_frame_*.csv}
+```
+
+Setup of that table: the first 400 frames of the *raw* dev set (prior = truth), colour tiles on a √2 ladder
+(0.6-3.39 m/px, no overlap), query centring mean fitted 2-fold inside the same 400 frames. The rerun matches all 64
+rows in frames and candidate counts; hit@K is within 2.75 points (11 frames) and the median rank within 4, for
+the base and the fine-tuned model alike (bf16 numerics on another GPU, presumably). Per-frame ranks, which the
+table did not have, give paired tests. Deployed level rule ("auto"), CLS, centred, fine-tuned vs base:
+R@8 32.2 -> 43.0 % (68 frames gained / 25 lost, sign test p = 1e-5), R@16 49.2 -> 55.8 % (55 / 29, p = 0.006).
+
+### 6.2 Our protocol (what decides the pipeline)
+
+```bash
+SD_MAP=refdata/small_sat_area SD_MODELS=submission/models SD_PREPROCESS=submission/preprocess \
+  .venv/bin/python submission/scripts/gpu_ablations/4-1_text_finetune_retrieval.py
+```
+
+440 held-out frames of the offset dev set (prior moved up to 5 km), the deployed tile index (grey, 50 % overlap,
+11 levels), the deployed search disc, centring with the thermal mean of the 60 tuning frames. R@16, paired against
+the deployed centred CLS (46.4 %):
+
+| fine-tuned descriptor | grey tiles (deployed) | colour tiles |
+|---|---|---|
+| head (512-d), centred | 43.4 % (42 / 55, p = 0.22) | 44.1 % (46 / 56, p = 0.37) |
+| CLS (1024-d), centred | 43.4 % (39 / 52, p = 0.21) | 47.0 % (50 / 47, p = 0.84) |
+
+No variant beats the deployed retrieval; below 150 m (256 frames) the fine-tuned grey variants are worse (31.6-32.8 %
+vs 37.1 %). Centring alone already gives most of what fine-tuning adds on raw descriptors (raw R@16: deployed 35.9 %,
+fine-tuned head on grey tiles 42.3 %), the model learned colour while the deployed tiles are grey, and its head is fitted
+to Caltech (1465 pairs at about 40 m, batch 4). The pipeline keeps the frozen, web-trained DINOv3.

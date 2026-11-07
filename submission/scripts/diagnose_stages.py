@@ -157,7 +157,7 @@ def main():
         e, n = geo.approx_offsets_m(lats, lons, lat_sc, lon_sc)
         radius = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
         near = np.flatnonzero(e * e + n * n <= radius * radius)
-        qt = loc.encoder(q["preview"])[0]
+        qt = loc.query_descriptor(q["preview"])  # centred as in serve when settings.CENTRE_DESCRIPTORS
         scores = toks[near] @ qt
         fe, fn = geo.approx_offsets_m(lats[near], lons[near], fc_lat, fc_lon)
         d = np.hypot(fe, fn)
@@ -247,7 +247,8 @@ def main():
     pts = sum(x["points"] for x in recs)
     lines = [
         f"{a.dataset} | {n} frames | TOP_K {settings.TOP_K} | MIN_INLIERS {settings.MIN_INLIERS} | "
-        f"MIN_INLIER_RATIO {settings.MIN_INLIER_RATIO} | prior offset median "
+        f"MIN_INLIER_RATIO {settings.MIN_INLIER_RATIO} | XoFTR {settings.XOFTR_BACKEND} | "
+        f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} | prior offset median "
         f"{statistics.median(x['prior_offset_m'] for x in recs):.0f} m",
         rank_stats("COARSE rank of the right tile among all tiles in the disc", [x["coarse_rank_all"] for x in recs],
                    (1, 3, 8, 20, 32, 100)),
