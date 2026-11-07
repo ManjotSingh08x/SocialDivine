@@ -98,11 +98,11 @@ class Localiser:
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
         if smask.mean() < 0.2:
             return None
-        p0, p1, _ = self.matcher(qimg, qmask, sat, smask)
-        return self.evaluate(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc)
+        p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
+        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc)
 
-    def evaluate(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
-        """Matches -> homography -> UAV lat/lon and the reject checks."""
+    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
+        """Filtering, homography, UAV position and acceptance checks for one candidate's matches."""
         keep = valid_points(p0, qmask, settings.VALID_MARGIN_PX) & valid_points(p1, smask, settings.VALID_MARGIN_PX)
         p0, p1 = p0[keep], p1[keep]
         H, inl = homography(p0, p1)
@@ -160,32 +160,54 @@ class Localiser:
         qmask = cv2.resize(q["valid"].astype(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST) > 0
         sx, sy = rw / wo, rh / ho
         quav = ((qi["uav_px"][0] + 0.5) * sx - 0.5, (qi["uav_px"][1] + 0.5) * sy - 0.5)
-        best, slowest, tried, done = None, 0.0, [], False
-        B = max(1, settings.MATCH_BATCH)
-        for k0 in range(0, len(cands), B):
-            if done or time.time() - t0 + slowest > settings.DEADLINE_S:
-                info["stopped_at"] = k0
-                break
-            t = time.time()
-            # crops centred on the candidate footprint centres; quav is relative to the query image,
-            # whose centre is the footprint centre (extent symmetric about it)
-            chunk = []
-            for k in range(k0, min(k0 + B, len(cands))):
-                lat_t, lon_t, score = cands[k]
-                sat, smask = self.maps.render(lat_t, lon_t, g_m, wc, hc)
-                if smask.mean() >= 0.2:
-                    chunk.append((k, lat_t, lon_t, score, sat, smask))
-            outs = self.matcher.match_many(qimg, qmask, [(c[4], c[5]) for c in chunk]) if chunk else []
-            slowest = max(slowest, time.time() - t)
-            for (k, lat_t, lon_t, score, sat, smask), (p0, p1, _) in zip(chunk, outs):
-                r = self.evaluate(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
-                r.update(rank=k, score=round(score, 4))
-                tried.append((k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3),
-                              round(r.get("rot", 0.0), 1), r.get("fail", ["nofit"]), r.get("lat"), r.get("lon")))
-                if best is None or (r["ok"], r["inliers"]) > (best["ok"], best["inliers"]):
-                    best = r
-                if r["ok"] and r["inliers"] >= settings.STRONG_INLIERS:
-                    done = True
+        best, slowest, tried = None, 0.0, []
+
+        def record(k, score, r):
+            nonlocal best
+            r.update(rank=k, score=round(score, 4))
+            tried.append((k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3),
+                          round(r.get("rot", 0.0), 1), r.get("fail", ["nofit"]), r.get("lat"), r.get("lon")))
+            if best is None or (r["ok"], r["inliers"]) > (best["ok"], best["inliers"]):
+                best = r
+            return r["ok"] and r["inliers"] >= settings.STRONG_INLIERS
+
+        B = max(1, int(settings.XOFTR_BATCH))
+        if B == 1:  # one candidate at a time (the validated path)
+            for k, (lat_t, lon_t, score) in enumerate(cands):
+                if time.time() - t0 + slowest > settings.DEADLINE_S:
+                    info["stopped_at"] = k
+                    break
+                t = time.time()
+                # crop centred on the candidate footprint centre; quav is relative to the query image,
+                # whose centre is the footprint centre (extent symmetric about it)
+                r = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                slowest = max(slowest, time.time() - t)
+                if r is None:
+                    continue
+                if record(k, score, r):
+                    break
+        else:  # XOFTR_BATCH candidates per XoFTR call: all crops of one image have the same size (wc x hc)
+            for k0 in range(0, len(cands), B):
+                if time.time() - t0 + slowest > settings.DEADLINE_S:  # slowest = slowest chunk so far
+                    info["stopped_at"] = k0
+                    break
+                t = time.time()
+                chunk = []
+                for k in range(k0, min(k0 + B, len(cands))):
+                    lat_t, lon_t, score = cands[k]
+                    sat, smask = self.maps.render(lat_t, lon_t, g_m, wc, hc)
+                    if smask.mean() >= 0.2:
+                        chunk.append((k, lat_t, lon_t, score, sat, smask))
+                strong = False
+                if chunk:
+                    outs = self.matcher.match_batch(qimg, qmask, [c[4] for c in chunk], [c[5] for c in chunk])
+                    for (k, lat_t, lon_t, score, sat, smask), (p0, p1, _) in zip(chunk, outs):
+                        r = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                        strong = record(k, score, r) or strong
+                slowest = max(slowest, time.time() - t)
+                if strong:
+                    break
+            info["batch"] = B
         info["best"] = best
         info["tried"] = tried  # (rank, inliers, ratio, scale, rot, failed checks, lat, lon): ablations offline
         conf = min(1.0, best["inliers"] / settings.STRONG_INLIERS) if best else 0.0
