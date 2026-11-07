@@ -57,7 +57,13 @@ def table_rows(key, summary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
+    parser.add_argument("--models", nargs="*", default=list(MODELS), choices=list(MODELS),
+                        help="Pretrained encoders. Pass --models with no value to run only --finetuned.")
+    parser.add_argument("--finetuned", type=Path, nargs="*", default=[],
+                        help="Fine-tuned two-tower checkpoints (artifacts/best.pt artifacts/last.pt), run through "
+                             "ir_eo_similarity.py --finetuned and reported as dinov3_l16_ft-<stem>.")
+    parser.add_argument("--ft-size", type=int, nargs=2, default=[256, 320], metavar=("H", "W"),
+                        help="Encoder input for --finetuned; default 256 320, the same as dinov3_l16 here.")
     parser.add_argument("--n", type=int, default=400)
     parser.add_argument("--output", type=Path, default=Path("artifacts/dinov3/ir-eo-models"))
     parser.add_argument("--weights-root", type=Path,
@@ -72,15 +78,25 @@ def main():
     script = Path(__file__).with_name("ir_eo_similarity.py")
     args.output.mkdir(parents=True, exist_ok=True)
     status = []
-    for key in args.models:
-        model_id, size = MODELS[key]
-        out = args.output / key
-        local = args.weights_root / key if args.weights_root else None
-        cmd = [sys.executable, str(script), "--n", str(args.n), "--output", str(out),
-               "--size", str(size[0]), str(size[1]),
-               "--model", str(local) if local and local.exists() else model_id]
-        if local and local.exists():
-            cmd.append("--local-files-only")
+    ft = {f"dinov3_l16_ft-{p.stem}": p for p in args.finetuned}
+    run_keys = list(args.models) + list(ft)
+    for key in run_keys:
+        if key in ft:  # base model: <weights-root>/dinov3_l16 if present, else the checkpoint's model_id
+            out = args.output / key
+            local = args.weights_root / "dinov3_l16" if args.weights_root else None
+            cmd = [sys.executable, str(script), "--n", str(args.n), "--output", str(out),
+                   "--size", str(args.ft_size[0]), str(args.ft_size[1]), "--finetuned", str(ft[key])]
+            if local and local.exists():
+                cmd += ["--model", str(local), "--local-files-only"]
+        else:
+            model_id, size = MODELS[key]
+            out = args.output / key
+            local = args.weights_root / key if args.weights_root else None
+            cmd = [sys.executable, str(script), "--n", str(args.n), "--output", str(out),
+                   "--size", str(size[0]), str(size[1]),
+                   "--model", str(local) if local and local.exists() else model_id]
+            if local and local.exists():
+                cmd.append("--local-files-only")
         cmd += extra
         print(f"\n=== {key} ===\n{' '.join(cmd)}", flush=True)
         if args.dry_run:
@@ -95,7 +111,7 @@ def main():
                        "seconds": round(time.perf_counter() - start, 1)})
 
     rows = []
-    for key in args.models:
+    for key in run_keys:
         path = args.output / key / "summary.json"
         if path.exists():
             rows += table_rows(key, json.loads(path.read_text(encoding="utf-8")))

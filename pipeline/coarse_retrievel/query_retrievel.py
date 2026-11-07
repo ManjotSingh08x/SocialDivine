@@ -30,6 +30,15 @@ RESULT_COLUMNS = ["rank", "score", "tile", "gsd", "row", "col", "center_lon", "c
                   "center_x", "center_y", "left", "bottom", "right", "top"]
 
 
+def pick_level(by_gsd, need, rule="nearest"):
+    """Tile GSD label for a query of `need` m/px: "nearest" in log ratio, or "cover" = finest level >= need
+    (the sqrt(2) ladder's rule, see offline_grid_setup/gsd_ladder.py)."""
+    if rule == "cover":
+        ok = [k for k in by_gsd if float(k) >= need * (1 - 1e-4)]
+        return min(ok, key=float) if ok else max(by_gsd, key=float)
+    return min(by_gsd, key=lambda k: abs(math.log(need / float(k))))
+
+
 def list_tokens(tokens_dir):
     """{gsd label: [token paths]} for files named gsd_<value>_tile_rRRRR_cCCCC.npy."""
     by_gsd = {}
@@ -51,6 +60,8 @@ def main():
     ap.add_argument("--gsd", type=float, default=None,
                     help="Force this tile GSD instead of choosing the closest one")
     ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--level-rule", choices=["nearest", "cover"], default="nearest",
+                    help="Tile GSD choice: nearest in log ratio, or cover = finest level >= query m/px (sqrt(2) ladder)")
     ap.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:0")
     ap.add_argument("--out", type=Path, default=None, help="Folder for retrieval.csv (default: query_dir)")
     args = ap.parse_args()
@@ -75,7 +86,7 @@ def main():
         if abs(float(label) - args.gsd) > 1e-6:
             ap.error(f"No tokens for GSD {args.gsd}; available: {', '.join(sorted(by_gsd, key=float))}")
     else:
-        label = min(by_gsd, key=lambda k: abs(math.log(query_gsd / float(k))))
+        label = pick_level(by_gsd, query_gsd, args.level_rule)
     ratio = max(query_gsd, float(label)) / min(query_gsd, float(label))
     w_m, h_m = prev_meta["ground_extent_m"]
     print(f"Query covers {w_m:.0f} x {h_m:.0f} m = {query_gsd:.3f} m/px at 256 px; tile GSDs available: "
