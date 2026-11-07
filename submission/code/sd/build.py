@@ -5,6 +5,7 @@ Output (all read-only during serve):
     pyramid/m<i>_d<f>.npy   uint8 decimated copies of map i (0 = no data)
     tiles.npy         (N, 4) float64: level gsd (m/px), centre lat, centre lon, valid fraction
     tokens.npy        (N, D) float16 L2-normalised DINOv3 CLS tokens, same row order
+    sat_means.npz     mean token per tile level (float32), for centred retrieval (sd/centring.py)
     preprocess.log
 Deterministic: fixed tile grid, fixed sampling for the stretch, no randomness.
 """
@@ -18,6 +19,7 @@ import rasterio
 from rasterio.windows import Window
 
 from . import geo, settings
+from .centring import SAT_MEANS_FILE, write_sat_means
 from .mapsrc import MapSet, grey_bands
 
 MAP_EXTS = (".tif", ".tiff", ".TIF", ".TIFF", ".jp2", ".vrt")
@@ -174,8 +176,11 @@ def run(map_dir=None, out_dir=None, device="auto"):
         log(f"level {g} m/px: {kept}/{len(centres)} tiles ({time.time() - t:.0f} s)")
     if not rows:
         raise SystemExit("no tiles with enough valid map")
-    np.save(os.path.join(out_dir, "tiles.npy"), np.array(rows, np.float64))
-    np.save(os.path.join(out_dir, "tokens.npy"), np.concatenate(toks))
+    tiles, tokens = np.array(rows, np.float64), np.concatenate(toks)
+    np.save(os.path.join(out_dir, "tiles.npy"), tiles)
+    np.save(os.path.join(out_dir, "tokens.npy"), tokens)
+    levels, _ = write_sat_means(out_dir, tiles, tokens)  # from the stored float16 tokens, as serve loads them
+    log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
     with open(os.path.join(out_dir, "index.json"), "w") as f:
         json.dump(index, f, indent=1)
     log(f"done: {len(rows)} tiles in {time.time() - t_all:.0f} s")

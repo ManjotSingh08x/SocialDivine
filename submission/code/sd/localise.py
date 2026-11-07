@@ -12,7 +12,7 @@ import time
 import cv2
 import numpy as np
 
-from . import geo, settings
+from . import centring, geo, settings
 from .mapsrc import MapSet, load_index
 from .models import DinoEncoder, XoFTRMatcher, seed_all, warmup
 from .query import fnum, prepare
@@ -59,18 +59,32 @@ class Localiser:
         if not np.isfinite(tokens).all():
             raise ValueError("preprocess/tokens.npy has non-finite values: re-run code/preprocess")
         self.levels = sorted(set(float(g) for g in tiles[:, 0]))
-        self.by_level = {}
+        # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
+        self.thermal_mean, sat_means = None, None
+        if settings.CENTRE_DESCRIPTORS:
+            self.thermal_mean = centring.load_thermal_mean(settings.THERMAL_MEAN, tokens.shape[1])
+            sat_means = centring.load_sat_means(pre, tiles, tokens, log)
+        self.by_level = {}  # level -> (lats, lons, tokens as ranked: float32, L2-normalised, centred if enabled)
         for g in self.levels:
             sel = np.flatnonzero(np.isclose(tiles[:, 0], g))
-            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(),
-                                np.asarray(tokens[sel], dtype=np.float32))
-        log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s) "
-            f"({time.time() - t:.1f} s)")
+            toks = np.asarray(tokens[sel], dtype=np.float32)
+            if sat_means is not None:
+                toks = centring.unit(toks - sat_means[g]).astype(np.float32)
+            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks)
+        log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
+            f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
         self.encoder = DinoEncoder(device=device)
         self.matcher = XoFTRMatcher(device=device)
         warmup(self.encoder, self.matcher, log)
 
     # -- coarse ------------------------------------------------------------------
+    def query_descriptor(self, preview):
+        """The query's retrieval descriptor (D,): DINOv3 CLS, centred on the thermal mean if enabled."""
+        qt = self.encoder(preview)
+        if self.thermal_mean is not None:
+            qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
+        return qt[0]
+
     def candidates(self, q, lat_sc, lon_sc):
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
         lats, lons, toks = self.by_level[g]
@@ -81,7 +95,7 @@ class Localiser:
         near = np.flatnonzero(e * e + n * n <= radius * radius)
         if near.size == 0:
             return g, []
-        qt = self.encoder(q["preview"])[0]
+        qt = self.query_descriptor(q["preview"])
         scores = toks[near] @ qt
         order = near[np.argsort(-scores)]
         picked, nms = [], settings.NMS_RADIUS_TILES * tile_m

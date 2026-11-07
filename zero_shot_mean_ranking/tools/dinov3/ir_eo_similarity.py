@@ -270,11 +270,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "pairs").mkdir(exist_ok=True)
     summary = {"model": model_name, "model_type": model_type, "global_token_skip": n_skip,
-<<<<<<< Updated upstream
                "precision": precision, "n": len(info), "crop_wh": crop,
-=======
-               "precision": precision, "n": len(info), "crop_wh": crop, "target_gsd_m": args.target_gsd,
->>>>>>> Stashed changes
                "encoder_input_hw": args.size, "height_source": args.height_source,
                "use_match_offset": args.use_match_offset, "undistort": not args.no_undistort,
                "eo_bands": sat.bands, "eo_stretch": sat.stretch, "ir_stretch": "per-frame percentile",
