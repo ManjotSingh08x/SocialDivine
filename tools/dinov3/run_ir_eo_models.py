@@ -47,6 +47,9 @@ def table_rows(key, summary):
                 "matched_cos": s["matched_mean"], "unmatched_cos": s["unmatched_mean"],
                 "mean_rank": s["mean_rank"], "chance_mean_rank": s["chance_mean_rank"],
                 "rank_ratio": s["mean_rank"] / s["chance_mean_rank"],  # 1 = chance, lower is better
+                "median_rank": s.get("median_rank"),  # absent in summaries written before it was added
+                "median_rank_ratio": (s["median_rank"] / s["chance_median_rank"]
+                                      if s.get("median_rank") is not None else None),
                 "top1": s["top1"], "top5": s["top5"], "top10pct": s["top10pct"],
                 f"success@1_{TOL}m": s.get(f"success@1_within_{TOL}m"),
                 f"success@5_{TOL}m": s.get(f"success@5_within_{TOL}m"),
@@ -60,8 +63,9 @@ def main():
     parser.add_argument("--models", nargs="*", default=list(MODELS), choices=list(MODELS),
                         help="Pretrained encoders. Pass --models with no value to run only --finetuned.")
     parser.add_argument("--finetuned", type=Path, nargs="*", default=[],
-                        help="Fine-tuned two-tower checkpoints (artifacts/best.pt artifacts/last.pt), run through "
-                             "ir_eo_similarity.py --finetuned and reported as dinov3_l16_ft-<stem>.")
+                        help="Fine-tuned checkpoints (two-tower or shared-LoRA), run through ir_eo_similarity.py "
+                             "--finetuned. artifacts/best.pt -> dinov3_l16_ft-best; "
+                             "artifacts/<run>/best.pt -> dinov3_l16_ft-<run>-best.")
     parser.add_argument("--ft-size", type=int, nargs=2, default=[256, 320], metavar=("H", "W"),
                         help="Encoder input for --finetuned; default 256 320, the same as dinov3_l16 here.")
     parser.add_argument("--n", type=int, default=400)
@@ -78,11 +82,14 @@ def main():
     script = Path(__file__).with_name("ir_eo_similarity.py")
     args.output.mkdir(parents=True, exist_ok=True)
     status = []
-    ft = {f"dinov3_l16_ft-{p.stem}": p for p in args.finetuned}
+    from ft_two_tower import label as ft_key  # same naming as ir_eo_tile_retrieval.py
+    ft = {ft_key(p): p for p in args.finetuned}
+    if len(ft) != len(args.finetuned):
+        raise SystemExit(f"--finetuned checkpoints map to duplicate keys: {[ft_key(p) for p in args.finetuned]}")
     run_keys = list(args.models) + list(ft)
     for key in run_keys:
         if key in ft:  # base model: <weights-root>/dinov3_l16 if present, else the checkpoint's model_id
-            out = args.output / key
+            out = output / key
             local = args.weights_root / "dinov3_l16" if args.weights_root else None
             cmd = [sys.executable, str(script), "--n", str(args.n), "--output", str(out),
                    "--size", str(args.ft_size[0]), str(args.ft_size[1]), "--finetuned", str(ft[key])]
@@ -90,7 +97,7 @@ def main():
                 cmd += ["--model", str(local), "--local-files-only"]
         else:
             model_id, size = MODELS[key]
-            out = args.output / key
+            out = output / key
             local = args.weights_root / key if args.weights_root else None
             cmd = [sys.executable, str(script), "--n", str(args.n), "--output", str(out),
                    "--size", str(size[0]), str(size[1]),
@@ -112,7 +119,7 @@ def main():
 
     rows = []
     for key in run_keys:
-        path = args.output / key / "summary.json"
+        path = output / key / "summary.json"
         if path.exists():
             rows += table_rows(key, json.loads(path.read_text(encoding="utf-8")))
     if rows:
@@ -121,10 +128,12 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
         print(f"\n== held-out centred, mean of spatial tokens (rank_ratio: 1 = chance, lower is better) ==")
-        print(f"{'model':16s} {'rank_ratio':>10s} {'top5':>6s} {f'succ@1<{TOL}m':>12s} {f'succ@5<{TOL}m':>12s}")
+        print(f"{'model':16s} {'rank_ratio':>10s} {'mean_rank':>9s} {'med_rank':>8s} {'top5':>6s} "
+              f"{f'succ@1<{TOL}m':>12s} {f'succ@5<{TOL}m':>12s}")
         for r in sorted((r for r in rows if r["embedding"] == "mean" and r["variant"] == "centred_heldout_2fold"),
                         key=lambda r: r["rank_ratio"]):
-            print(f"{r['model']:16s} {r['rank_ratio']:10.3f} {r['top5']:6.3f} "
+            med = f"{r['median_rank']:8.1f}" if r["median_rank"] is not None else f"{'-':>8s}"
+            print(f"{r['model']:16s} {r['rank_ratio']:10.3f} {r['mean_rank']:9.1f} {med} {r['top5']:6.3f} "
                   f"{r[f'success@1_{TOL}m']:12.3f} {r[f'success@5_{TOL}m']:12.3f}")
         print(f"Wrote {args.output / 'comparison.csv'}")
     for s in status:

@@ -10,6 +10,12 @@ Checkpoint layout (written by the RGB-thermal contrastive training run):
 
 Towers: IR / thermal query -> thermal backbone + thermal_head; EO / satellite tile -> rgb backbone + rgb_head.
 
+Second layout, "shared_lora" (e.g. artifacts/20261107-172737/best.pt): ONE backbone and ONE head for both
+modalities. model["backbone.layer.N.attention.{q,v}_proj.lora_{A,B}"] (A: r x in, B: out x r) are merged into
+the pretrained weights as W + (alpha / r) * B @ A with rank/alpha from config.model.lora; model["head.*"] is the
+shared projection head. Modality still selects the input normalisation (thermal vs RGB). Assumes standard
+(non-rsLoRA) scaling unless config.model.lora.use_rslora is true.
+
 ASSUMPTIONS (the training code is not in this repo; check them against it):
   * pooling into the head: CLS token after the final norm (pooler_output). Both are returned:
     "cls" = head(CLS), "mean" = head(mean of patch tokens). If training pooled CLS, "cls" is the real number.
@@ -73,6 +79,44 @@ def remap_keys(ckpt_sd, model_sd, src):
     return out
 
 
+def checkpoint_layout(sd):
+    """'two_tower' (backbones.rgb/thermal.* + rgb_head/thermal_head) or 'shared_lora' (backbone.*lora_A/B + head)."""
+    if any(k.startswith("backbones.") for k in sd):
+        return "two_tower"
+    if any(k.startswith("backbone.") and k.endswith((".lora_A", ".lora_B")) for k in sd):
+        return "shared_lora"
+    raise ValueError(f"Unknown checkpoint layout; first keys: {list(sd)[:5]}")
+
+
+def merge_lora(backbone, sd, lora_cfg, src):
+    """Fold LoRA adapters into the base weights: W <- W + s * B @ A, s = alpha / r (alpha / sqrt(r) if rsLoRA).
+
+    Dropout is a training-time op and is ignored. Non-LoRA 'backbone.*' tensors in the checkpoint (if any)
+    overwrite the base weights. Returns the number of merged matrices.
+    """
+    r, alpha = lora_cfg["rank"], lora_cfg["alpha"]
+    scale = alpha / (r ** 0.5) if lora_cfg.get("use_rslora") else alpha / r
+    bb = {k[len("backbone."):]: v for k, v in sd.items() if k.startswith("backbone.")}
+    pairs = {k[: -len(".lora_A")] for k in bb if k.endswith(".lora_A")}
+    if pairs != {k[: -len(".lora_B")] for k in bb if k.endswith(".lora_B")}:
+        raise ValueError("Unpaired lora_A / lora_B tensors in the checkpoint.")
+    model_sd = backbone.state_dict()
+    deltas = {}
+    for p in sorted(pairs):
+        A, B = bb[f"{p}.lora_A"].float(), bb[f"{p}.lora_B"].float()  # A: (r, in), B: (out, r)
+        if A.shape[0] != r or B.shape[1] != r:
+            raise ValueError(f"{p}: LoRA rank {A.shape[0]}/{B.shape[1]} != config rank {r}")
+        deltas[f"{p}.weight"] = scale * (B @ A)
+    deltas = remap_keys(deltas, model_sd, src)
+    new = {k: model_sd[k].float() + d for k, d in deltas.items()}
+    plain = {k: v for k, v in bb.items() if not k.endswith((".lora_A", ".lora_B"))}
+    if plain:
+        new.update(remap_keys(plain, model_sd, src))
+    missing, unexpected = backbone.load_state_dict(new, strict=False)
+    assert not unexpected, unexpected[:3]
+    return len(deltas)
+
+
 def load_checkpoint(path):
     ck = torch.load(str(path), map_location="cpu", weights_only=False)
     if "model" not in ck or "config" not in ck:
@@ -93,19 +137,26 @@ class FinetunedTower:
 
         src = base_src or mcfg["model_id"]
         self.backbone = AutoModel.from_pretrained(src, dtype=torch.float32, local_files_only=local_files_only)
-        prefix = f"backbones.{modality}."
-        bb = {k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)}
-        if not bb:
-            raise ValueError(f"No '{prefix}*' weights in the checkpoint.")
-        bb = remap_keys(bb, self.backbone.state_dict(), src)
-        missing, unexpected = self.backbone.load_state_dict(bb, strict=False)
-        assert not unexpected, unexpected[:3]
-        n_loaded = len(bb)
-        n_total = len(self.backbone.state_dict())
-        print(f"  [{modality}] base {src}: loaded {n_loaded}/{n_total} backbone tensors from checkpoint "
-              f"(rest pretrained, frozen during fine-tuning)", flush=True)
+        self.layout = checkpoint_layout(sd)
+        if self.layout == "two_tower":
+            prefix = f"backbones.{modality}."
+            bb = {k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)}
+            if not bb:
+                raise ValueError(f"No '{prefix}*' weights in the checkpoint.")
+            bb = remap_keys(bb, self.backbone.state_dict(), src)
+            missing, unexpected = self.backbone.load_state_dict(bb, strict=False)
+            assert not unexpected, unexpected[:3]
+            n_loaded = len(bb)
+            n_total = len(self.backbone.state_dict())
+            print(f"  [{modality}] base {src}: loaded {n_loaded}/{n_total} backbone tensors from checkpoint "
+                  f"(rest pretrained, frozen during fine-tuning)", flush=True)
+            hp = f"{modality}_head."
+        else:  # shared_lora: one backbone + one head for both modalities
+            n = merge_lora(self.backbone, sd, mcfg["lora"], src)
+            print(f"  [{modality}] base {src}: merged LoRA into {n} weight matrices "
+                  f"(shared backbone and head for both modalities)", flush=True)
+            hp = "head."
 
-        hp = f"{modality}_head."
         hsd = {k[len(hp):]: v for k, v in sd.items() if k.startswith(hp)}
         w0, w2 = hsd["net.0.weight"], hsd["net.2.weight"]
         self.head = Head(w0.shape[1], w0.shape[0], w2.shape[0], act)
@@ -174,4 +225,10 @@ def load_image_for(modality, path):
 
 
 def label(ckpt_path):
-    return f"dinov3_l16_ft-{Path(ckpt_path).stem}"
+    """artifacts/best.pt -> dinov3_l16_ft-best (as before); artifacts/<run>/best.pt -> dinov3_l16_ft-<run>-best.
+
+    The run folder is part of the name so two checkpoints called best.pt never share an output or embedding cache.
+    """
+    p = Path(ckpt_path)
+    run = "" if p.parent.name in ("artifacts", "") else f"{p.parent.name}-"
+    return f"dinov3_l16_ft-{run}{p.stem}"

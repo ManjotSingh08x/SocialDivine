@@ -129,6 +129,7 @@ def similarity_report(ir, eo, dist_m, tolerances, ir_mean=None, eo_mean=None):
         "top1": float((ranks == 1).mean()), "top5": float((ranks <= 5).mean()),
         "top10pct": float((ranks <= max(1, round(0.1 * n))).mean()),
         "mean_rank": float(ranks.mean()), "chance_mean_rank": (n + 1) / 2,
+        "median_rank": float(np.median(ranks)), "chance_median_rank": (n + 1) / 2,
         "max_queries_sharing_one_nearest_eo": int(nearest.max()),
         "distinct_nearest_eo": int((nearest > 0).sum()),
     }
@@ -269,7 +270,11 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "pairs").mkdir(exist_ok=True)
     summary = {"model": model_name, "model_type": model_type, "global_token_skip": n_skip,
+<<<<<<< Updated upstream
                "precision": precision, "n": len(info), "crop_wh": crop,
+=======
+               "precision": precision, "n": len(info), "crop_wh": crop, "target_gsd_m": args.target_gsd,
+>>>>>>> Stashed changes
                "encoder_input_hw": args.size, "height_source": args.height_source,
                "use_match_offset": args.use_match_offset, "undistort": not args.no_undistort,
                "eo_bands": sat.bands, "eo_stretch": sat.stretch, "ir_stretch": "per-frame percentile",
@@ -312,7 +317,8 @@ def main():
                 continue
             print(f"[{kind:4s} {variant:21s}] matched cos {s['matched_mean']:.3f} | "
                   f"unmatched {s['unmatched_mean']:.3f} | top1 {s['top1']:.3f} top5 {s['top5']:.3f} | "
-                  f"mean rank {s['mean_rank']:.1f} / chance {s['chance_mean_rank']:.1f} | "
+                  f"mean rank {s['mean_rank']:.1f} / median {s['median_rank']:.1f} / "
+                  f"chance {s['chance_mean_rank']:.1f} | "
                   f"success@1/@5 <{tol:g} m {s[f'success@1_within_{tol:g}m']:.3f}/"
                   f"{s[f'success@5_within_{tol:g}m']:.3f} | one EO nearest for "
                   f"{s['max_queries_sharing_one_nearest_eo']:.0f} queries")
