@@ -6,7 +6,9 @@ GSD is >= the preview's, gsd_ladder.py's rule), on our protocol. CPU only (deplo
 deployed search disc per level, the right tile = nearest to the true footprint centre; raw and centred cosine
 (WORK/means.npz: thermal mean of the 60 tuning frames, satellite mean per level). The nearest-rule rows must equal
 WORK/results/retrieval.md (anchor). "rank / chance" divides by (candidates + 1) / 2, since cover searches fewer,
-larger tiles.
+larger tiles. Single-tile rank misjudges overlapping tiles, so the decisive table is the second one: the funnel rule
+(NMS at half a tile, top K, a hit is any candidate within half a tile of the footprint centre), as the pipeline uses
+its candidates.
 
     python3 4-1_table_3_level_rule.py          (env SD_PREPROCESS; FI_WORK)
 """
@@ -28,6 +30,22 @@ def sign_p(w, l):
     n, k = w + l, min(w, l)
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n) if n else 1.0
 out = {(rule, v): [] for rule in ("nearest", "cover") for v in ("raw", "centred")}
+funnel = {(rule, v): [] for rule in ("nearest", "cover") for v in ("raw", "centred")}
+
+
+def funnel_rank(s, e, n, fd, tile_m, kmax=32):
+    """The pipeline's rule (Localiser.candidates + diagnose_stages coarse_rank_topk): greedy NMS at
+    NMS_RADIUS_TILES tile sizes over the ranking, then the first candidate within half a tile of the footprint
+    centre; None if none of the first kmax candidates is."""
+    picked, nms = [], settings.NMS_RADIUS_TILES * tile_m
+    for j in np.argsort(-s):
+        if all((e[j] - e[k]) ** 2 + (n[j] - n[k]) ** 2 > nms * nms for k in picked):
+            picked.append(j)
+            if fd[j] <= tile_m / 2:
+                return len(picked)
+            if len(picked) >= kmax:
+                return None
+    return None
 cnt = {"nearest": [], "cover": []}; coarser = 0
 for i, name in enumerate(emb["filename"]):
     r = rows[name]; meta = {k: v for k, v in r.items() if "gtruth" not in k}
@@ -43,7 +61,8 @@ for i, name in enumerate(emb["filename"]):
         sel = np.flatnonzero(np.isclose(tiles[:, 0], g))
         e, n = geo.approx_offsets_m(tiles[sel, 1], tiles[sel, 2], float(r["lat_sc"]), float(r["lon_sc"]))
         rad = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + settings.TILE_PX * g / 2
-        near = sel[e * e + n * n <= rad * rad]
+        inside = e * e + n * n <= rad * rad
+        near, en, nn = sel[inside], e[inside], n[inside]
         fe, fn = geo.approx_offsets_m(tiles[near, 1], tiles[near, 2], fc[0], fc[1])
         t = int(np.argmin(np.hypot(fe, fn)))
         cnt[rule].append(len(near))
@@ -53,6 +72,7 @@ for i, name in enumerate(emb["filename"]):
             else:
                 s = unit(tokens[near] - m["sat"][lv.index(g)]) @ unit(qt - m["thermal"])
             out[(rule, v)].append((int((s > s[t]).sum()) + 1, len(near)))
+            funnel[(rule, v)].append(funnel_rank(s, en, nn, np.hypot(fe, fn), settings.TILE_PX * g))
 n = len(emb["filename"])
 print(f"{n} held-out frames; cover picks a coarser level than nearest for {coarser}; median candidates nearest {np.median(cnt['nearest']):g}, cover {np.median(cnt['cover']):g}")
 print("| variant | K | nearest R@K | cover R@K | cover only / nearest only | sign p | median rank nearest -> cover | rank / chance nearest -> cover |")
@@ -63,3 +83,12 @@ for v in ("raw", "centred"):
         w, l = int((hc & ~ha).sum()), int((ha & ~hc).sum())
         print(f"| {v} | {K} | {100*ha.mean():.1f} | {100*hc.mean():.1f} | {w} / {l} | {sign_p(w,l):.3g} | {np.median(a[:,0]):g} -> {np.median(c[:,0]):g} | "
               f"{np.mean(a[:,0]/((a[:,1]+1)/2)):.3f} -> {np.mean(c[:,0]/((c[:,1]+1)/2)):.3f} |")
+print()
+print("Funnel rule (what the pipeline passes on: NMS at half a tile, top K, any candidate within half a tile of the footprint centre)")
+print("| variant | K | nearest R@K | cover R@K | cover only / nearest only | sign p |")
+for v in ("raw", "centred"):
+    a, c = funnel[("nearest", v)], funnel[("cover", v)]
+    for K in (8, 16):
+        ha = np.array([x is not None and x <= K for x in a]); hc = np.array([x is not None and x <= K for x in c])
+        w, l = int((hc & ~ha).sum()), int((ha & ~hc).sum())
+        print(f"| {v} | {K} | {100*ha.mean():.1f} | {100*hc.mean():.1f} | {w} / {l} | {sign_p(w,l):.3g} |")

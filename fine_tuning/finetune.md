@@ -154,15 +154,28 @@ SD_MAP=refdata/small_sat_area SD_MODELS=submission/models SD_PREPROCESS=submissi
 ```
 
 440 held-out frames of the offset dev set (prior moved up to 5 km), the deployed tile index (grey, 50 % overlap,
-11 levels), the deployed search disc, centring with the thermal mean of the 60 tuning frames. R@16, paired against
-the deployed centred CLS (46.4 %):
+11 levels), the deployed search disc, centring with the thermal mean of the 60 tuning frames, all descriptors centred.
 
-| fine-tuned descriptor | grey tiles (deployed) | colour tiles |
+**How retrieval is scored matters.** The script above ranks only the single tile nearest the footprint centre
+("single-tile R@K"). With 50 % tile overlap, a neighbour of that tile that ranks higher counts as a miss, although the
+pipeline would use it. The pipeline's own rule ("funnel rule", `diagnose_stages.py` `coarse_rank_topk`): non-maximum
+suppression at half a tile, top K, and a hit is any candidate within half a tile of the footprint centre. R@16,
+paired against the deployed centred CLS:
+
+| fine-tuned descriptor | single-tile R@16 (deployed 46.4 %) | **funnel-rule R@16 (deployed 65.2 %)** |
 |---|---|---|
-| head (512-d), centred | 43.4 % (42 / 55, p = 0.22) | 44.1 % (46 / 56, p = 0.37) |
-| CLS (1024-d), centred | 43.4 % (39 / 52, p = 0.21) | 47.0 % (50 / 47, p = 0.84) |
+| CLS (1024-d), grey tiles (deployed) | 43.4 % (p = 0.21) | **71.6 %, +6.4 [2.3, 10.7], 59 / 31, p = 0.004** |
+| CLS (1024-d), colour tiles | 47.0 % (p = 0.84) | 70.0 %, +4.8, p = 0.04 |
+| head (512-d), grey tiles | 43.4 % (p = 0.22) | 66.4 %, +1.1, p = 0.70 |
+| head (512-d), colour tiles | 44.1 % (p = 0.37) | 69.3 %, +4.1, p = 0.095 |
 
-No variant beats the deployed retrieval; below 150 m (256 frames) the fine-tuned grey variants are worse (31.6-32.8 %
-vs 37.1 %). Centring alone already gives most of what fine-tuning adds on raw descriptors (raw R@16: deployed 35.9 %,
-fine-tuned head on grey tiles 42.3 %), the model learned colour while the deployed tiles are grey, and its head is fitted
-to Caltech (1465 pairs at about 40 m, batch 4). The pipeline keeps the frozen, web-trained DINOv3.
+Under the funnel rule the fine-tuned CLS on grey tiles **retrieves significantly better**, almost all of it below
+150 m (53.1 -> 61.7 %, p = 0.009; 256 frames). It lifts the right *area* as a group, which single-tile rank
+misses. The 512-d head, which training optimised, is not better: the LoRA backbone's CLS carries the gain.
+
+End to end it is not yet measured. Below 150 m the matcher accepts a right candidate for only 19 % of retrieved
+frames (vs 67 % at 150-300 m), so the extra retrievals convert to few points. The frames it gains are 44 / 6 / 9
+in the three altitude bands, and it loses 8 frames that the frozen pipeline answers (72 points). The frozen
+pipeline keeps the web-trained DINOv3. A fine-tuned encoder needs an end-to-end run on the 440 frames (a new tile
+index plus `DinoEncoder` with LoRA) before it can replace it. Analysis: `refdata/final_ironing/results/finetune_why/`
+(`ft_nms.py` funnel rule, `ft_e2e.py` end-to-end estimate).
