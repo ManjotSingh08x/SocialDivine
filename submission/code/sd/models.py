@@ -68,6 +68,14 @@ class DinoEncoder:
             cfg = json.load(f)
         self.mean = torch.tensor(cfg["image_mean"], device=self.device).view(1, 3, 1, 1)
         self.std = torch.tensor(cfg["image_std"], device=self.device).view(1, 3, 1, 1)
+        # Fine-tuned encoder (fine_tuning/: shared LoRA merged into the weights). Present only if
+        # <model_dir>/finetune.json exists: then inputs are resized to its image_size, and queries get the
+        # thermal normalisation the model was trained with. Without the file nothing below changes.
+        self.ft = None
+        ft_path = os.path.join(model_dir, "finetune.json")
+        if os.path.isfile(ft_path):
+            with open(ft_path) as f:
+                self.ft = json.load(f)
         self.model = AutoModel.from_pretrained(model_dir, local_files_only=True)
         if self.model.config.model_type != "dinov3_vit":
             raise ValueError(f"{model_dir} is not a DINOv3 ViT checkpoint")
@@ -87,17 +95,44 @@ class DinoEncoder:
                 print(f"DINOv3 torch.compile unavailable, eager: {e!r}"[:300], file=sys.stderr, flush=True)
 
     @torch.inference_mode()
-    def __call__(self, tiles_u8):
+    def __call__(self, tiles_u8, query=False):
         x = torch.from_numpy(np.ascontiguousarray(tiles_u8)).to(self.device)
         if x.ndim == 2:
             x = x[None]
-        x = x.float().div_(255).unsqueeze(1).expand(-1, 3, -1, -1)
-        x = ((x - self.mean) / self.std).to(self.dtype)
+        if self.ft is None:
+            x = x.float().div_(255).unsqueeze(1).expand(-1, 3, -1, -1)
+            x = ((x - self.mean) / self.std).to(self.dtype)
+        else:
+            x = self._prep_finetuned(x.float(), query)
         cls = self.model(pixel_values=x).last_hidden_state[:, 0].float()
         if not torch.isfinite(cls).all():
             raise FloatingPointError("DINOv3 produced non-finite tokens")
         cls = torch.nn.functional.normalize(cls, dim=1)
         return cls.cpu().numpy()
+
+    def _prep_finetuned(self, x, query):
+        """As fine_tuning/ trained it. Tiles (rgb modality): [0, 1], resize, ImageNet mean/std. Queries (thermal
+        modality): per-image p_low-p_high percentile stretch, resize, (x - mean) / std. Grey -> 3 channels."""
+        size = int(self.ft["image_size"])
+        if query:
+            th = self.ft["thermal"]
+            flat = x.flatten(1)
+            lo = torch.quantile(flat, th["p_low"] / 100.0, dim=1).view(-1, 1, 1)
+            hi = torch.quantile(flat, th["p_high"] / 100.0, dim=1).view(-1, 1, 1)
+            x = ((x - lo) / (hi - lo).clamp_min(1e-6)).clamp_(0, 1)
+        if query:
+            x = torch.nn.functional.interpolate(x.unsqueeze(1), size=(size, size), mode="bilinear",
+                                                align_corners=False, antialias=True)
+        else:  # training resized the uint8 tile with PIL (bilinear): do exactly that (tiles: preprocess only)
+            from PIL import Image
+            u8 = x.round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+            x = torch.from_numpy(np.stack([np.asarray(Image.fromarray(t).resize((size, size), Image.BILINEAR))
+                                           for t in u8])).to(self.device).float().unsqueeze(1) / 255.0
+        if query:
+            x = ((x - th["mean"]) / th["std"]).expand(-1, 3, -1, -1)
+        else:
+            x = (x.expand(-1, 3, -1, -1) - self.mean) / self.std
+        return x.to(self.dtype)
 
 
 def _lower_config(c):

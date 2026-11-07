@@ -80,7 +80,7 @@ class Localiser:
     # -- coarse ------------------------------------------------------------------
     def query_descriptor(self, preview):
         """The query's retrieval descriptor (D,): DINOv3 CLS, centred on the thermal mean if enabled."""
-        qt = self.encoder(preview)
+        qt = self.encoder(preview, query=True)
         if self.thermal_mean is not None:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
