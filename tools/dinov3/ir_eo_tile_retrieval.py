@@ -238,8 +238,9 @@ def main():
     ap.add_argument("--models", nargs="*", default=list(MODELS), choices=list(MODELS),
                     help="Pretrained encoders. Pass --models with no value to run only --finetuned.")
     ap.add_argument("--finetuned", type=Path, nargs="*", default=[],
-                    help="Fine-tuned two-tower checkpoints (e.g. artifacts/best.pt artifacts/last.pt). Tiles go "
-                         "through the rgb tower, queries through the thermal tower. Reported as dinov3_l16_ft-<stem>.")
+                    help="Fine-tuned checkpoints, two-tower or shared-LoRA (e.g. artifacts/best.pt). Tiles go "
+                         "through the rgb tower, queries through the thermal tower. Named by ft_two_tower.label: artifacts/best.pt -> dinov3_l16_ft-best, "
+                         "artifacts/<run>/best.pt -> dinov3_l16_ft-<run>-best.")
     ap.add_argument("--ft-base", type=Path, default=None,
                     help="Local folder of the base model the checkpoint was trained from (config model_id). "
                          "Default: <weights-root>/dinov3_l16 if it exists, else the HF id in the checkpoint config.")
@@ -334,6 +335,8 @@ def main():
     summary_rows = []
     from ft_two_tower import label as ft_label
     ft = {ft_label(p): p for p in args.finetuned}
+    if len(ft) != len(args.finetuned):
+        sys.exit(f"--finetuned checkpoints map to duplicate names: {[ft_label(p) for p in args.finetuned]}")
     for p in args.finetuned:
         if not p.exists():
             sys.exit(f"--finetuned {p} not found")
