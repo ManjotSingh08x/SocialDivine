@@ -4,3 +4,4 @@ preprocess/
 frozen/
 runs/
 sample/
+trt_models/

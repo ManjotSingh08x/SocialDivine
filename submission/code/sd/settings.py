@@ -46,6 +46,32 @@ MATCH_LONG_SIDE = 960                # cap on the long side of the satellite cro
 CROP_MARGIN_TILES = 0.5              # satellite crop = query extent + this many tile sizes per side
 XOFTR_COARSE_THR = 0.3
 XOFTR_FINE_THR = 0.1
+# XoFTR backend. "torch" (default, as validated) | "autocast_bf16" | "trt". With "trt", the static part
+# (normalise + backbone + coarse transformer) runs as a TensorRT engine and the matching stays in PyTorch
+# (sd/trt_xoftr.py). Any TensorRT failure falls back to "torch" and is logged.
+XOFTR_BACKEND = "torch"              # + "autocast_bf16" / "autocast_fp16" / "compile" / "compile_bf16" (needs triton) / "trt"
+COMPILE_BACKEND = "inductor"         # torch.compile backend for "compile*" (inductor needs triton; or "cudagraphs")
+COMPILE_MODE = "default"             # inductor mode: "default" | "reduce-overhead" | "max-autotune-no-cudagraphs"
+DINO_COMPILE = False                 # torch.compile DINOv3 too (fixed 256x256 input; compiles in the warm-up)
+# Candidates per XoFTR call. 1 = one at a time (validated). > 1: the crops of one image share their size, so up to
+# this many go through XoFTR together; the time budget is checked per chunk. GPU memory bounds it.
+XOFTR_BATCH = 1
+XOFTR_BATCH_SHARE_QUERY = True       # batched: the query's backbone runs once and is shared (same maths)
+XOFTR_ONNX = os.path.join(MODELS_DIR, "xoftr", "xoftr_static.onnx")  # scripts/trt/xoftr_trt.py export
+TRT_PRECISION = "bf16"               # bf16: fp16 overflows in DINOv3, and XoFTR's code guards fp16 overflow too
+# "startup": build the engine at every start-up into /tmp (what the evaluation container must do: an engine
+#            only loads on the GPU + TensorRT version it was built with; SPEC section 3, untimed, < 10 min)
+# "cache":   reuse TRT_CACHE_DIR/<key>.engine if present, else build it there (benchmarks outside Docker;
+#            a read-only cache dir falls back to building into /tmp)
+TRT_ENGINE_MODE = "startup"
+TRT_CACHE_DIR = os.environ.get("SD_TRT_CACHE", "/tmp/sd_trt")
+TRT_WORKSPACE_GB = 3.0
+# Build time (it runs before READY at every container start): builder optimisation level 0-5 (TensorRT default 3;
+# lower builds faster, possibly a slower engine), and a timing cache (kernel timings of an earlier build on the
+# same GPU + TensorRT; a mismatched cache is ignored by TensorRT, it only speeds up the build, the engine is
+# still built fresh). Saved next to the engine when that folder is writable.
+TRT_OPT_LEVEL = 3
+TRT_TIMING_CACHE = os.path.join(MODELS_DIR, "xoftr", "xoftr_trt.timing_cache")
 RANSAC_PX = 3.0
 VALID_MARGIN_PX = 3
 

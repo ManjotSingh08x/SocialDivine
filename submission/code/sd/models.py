@@ -74,6 +74,16 @@ class DinoEncoder:
         self.model.to(self.dtype)
         drop_page_cache(*(os.path.join(model_dir, f) for f in os.listdir(model_dir)))
         self.model.to(self.device).eval()
+        self.compiled = False
+        if settings.DINO_COMPILE and self.device.type == "cuda":
+            try:  # fixed 256 x 256 input, batch 1 in serve: a static graph, compiled at the first call (warm-up)
+                compiled = torch.compile(self.model, backend=settings.COMPILE_BACKEND)
+                with torch.inference_mode():
+                    x = torch.zeros(1, 3, settings.TILE_PX, settings.TILE_PX, device=self.device, dtype=self.dtype)
+                    compiled(pixel_values=x)
+                self.model, self.compiled = compiled, True
+            except Exception as e:  # no triton / compile error: keep the eager model
+                print(f"DINOv3 torch.compile unavailable, eager: {e!r}"[:300], file=sys.stderr, flush=True)
 
     @torch.inference_mode()
     def __call__(self, tiles_u8):
@@ -123,6 +133,74 @@ class XoFTRMatcher:
         model.load_state_dict(state["state_dict"] if "state_dict" in state else state, strict=True)
         self.device = pick_device(device)
         self.model = model.eval().to(self.device)
+        self.forward, self.backend, self.backend_info = self.model, "torch", {}
+        self.set_backend(settings.XOFTR_BACKEND)
+
+    def set_backend(self, backend):
+        """settings.XOFTR_BACKEND: "torch" | "autocast_bf16" | "autocast_fp16" | "compile" | "compile_bf16" | "trt".
+        A failed "trt"/"compile*" set-up falls back to torch."""
+        self.forward, self.backend, self.backend_info = self.model, "torch", {}
+        self.nonfinite = 0  # matches dropped for NaN/inf coordinates (fp16 overflow check)
+        if backend == "torch" or self.device.type != "cuda":
+            return
+        if backend in ("autocast_bf16", "autocast_fp16"):
+            model = self.model
+            dt = torch.bfloat16 if backend == "autocast_bf16" else torch.float16
+
+            def fwd(batch):
+                with torch.autocast("cuda", dtype=dt):
+                    model(batch)
+            self.forward, self.backend = fwd, backend
+            return
+        if backend in ("compile", "compile_bf16"):
+            self._set_compiled(backend)
+            return
+        if backend != "trt":
+            raise ValueError(f"XOFTR_BACKEND {backend}")
+        try:
+            from .trt_xoftr import TRTForward, get_engine
+
+            log = lambda m: print(m, file=sys.stderr, flush=True)  # noqa: E731
+            path, info = get_engine(log=log)
+            self.forward, self.backend, self.backend_info = TRTForward(self.model, path), "trt", info
+        except Exception as e:  # no TensorRT, no ONNX, build failure: keep the validated PyTorch path
+            print(f"XoFTR TensorRT unavailable, using PyTorch: {e!r}", file=sys.stderr, flush=True)
+            self.backend_info = {"trt_error": repr(e)}
+
+    def _set_compiled(self, backend):
+        """torch.compile of the static part (backbone + coarse transformer), dynamic shapes; matching stays eager.
+
+        Compiles at set-up with a test pass at the typical sizes (start-up is untimed), so the first image does not
+        pay it. Any failure (no triton, compile error) restores the eager modules and keeps "torch"."""
+        m = self.model
+        eager = (m.backbone, m.loftr_coarse)
+        try:
+            opts = {"backend": settings.COMPILE_BACKEND, "dynamic": True}
+            if settings.COMPILE_BACKEND == "inductor" and settings.COMPILE_MODE != "default":
+                opts["mode"] = settings.COMPILE_MODE
+            m.backbone = torch.compile(m.backbone, **opts)
+            m.loftr_coarse = torch.compile(m.loftr_coarse, **opts)
+            bf16 = backend == "compile_bf16"
+
+            def fwd(batch):
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+                    m(batch)
+            t = time.time()
+            with torch.inference_mode():
+                for h0, w0, h1, w1 in ((448, 464, 928, 928), (416, 472, 904, 960)):  # typical query / crop sizes
+                    fwd({"image0": torch.rand(1, 1, h0, w0, device=self.device),
+                         "image1": torch.rand(1, 1, h1, w1, device=self.device)})
+            torch.cuda.synchronize()
+            self.forward, self.backend = fwd, backend
+            self.backend_info = {"compile_backend": settings.COMPILE_BACKEND, "compile_mode": settings.COMPILE_MODE,
+                                 "compile_s": round(time.time() - t, 1)}
+            print(f"XoFTR {backend} ({settings.COMPILE_BACKEND}) ready, compile {time.time() - t:.0f} s",
+                  file=sys.stderr, flush=True)
+        except Exception as e:
+            m.backbone, m.loftr_coarse = eager
+            self.forward, self.backend = self.model, "torch"
+            print(f"XoFTR {backend} unavailable, using PyTorch: {e!r}"[:400], file=sys.stderr, flush=True)
+            self.backend_info = {"compile_error": repr(e)[:300]}
 
     def _tensor(self, image, mask):
         mask = mask & np.isfinite(image)
@@ -136,21 +214,79 @@ class XoFTRMatcher:
             filled = np.pad(filled, ((0, ph - h), (0, pw - w)), mode="edge")
         return torch.from_numpy(filled)[None, None].to(self.device)
 
-    def _run(self, batch):
-        if settings.XOFTR_BF16 and self.device.type == "cuda":
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                self.model(batch)
+    def _forward_shared_query(self, im0, im1):
+        """XoFTR.forward for one query against B crops of one size, the query's backbone computed once.
+
+        Same maths as XoFTR.forward (eval-mode BatchNorm and the backbone are per sample), so the features are
+        those of the query computed alone, expanded to the batch."""
+        from einops.einops import rearrange
+
+        m = self.model
+        B = im1.shape[0]
+        eps = 1e-6
+        i0 = (im0 - im0.mean(dim=[2, 3], keepdim=True)) / (im0.std(dim=[2, 3], keepdim=True) + eps)
+        i1 = (im1 - im1.mean(dim=[2, 3], keepdim=True)) / (im1.std(dim=[2, 3], keepdim=True) + eps)
+        c0, m0, f0 = m.backbone(i0)
+        c1, m1, f1 = m.backbone(i1)
+        c0, m0, f0 = (x.expand(B, -1, -1, -1).contiguous() for x in (c0, m0, f0))
+        data = {"image0": im0.expand(B, -1, -1, -1), "image1": im1, "bs": B,
+                "hw0_i": im0.shape[2:], "hw1_i": im1.shape[2:], "hw0_c": c0.shape[2:], "hw1_c": c1.shape[2:],
+                "hw0_m": m0.shape[2:], "hw1_m": m1.shape[2:], "hw0_f": f0.shape[2:], "hw1_f": f1.shape[2:]}
+        c0p, c1p = c0.clone(), c1.clone()
+        a = rearrange(m.pos_encoding(c0), "n c h w -> n (h w) c")
+        b = rearrange(m.pos_encoding(c1), "n c h w -> n (h w) c")
+        a, b = m.loftr_coarse(a, b, None, None)
+        m.coarse_matching(a, b, data)
+        u0, u1 = m.fine_process(f0, f1, m0, m1, a, b, c0p, c1p, data)
+        m.fine_matching(u0, u1, data)
+        return data
+
+    @torch.inference_mode()
+    def match_batch(self, img0, mask0, imgs1, masks1):
+        """One query against several crops of the SAME size in one XoFTR call -> [(p0, p1, conf)] per crop.
+
+        backends torch / autocast_bf16 / compile*: batched; trt (engine profile has batch 1): one at a time."""
+        if self.backend == "trt" or len(imgs1) == 1:
+            return [self(img0, mask0, i1, m1) for i1, m1 in zip(imgs1, masks1)]
+        t0 = self._tensor(img0, mask0)
+        t1 = torch.cat([self._tensor(i1, m1) for i1, m1 in zip(imgs1, masks1)], 0)
+        B = t1.shape[0]
+        amp = {"autocast_bf16": torch.bfloat16, "compile_bf16": torch.bfloat16,
+               "autocast_fp16": torch.float16}.get(self.backend)
+        if settings.XOFTR_BATCH_SHARE_QUERY:
+            with torch.autocast("cuda", dtype=amp or torch.float32, enabled=amp is not None):
+                data = self._forward_shared_query(t0, t1)
         else:
-            self.model(batch)
+            data = {"image0": t0.expand(B, -1, -1, -1).contiguous(), "image1": t1}
+            self.forward(data)
+        p0 = data["mkpts0_f"].float().cpu().numpy().astype(np.float64)
+        p1 = data["mkpts1_f"].float().cpu().numpy().astype(np.float64)
+        conf = data["mconf_f"].float().cpu().numpy().reshape(-1)
+        if "m_bids" in data:
+            bid = data["m_bids"].cpu().numpy()
+        elif len(p0) == 0:  # no coarse match at all: XoFTR returns early, without m_bids
+            bid = np.zeros(0, int)
+        else:
+            raise RuntimeError("batched XoFTR returned matches without m_bids")
+        p0, p1, conf, bid = self._finite(p0, p1, conf, bid)
+        return [(p0[bid == i], p1[bid == i], conf[bid == i]) for i in range(B)]
+
+    def _finite(self, p0, p1, conf, *rest):
+        """Drop matches with non-finite coordinates (none in fp32/bf16; the fp16 overflow guard). No-op if all finite."""
+        ok = np.isfinite(p0).all(1) & np.isfinite(p1).all(1)
+        if ok.all():
+            return (p0, p1, conf, *rest)
+        self.nonfinite += int((~ok).sum())
+        return (p0[ok], p1[ok], conf[ok], *(r[ok] for r in rest))
 
     @torch.inference_mode()
     def __call__(self, img0, mask0, img1, mask1):
         batch = {"image0": self._tensor(img0, mask0), "image1": self._tensor(img1, mask1)}
-        self._run(batch)
+        self.forward(batch)
         p0 = batch["mkpts0_f"].float().cpu().numpy().astype(np.float64)
         p1 = batch["mkpts1_f"].float().cpu().numpy().astype(np.float64)
         conf = batch["mconf_f"].float().cpu().numpy().reshape(-1)
-        return p0, p1, conf
+        return self._finite(p0, p1, conf)
 
     @torch.inference_mode()
     def match_many(self, img0, mask0, others):
