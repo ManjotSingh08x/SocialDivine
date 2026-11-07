@@ -62,7 +62,8 @@ class DinoEncoder:
         model_dir = model_dir or settings.DINOV3_DIR
         self.device = pick_device(device)
         # bf16 on the GPU: DINOv3 overflows to NaN in fp16 (measured on the Orin); bf16 matches fp32 to cos >= 0.9999
-        self.dtype = dtype or (torch.bfloat16 if self.device.type == "cuda" else torch.float32)
+        gpu_dt = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[settings.DINO_DTYPE]
+        self.dtype = dtype or (gpu_dt if self.device.type == "cuda" else torch.float32)
         with open(os.path.join(model_dir, "preprocessor_config.json")) as f:
             cfg = json.load(f)
         self.mean = torch.tensor(cfg["image_mean"], device=self.device).view(1, 3, 1, 1)
