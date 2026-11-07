@@ -41,7 +41,9 @@ ROTS = [15.0, 30.0, 45.0]
 RATIOS = [0.0, 0.05, 0.1]
 ORDER = ["fp32_k8", "fp16_k8", "bf16_k8", "bf16_k12"]
 PAIRS = [("bf16_k8", "fp32_k8"), ("fp16_k8", "bf16_k8"), ("fp16_k8", "fp32_k8"), ("bf16_k12", "bf16_k8"),
-         ("bf16_k12", "fp32_k8")]
+         ("bf16_k12", "fp32_k8"), ("fp16_k16", "fp16_k8")]
+# Jetson ablations (queue_ablations.sh): each one changes a single setting of fp16_k8
+PAIRS += [(f"fp16_{x}", "fp16_k8") for x in ("up100", "up125", "m035", "ls800", "x840", "dino32")]
 
 
 def load(path):

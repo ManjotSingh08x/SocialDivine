@@ -49,5 +49,6 @@ EOF
   fi
   echo "[$(date +%H:%M)] D variant ${name} end (merged: $(wc -l < "$done_f") frames)"
 done
-STEPS=none ACCURACY=1 ACC_VARIANTS="$REST_VARIANTS" bash "$here/queue_jetson.sh"
+# queue_jetson.sh tees into queue.log itself: drop its stdout here or every line is logged twice
+STEPS=none ACCURACY=1 ACC_VARIANTS="$REST_VARIANTS" bash "$here/queue_jetson.sh" >/dev/null 2>&1
 echo "[$(date +%H:%M)] RESUME_DONE"
