@@ -129,6 +129,7 @@ def similarity_report(ir, eo, dist_m, tolerances, ir_mean=None, eo_mean=None):
         "top1": float((ranks == 1).mean()), "top5": float((ranks <= 5).mean()),
         "top10pct": float((ranks <= max(1, round(0.1 * n))).mean()),
         "mean_rank": float(ranks.mean()), "chance_mean_rank": (n + 1) / 2,
+        "median_rank": float(np.median(ranks)), "chance_median_rank": (n + 1) / 2,
         "max_queries_sharing_one_nearest_eo": int(nearest.max()),
         "distinct_nearest_eo": int((nearest > 0).sum()),
     }
@@ -177,9 +178,16 @@ def main():
                         help="Encoder input size; multiples of the model's patch size (16 DINOv3, 14 DINOv2), "
                              "ideally the same aspect ratio as --crop.")
     parser.add_argument("--percentiles", type=float, nargs=2, default=[2, 98])
-    parser.add_argument("--model", default="artifacts/dinov3/model-sat",
-                        help="Local dir or HF id, e.g. facebook/dinov3-vitl16-pretrain-sat493m")
+    parser.add_argument("--model", default=None,
+                        help="Local dir or HF id, e.g. facebook/dinov3-vitl16-pretrain-sat493m. "
+                             "Default artifacts/dinov3/model-sat, or with --finetuned the checkpoint's model_id.")
     parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument("--finetuned", type=Path, default=None,
+                        help="Fine-tuned two-tower checkpoint (artifacts/best.pt). IR goes through the thermal tower, "
+                             "EO through the rgb tower; --model is then the local base model folder or HF id "
+                             "(default: model_id in the checkpoint config).")
+    parser.add_argument("--ft-act", default="gelu", choices=["gelu", "relu", "silu"],
+                        help="Activation between the two head layers (not stored in the checkpoint).")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     parser.add_argument("--batch-size", type=int, default=8)
@@ -187,6 +195,8 @@ def main():
                         help="Ground distances (m) for success@K: a retrieved EO patch this close counts as correct.")
     parser.add_argument("--output", type=Path, default=Path("artifacts/dinov3/ir-eo-similarity"))
     args = parser.parse_args()
+    if args.model is None and not args.finetuned:
+        args.model = "artifacts/dinov3/model-sat"
     if args.use_match_offset and args.height_source != "match":
         parser.error("--use-match-offset requires --height-source match.")
 
@@ -222,26 +232,44 @@ def main():
     if precision == "auto":
         precision = ("bf16" if torch.cuda.is_bf16_supported() else "fp16") if device.type == "cuda" else "fp32"
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
-    processor = AutoImageProcessor.from_pretrained(args.model, local_files_only=args.local_files_only)
-    model = AutoModel.from_pretrained(args.model, dtype=dtype,
-                                      local_files_only=args.local_files_only).to(device).eval()
-    n_skip = 1 + (getattr(model.config, "num_register_tokens", 0) or 0)
-    patch = getattr(model.config, "patch_size", None)
-    if isinstance(patch, int) and any(s % patch for s in args.size):
-        parser.error(f"--size {args.size} must be multiples of this model's patch size {patch}.")
-
     feats = {"ir_cls": [], "ir_mean": [], "eo_cls": [], "eo_mean": []}
-    for start in range(0, len(ir_imgs), args.batch_size):
-        for name, imgs in (("ir", ir_imgs), ("eo", eo_imgs)):
-            cls, mean = encode(model, processor, imgs[start: start + args.batch_size],
-                               args.size, device, dtype, n_skip)
-            feats[f"{name}_cls"].append(cls)
-            feats[f"{name}_mean"].append(mean)
+    if args.finetuned:
+        from ft_two_tower import FinetunedTower, load_checkpoint
+        ckpt = load_checkpoint(args.finetuned)
+        base = args.model  # None -> the checkpoint's model_id (vitl16 lvd1689m); NOT the sat model
+        if any(s % 16 for s in args.size):
+            parser.error(f"--size {args.size} must be multiples of 16.")
+        for name, imgs, modality in (("ir", ir_imgs, "thermal"), ("eo", eo_imgs, "rgb")):
+            tower = FinetunedTower(ckpt, modality, device, dtype, base_src=base,
+                                   local_files_only=args.local_files_only, act=args.ft_act)
+            for start in range(0, len(imgs), args.batch_size):
+                cls, mean = tower.encode(imgs[start: start + args.batch_size], tuple(args.size))
+                feats[f"{name}_cls"].append(cls)
+                feats[f"{name}_mean"].append(mean)
+            model_type = tower.backbone.config.model_type + "+finetuned"
+            tower.close()
+        n_skip = 1
+        model_name = f"{args.finetuned} (base {base or ckpt['config']['model']['model_id']})"
+    else:
+        processor = AutoImageProcessor.from_pretrained(args.model, local_files_only=args.local_files_only)
+        model = AutoModel.from_pretrained(args.model, dtype=dtype,
+                                          local_files_only=args.local_files_only).to(device).eval()
+        n_skip = 1 + (getattr(model.config, "num_register_tokens", 0) or 0)
+        patch = getattr(model.config, "patch_size", None)
+        if isinstance(patch, int) and any(s % patch for s in args.size):
+            parser.error(f"--size {args.size} must be multiples of this model's patch size {patch}.")
+        for start in range(0, len(ir_imgs), args.batch_size):
+            for name, imgs in (("ir", ir_imgs), ("eo", eo_imgs)):
+                cls, mean = encode(model, processor, imgs[start: start + args.batch_size],
+                                   args.size, device, dtype, n_skip)
+                feats[f"{name}_cls"].append(cls)
+                feats[f"{name}_mean"].append(mean)
+        model_type, model_name = model.config.model_type, args.model
     feats = {k: np.concatenate(v) for k, v in feats.items()}
 
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "pairs").mkdir(exist_ok=True)
-    summary = {"model": args.model, "model_type": model.config.model_type, "global_token_skip": n_skip,
+    summary = {"model": model_name, "model_type": model_type, "global_token_skip": n_skip,
                "precision": precision, "n": len(info), "crop_wh": crop,
                "encoder_input_hw": args.size, "height_source": args.height_source,
                "use_match_offset": args.use_match_offset, "undistort": not args.no_undistort,
@@ -285,7 +313,8 @@ def main():
                 continue
             print(f"[{kind:4s} {variant:21s}] matched cos {s['matched_mean']:.3f} | "
                   f"unmatched {s['unmatched_mean']:.3f} | top1 {s['top1']:.3f} top5 {s['top5']:.3f} | "
-                  f"mean rank {s['mean_rank']:.1f} / chance {s['chance_mean_rank']:.1f} | "
+                  f"mean rank {s['mean_rank']:.1f} / median {s['median_rank']:.1f} / "
+                  f"chance {s['chance_mean_rank']:.1f} | "
                   f"success@1/@5 <{tol:g} m {s[f'success@1_within_{tol:g}m']:.3f}/"
                   f"{s[f'success@5_within_{tol:g}m']:.3f} | one EO nearest for "
                   f"{s['max_queries_sharing_one_nearest_eo']:.0f} queries")
