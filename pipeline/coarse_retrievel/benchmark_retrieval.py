@@ -37,6 +37,15 @@ from inference import DinoV3CLSExtractor
 
 TOKEN_RE = re.compile(r"^gsd_(?P<gsd>[0-9.]+)_tile_r(?P<r>\d+)_c(?P<c>\d+)$")
 M_PER_DEG_LAT = 111320.0  # same constant as the preprocessor
+
+
+def pick_level(by_gsd, need, rule="nearest"):
+    """Tile GSD label for a query of `need` m/px: "nearest" in log ratio, or "cover" = finest level >= need
+    (the sqrt(2) ladder's rule, see offline_grid_setup/gsd_ladder.py)."""
+    if rule == "cover":
+        ok = [k for k in by_gsd if float(k) >= need * (1 - 1e-4)]
+        return min(ok, key=float) if ok else max(by_gsd, key=float)
+    return min(by_gsd, key=lambda k: abs(math.log(need / float(k))))
 COLUMNS = ["filename", "status", "alt_m", "sigma_m", "tile_gsd", "preview_m_per_px", "top1_tile", "top1_score",
            "pred_lat", "pred_lon", "gt_lat", "gt_lon", "error_m", "tile_centre_error_m", "true_rank", "points"]
 
@@ -85,6 +94,8 @@ def main():
                     help="Only rank tiles within this distance of (lat_sc, lon_sc); 0 = all tiles")
     ap.add_argument("--limit", type=int, default=None, help="Only the first N frames")
     ap.add_argument("--out", type=Path, default=Path("/home/box/dataset/benchmark"))
+    ap.add_argument("--level-rule", choices=["nearest", "cover"], default="nearest",
+                    help="Tile GSD choice: nearest in log ratio, or cover = finest level >= query m/px (sqrt(2) ladder)")
     ap.add_argument("--device", default="auto")
     args = ap.parse_args()
 
@@ -131,9 +142,9 @@ def main():
                     meta = json.loads((Path(tmp) / "metadata.json").read_text())
                     q = extractor(Path(tmp) / "north_up_preview.png").numpy().astype(np.float32)
 
-                # scale choice, same rule as query_retrieval.py
+                # scale choice, same rule as query_retrievel.py (--level-rule)
                 pm = meta["north_up_preview"]["gsd_m_per_px"]
-                label = min(by_gsd, key=lambda k: abs(math.log(pm / float(k))))
+                label = pick_level(by_gsd, pm, args.level_rule)
                 if label not in tilesets:
                     tilesets[label] = TileSet(by_gsd[label], geo, args.tile_crs)
                 ts = tilesets[label]
