@@ -8,15 +8,17 @@ Scripts are named after the report section they back: `<section>_<table|figure|t
 `4-2_table_5_candidate_replay.py` backs Table 5 in Section 4.2. Shared helpers and runners keep plain names
 (`diagnose_stages.py`, `altitude_threshold.py`, `profile_run.py`, `sweep.sh`, `run_variant.sh`, ...); `sibling.py`
 loads a section-named script from another one. Accuracy numbers come from GPU runs on the 440 held-out frames
-(no time limit), timing numbers only from the Jetson Orin NX at 15 W.
+(no time limit), timing numbers only from the Jetson Orin NX at 15 W. Score retrieval comparisons with the funnel
+rule (NMS at half a tile, top K, a hit is any candidate within half a tile of the footprint centre): single-tile rank
+counts overlapping neighbours of the right tile as misses.
 
 | Section | Script | What it produces |
 |---|---|---|
 | 3.2 | `gpu_ablations/3-2_text_tile_bands.py`, `3-2_text_bands_eval.py` | RGB / false colour / band 4 / grey tiles for retrieval (grey kept) |
 | 3.3 | `gpu_ablations/3-3_text_dino_precision.py` | DINOv3 fp16 NaN, bf16 vs fp32 cosine |
 | 3.5 | `gpu_ablations/3-5_text_early_stop.py` | early stop at 60 vs 120 inliers, replayed |
-| 4.1 Table 3 | `gpu_ablations/4-1_table_3_level_rule.py` | tile level rule: nearest (deployed) vs cover |
-| 4.1 | `gpu_ablations/4-1_text_finetune_retrieval.py` | the fine-tuned DINOv3 (`fine_tuning/`) on our retrieval protocol |
+| 4.1 Table 3 | `gpu_ablations/4-1_table_3_level_rule.py` | tile level rule: nearest (deployed) vs cover, single-tile rank and funnel rule |
+| 4.1 | `gpu_ablations/4-1_text_finetune_retrieval.py` | the fine-tuned DINOv3 (`fine_tuning/`) on our protocol; single-tile rank only, see `fine_tuning/finetune.md` 6.2 for the funnel rule |
 | 4.2 Figure 1 | `jetson_ablations/4-2_figure_1_timing_report.py` | per-stage timeline and timing tables from `sweep.sh` runs |
 | 4.2 Figure 2 | `jetson_ablations/4-2_figure_2_k_sweep.sh` | time per image vs `TOP_K` and backend (Orin) |
 | 4.2 Table 5 | `gpu_ablations/4-2_table_5_candidate_replay.py`, `jetson_ablations/4-2_table_5_orin_accuracy.py` | points vs K (replay, Orin time limit), paired tests on the Orin runs |
