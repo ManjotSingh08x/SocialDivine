@@ -85,8 +85,9 @@ RANSAC_PX = 3.0
 VALID_MARGIN_PX = 3
 
 # ---- acceptance (a wrong answer costs -20, no_match costs 0) ------------
-MIN_INLIERS = 40                     # 60-frame ablation (prior moved <= 5 km): best score, no wrong answers;
-                                     # kept at 40 for the freeze (lower T, about 26, deferred: ~1 wrong answer)
+MIN_INLIERS = 30                     # 440 held-out frames on the Orin (prior moved <= 5 km, 4-4_table_9 replay):
+                                     # T 40 -> 30: 1200 -> 1354 points, 0 wrong; the first wrong answer is at T 24,
+                                     # (the 60-frame ablation had one near 26), so 30 keeps a margin
 MIN_INLIER_RATIO = 0.0               # off: with 1.5x upsampling correct fits have low ratios (ablation: 0.25 dropped 9 good answers)
 SCALE_RANGE = (0.7, 1.4)             # same GSD on both sides -> homography scale ~ 1
 MAX_ROTATION_DEG = 30.0              # yaw from metadata -> both images north-up

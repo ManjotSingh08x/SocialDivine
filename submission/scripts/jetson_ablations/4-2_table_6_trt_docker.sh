@@ -10,7 +10,7 @@
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 sub="$(cd -- "$here/../.." && pwd)"
-image="${1:-team0000:dev}"
+image="${1:-team4389:dev}"
 docker image inspect "$image" >/dev/null
 busy="$(ps -eo pid=,comm=,args= | awk '$2 ~ /^(python[0-9.]*|trtexec)$/' | grep -E 'code/run serve|profile_run.py|evaluate.py' || true)"
 [ -z "$busy" ] || { echo "the GPU is in use, timings would be wrong:" >&2; echo "$busy" >&2; exit 1; }

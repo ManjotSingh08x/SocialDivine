@@ -3,7 +3,7 @@
 #
 #   W=<work dir> SUB=<this repo's submission/> BASE_MODELS=<models/ with dinov3 + xoftr> XOFTR_CODE=<code/XoFTR>
 #   STOCK_PRE=<deployed preprocess/> KIT=<team_kit> MAP=<map dir> DEV=<dev set: images/ + metadata.csv>
-#   TUNE=<the 60 tuning frames: images/ + metadata.csv> CKPT=<best.pt> IMAGE=team0000:mid1 [LIMIT=n]
+#   TUNE=<the 60 tuning frames: images/ + metadata.csv> CKPT=<best.pt> IMAGE=team4389:mid1 [LIMIT=n]
 #   ./run_e2e.sh
 #
 # Arm A: the branch's code with the stock DINOv3 and the deployed index.

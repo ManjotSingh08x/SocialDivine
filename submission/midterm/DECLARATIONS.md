@@ -1,4 +1,4 @@
-# Declarations — team 0000
+# Declarations — team 4389
 
 All public datasets, pretrained models and third-party code used by the mid-term solution.
 
