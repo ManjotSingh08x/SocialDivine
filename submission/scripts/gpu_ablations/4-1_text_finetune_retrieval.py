@@ -14,7 +14,7 @@ import across folders): query = the north-up 256 x 256 preview, per-image 1-99 %
 3 channels; tile = [0, 1], ImageNet mean/std; both resized to 224 (the trained size); bf16 on the GPU.
 Descriptors: "head" = L2(head(CLS)) (512-d, what training optimised) and "cls" = L2(CLS) (1024-d, LoRA backbone).
 
-    python3 4-1_text_finetune_retrieval.py [--ckpt fine_tuning/weights/best.pt.zip] [--out WORK/results/finetune_eval]
+    python3 4-1_text_finetune_retrieval.py [--ckpt submission/models/finetuned/dinov3_l16_lora_20261107-172737.safetensors] [--out WORK/results/finetune_eval]
 Env: SD_MAP, SD_MODELS, SD_PREPROCESS as for the solution (run_all.sh sets them); FI_WORK.
 """
 import argparse
@@ -41,7 +41,9 @@ from sibling import load  # noqa: E402
 C = load("4-4_table_8_descriptor_centring.py", "centring")  # ranks(), the same rank rule as retrieval.md
 
 KS = (1, 8, 16, 32)
-CKPT_SHA = "55eb46dc700904101d55aef1c9598b78bbcfa251a17926f4e9c593191dab47f8"
+CKPT_SHA = {"55eb46dc700904101d55aef1c9598b78bbcfa251a17926f4e9c593191dab47f8",   # run 20261107-172737 best.pt
+            "36da7ede9cee57aba0c7788f845dbfa43a76641cf87a1d9cbc2859b9e56b6132"}   # the same, as shipped safetensors
+CKPT_DEFAULT = os.path.join(ROOT, "submission", "models", "finetuned", "dinov3_l16_lora_20261107-172737.safetensors")
 
 
 # ---- fine-tuned model (from zero_shot_mean_ranking/tools/dinov3/ft_two_tower.py, shared_lora layout) ----------
@@ -54,9 +56,24 @@ class Head(torch.nn.Module):
         return self.net(x)
 
 
+def read_checkpoint(path):
+    """{"model": state dict, "config", "epoch", "metrics"} from the fine-tuned checkpoint: the shipped safetensors
+    (submission/models/finetuned/*.safetensors, metadata holds config/epoch/metrics) or the original torch.save file."""
+    with open(path, "rb") as f:
+        head = f.read(16)
+    if head[:2] == b"PK":  # torch.save zip
+        return torch.load(path, map_location="cpu", weights_only=False)
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+    with safe_open(path, framework="pt") as f:
+        meta = f.metadata() or {}
+    return {"model": load_file(path), "config": json.loads(meta["config"]), "epoch": meta.get("epoch"),
+            "metrics": json.loads(meta.get("metrics", "{}"))}
+
+
 def load_finetuned(ckpt_path, base_dir, device, dtype):
     from transformers import AutoModel
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ck = read_checkpoint(ckpt_path)
     sd, cfg = ck["model"], ck["config"]
     lora = cfg["model"]["lora"]
     r, alpha = lora["rank"], lora["alpha"]
@@ -129,13 +146,13 @@ def previews(dataset):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--ckpt", default=os.path.join(ROOT, "fine_tuning", "weights", "best.pt.zip"))
+    ap.add_argument("--ckpt", default=CKPT_DEFAULT)
     ap.add_argument("--out", default=os.path.join(WORK, "results", "finetune_eval"))
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     import hashlib
     sha = hashlib.sha256(open(a.ckpt, "rb").read()).hexdigest()
-    if sha != CKPT_SHA:
+    if sha not in CKPT_SHA:
         print(f"WARNING: checkpoint sha256 {sha[:12]}... is not the 20261107-172737 best.pt", flush=True)
     pre, map_dir = os.environ["SD_PREPROCESS"], os.environ["SD_MAP"]
     tiles = np.load(os.path.join(pre, "tiles.npy"))
