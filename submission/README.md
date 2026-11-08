@@ -9,8 +9,12 @@ code/run serve    per image: north-up query -> centred DINOv3 retrieval inside 5
                   -> XoFTR (fp16) on the top-16 satellite crops -> MAGSAC homography -> UAV lat/lon
 ```
 
-Frozen 7 Nov 2026 (changes from the mid-term: centred descriptors, fp16 XoFTR, `TOP_K` 16; `MIN_INLIERS` stays
-40). Centring (`code/sd/centring.py`): query token minus the thermal mean of the 60 tuning frames
+Frozen 8 Nov 2026 as team 4389 (`frozen/freeze.json` value `878646019d25f383...0a0b61`, image `team4389:mid2`,
+same image digest as the 7 Nov freeze). Changes from the mid-term: centred descriptors, fp16 XoFTR, `TOP_K` 16,
+and `MIN_INLIERS` 40 -> 30 (440 held-out frames on the Orin: 1200 -> 1354 points, 0 wrong; first wrong answer at
+T = 24). The fine-tuned DINOv3 (`scripts/ft_e2e/`) tied with the pretrained one end to end (1203 vs 1200 points),
+so the pretrained one ships; `sd/models.py` switches to the fine-tuned preprocessing only when
+`models/dinov3/finetune.json` exists. Centring (`code/sd/centring.py`): query token minus the thermal mean of the 60 tuning frames
 (`code/sd/thermal_mean.json`, frozen), tile token minus its level's mean, then L2-normalised. Evidence for every
 setting: `results/README.md` (git-ignored). Ablation scripts that set only the value they test run on these
 frozen defaults: `scripts/jetson_ablations/sweep.sh` and `scripts/gpu_ablations/run_variant.sh` put the mid-term values underneath

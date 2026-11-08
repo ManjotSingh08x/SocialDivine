@@ -3,6 +3,15 @@
 #
 #   midterm/make_zip.sh [OUT_DIR]       (run after freeze.py and reproduce.sh)
 #
+# Before it, on the Jetson (RUN = the reproduce.sh run folder, HO_A / HO_B = the 440 held-out runs of
+# scripts/ft_e2e/run_e2e.sh, stock and fine-tuned):
+#   tools/ablation.py RUN dev/metadata.csv --score-py KIT/harness/score.py --min-inliers 30 --out ev.csv
+#   tools/ablation.py HO_A held/metadata.csv ... --min-inliers 30 --extra finetuned_dinov3_T40=HO_B --out a.csv
+#   tools/ablation.py HO_B held/metadata.csv ... --min-inliers 30 --out b.csv
+#   midterm/build_ablation_csv.py a.csv b.csv ev.csv midterm/evidence/ablation_study.csv
+#   tools/failure_report.py RUN / HO_A ...  -> tables in midterm/evidence/failure_analysis.md
+#   midterm/report/render_note.py midterm frozen/freeze.json   -> report/4389_midterm_design_note.pdf
+#
 # Layout:
 #   report/4389_midterm_design_note.pdf      midterm/report/ (team writes it)
 #   evidence/{results.csv,score.json,runtime_profile.csv,summary.json}   from reproduce.sh, unchanged
@@ -45,6 +54,13 @@ if grep -rIlP -i "$BANNED" "$stage" --exclude='*.tar' >/dev/null; then
   echo "banned name in:" >&2; grep -rIlP -i "$BANNED" "$stage" --exclude='*.tar' >&2; hits=1
 fi
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+pdf="$stage/report/${team}_midterm_design_note.pdf"   # grep -I skips binary files: check the PDF's text
+if command -v pdftotext >/dev/null; then
+  if pdftotext "$pdf" - | grep -iP "$BANNED" >/dev/null; then echo "banned name in the report PDF" >&2; hits=1; fi
+  if pdfinfo "$pdf" | grep -iP "$BANNED|^Author" >&2; then echo "check the PDF metadata above" >&2; fi
+else
+  echo "note: pdftotext missing, check the report PDF by hand" >&2
+fi
 tar -xf "$stage/frozen/solution.tar" -C "$tmp" --exclude='*.safetensors' --exclude='*.ckpt' --exclude='*.npy'
 if grep -rIlP -i "$BANNED" "$tmp" >/dev/null; then
   echo "banned name inside solution.tar:" >&2; grep -rIlP -i "$BANNED" "$tmp" >&2; hits=1
