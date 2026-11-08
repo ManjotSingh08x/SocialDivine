@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build and check the team image on the Jetson (run from this folder).
-#   ./build_image.sh [TAG]          default tag: team0000:dev
+#   ./build_image.sh [TAG]          default tag: team4389:dev
 # Needs uav-geoloc-base:jp6-arm64 loaded (docker load -i uav-geoloc-base_jp6-arm64.tar.gz).
 # Image names carry only the team code (mid-term rule: no institute name anywhere, labels included).
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-tag="${1:-team0000:dev}"
+tag="${1:-team4389:dev}"
 docker image inspect uav-geoloc-base:jp6-arm64 >/dev/null || { echo "load the base image first" >&2; exit 1; }
 docker build -t "$tag" "$here"
 docker run --rm --runtime nvidia --network none --entrypoint python3 "$tag" /opt/base/first_boot_check.py
