@@ -81,7 +81,12 @@ def main():
         else:
             out = "declined_had_good" if (best_cand is not None and best_cand <= 4 * sig) else "declined_no_good"
         b = d.get("best") or {}
+        good = sorted((t for t in tried if t[6] is not None and sc.haversine_m(t[6], t[7], *gt) <= 4 * sig),
+                      key=lambda t: t[0])
         rows.append({"name": name, "out": out, "alt": float(m["alt"]),
+                     "good_rank": good[0][0] + 1 if good else None,
+                     "good_best": max(good, key=lambda t: t[1]) if good else None,
+                     "stopped": "stopped_at" in d, "n_tried": len(tried),
                      "tilt": tilt_deg(float(m["pitch"]), float(m["roll"])), "sigma": sig,
                      "ret_ok": ret_err is not None and ret_err <= 8 * sig,
                      "fail": tuple(b.get("fail", [])) if out.startswith("declined") else (),
@@ -111,6 +116,35 @@ def main():
     fails = Counter(f for r in rows if r["out"].startswith("declined") for f in (r["fail"] or ("no fit",)))
     md += ["### Failed checks of the best candidate, declined images", "", "| check | images |", "|---|---:|"]
     md += [f"| {k} | {v} |" for k, v in fails.most_common()]
+    agl = lambda r: ("<100 m" if r["alt"] < 100 else "100-200 m" if r["alt"] < 200 else "200-300 m" if r["alt"] < 300
+                     else "300-500 m" if r["alt"] < 500 else "500-1000 m" if r["alt"] < 1000 else ">=1000 m")
+    md.append("")
+    md.append(table("By altitude, finer", agl, ["<100 m", "100-200 m", "200-300 m", "300-500 m", "500-1000 m",
+                                                ">=1000 m"]))
+    rk = Counter()
+    for r in rows:
+        g = r["good_rank"]
+        rk["none tried" if g is None else "1" if g == 1 else "2-3" if g <= 3 else "4-8" if g <= 8 else "9-16"] += 1
+    md += ["### Retrieval: rank of the first tried candidate within 4 sigma of the truth", "",
+           "| rank | images |", "|---|---:|"]
+    md += [f"| {k} | {rk[k]} |" for k in ("1", "2-3", "4-8", "9-16", "none tried") if rk[k]]
+    dg = [r for r in rows if r["out"] == "declined_had_good"]
+    if dg:
+        ib = Counter()
+        fc = Counter()
+        for r in dg:
+            t = r["good_best"]
+            ib["<15" if t[1] < 15 else "15-19" if t[1] < 20 else "20-24" if t[1] < 25 else "25-29" if t[1] < 30
+               else ">=30"] += 1
+            for f in (t[5] or ["none"]):
+                fc[f] += 1
+        md += ["", "### Declined although a tried candidate was right (within 4 sigma): that candidate's inliers",
+               "", "| inliers | images |", "|---|---:|"]
+        md += [f"| {k} | {ib[k]} |" for k in ("<15", "15-19", "20-24", "25-29", ">=30") if ib[k]]
+        md += ["", "Its failed checks: " + ", ".join(f"{k} {v}" for k, v in fc.most_common()) + "."]
+    st = [r for r in rows if r["stopped"]]
+    md += ["", f"Stopped by the time budget before trying every candidate: {len(st)}/{len(rows)} images "
+               f"(outcomes: " + ", ".join(f"{k} {v}" for k, v in Counter(r['out'] for r in st).most_common()) + ")."]
     with open(a.out, "w") as f:
         f.write("\n".join(md) + "\n")
     print("\n".join(md))
