@@ -57,6 +57,8 @@ def main():
     f["EV_N"] = str(score["images"])
     f["EV_POINTS"] = str(score["total_points"])
     f["EV_WRONG"] = str(sum(p["points"] == -20 for p in per))
+    nw = int(f["EV_WRONG"])
+    f["EV_WRONG_TXT"] = "no wrong answer" if nw == 0 else f"{nw} wrong answer" + ("s" if nw > 1 else "")
     f["EV_MED"] = f"{o['median_error_m']:.1f}"
     f["EV_MAXLAT"] = f"{summ['latency_max_s']:.1f}"
 
