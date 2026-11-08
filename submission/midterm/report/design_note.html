@@ -54,7 +54,7 @@
   the 16 best areas are matched with XoFTR (a visible-thermal matcher), and a homography gives the UAV position.
   An answer is given only when the fit has at least 30 inliers and the scale and rotation that the metadata
   predict; otherwise <code>no_match</code>. On the development set the frozen solution scores
-  <b>{{EV_POINTS}} points on {{EV_N}} frames with {{EV_WRONG}} wrong answers</b>
+  <b>{{EV_POINTS}} points on {{EV_N}} frames with {{EV_WRONG_TXT}}</b>
   (median error {{EV_MED}} m), within {{EV_MAXLAT}} s per frame on the Orin at 15 W.</div>
 </section>
 
@@ -175,8 +175,12 @@ first wrong answers at T = 24:</p>
 points, 0 wrong). A threshold picked on one half of the frames and scored on the other (20 random splits) lands at
 T = 24–28. On the GPU workstation, where every candidate is scored, T = 26 (the value the 60 tuning frames pick)
 already gave one wrong answer on the held-out frames. We therefore ship <b>T = 30</b>: +154 points over T = 40 on the
-held-out frames, with a margin of 6 inliers above the first wrong answer on the Orin. The development-set evidence run
-(Section 4) also has {{EV_WRONG}} wrong answers at T = 30.</p>
+held-out frames, with a margin of 6 inliers above the first wrong answer on the Orin.</p>
+<p>The development-set evidence run (Section 4) has {{EV_WRONG_TXT}} at T = 30, and T = 40 would not have
+avoided it: a fit with exactly 40 inliers and a homography scale of 1.394, just inside the 0.7–1.4 range, 2.6 km from
+the truth (a 351 m frame, one of the 60 tuning frames). Tightening the scale range to 0.75–1.33 removes it but creates
+a wrong answer on the held-out frames (the best candidate changes), so the range is unchanged; a calibrated
+confidence that weighs scale and inliers together is the planned fix (Section 7).</p>
 
 <h2>4. Results</h2>
 <h3>4.1 Development set, frozen solution (evidence run)</h3>
@@ -220,8 +224,8 @@ the base {{ST_IMG}}.</p>
 
 <h2>6. Limitations</h2>
 <p>Measured on the development set (details: <code>evidence/failure_analysis.md</code>). The system declines far
-more often than it errs: there were no wrong answers on the evidence run or the 440 held-out frames, and
-unanswered frames cost points only through availability.</p>
+more often than it errs: {{EV_WRONG_TXT}} on the {{EV_N}}-frame evidence run (Section 3.1) and none on the 440
+held-out frames with a displaced prior; unanswered frames cost points only through availability.</p>
 <ul>
   <li><b>Low altitude is the main loss.</b> At 100–200 m AGL (285 of the 440 held-out frames) the footprint is about
       100–150 m across and mostly fields and scrub; the right area is among the 16 candidates on only a third of these
