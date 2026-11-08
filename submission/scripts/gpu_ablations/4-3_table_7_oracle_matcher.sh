@@ -9,7 +9,7 @@ WORK="${FI_WORK:-$root/refdata/final_ironing}"  # data + results (git-ignored)
 cd "$WORK"
 export SD_MAP="$root/refdata/small_sat_area" SD_MODELS="$root/submission/models" SD_PREPROCESS="$root/submission/preprocess"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-py="$root/.venv/bin/python"; O="$root/submission/tools/oracle_fine.py"; W840="$WORK/weights/weights_xoftr_840.ckpt"
+py="$root/.venv/bin/python"; O="$root/submission/tools/oracle_fine.py"; W840="$root/submission/models/xoftr/weights_xoftr_840.ckpt"  # ships with the package
 mkdir -p results/oracle440
 run() { n=$1; shift; [ -s "results/oracle440/$n/oracle.csv" ] && return
   pgrep -f "results/oracle440/$n " >/dev/null && { echo "[$(date +%H:%M)] oracle440 $n still running elsewhere"; failed=1; return; }
