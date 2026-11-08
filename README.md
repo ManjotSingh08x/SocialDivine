@@ -43,7 +43,7 @@ Read it this way:
 - 29-30 gains about 100-200 points per 440 frames over 40.
 - The first wrong answers appear between 26 and 29, depending on the run.
 - One wrong answer costs 20 points, and the final data may behave differently from the dev set.
-- The choice is the team's (Varun runs the final tests). Nothing needs rebuilding either way.
+- The choice is the team's (the final tests are run on the Jetson). Nothing needs rebuilding either way.
 
 **Test another T without changing the frozen code.** In a *test copy* of `submission/code/`, add:
 
@@ -108,7 +108,7 @@ Smoke-tested on the Orin, 8 Nov 2026: see "Smoke tests" below.
 | Unit tests (`submission/tests`) in `~/uav_env` | 9 passed, 1 skipped (it needs the team preprocessor folder, not on this branch) |
 | Native profiling chain (`scripts/jetson_ablations/profile_run.py`), 3 frames | 16.4-18.0 s per image: XoFTR 13.7 s for 16 candidates, crop rendering 2.3-4.1 s, DINOv3 0.11 s |
 
-Not run here: the full 440-frame harness run of the frozen code (that is Varun's final test).
+Not run here: the full 440-frame harness run of the frozen code (that is the final test on the Jetson).
 
 ## Early prototype (`geoloc/`)
 
