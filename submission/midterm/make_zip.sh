@@ -75,5 +75,7 @@ else
 fi
 [ "$hits" = 0 ] || { echo "fix the names above before submitting" >&2; exit 1; }
 
-(cd "$out" && rm -f "${team}_midterm_submission.zip" && zip -qr -0 "${team}_midterm_submission.zip" "${team}_midterm_submission")
+# report/, evidence/, container/, frozen/ and DECLARATIONS.md sit at the root of the ZIP (guidelines section 2)
+rm -f "$out/${team}_midterm_submission.zip"
+(cd "$stage" && zip -qr -0 -X "../${team}_midterm_submission.zip" report evidence container frozen DECLARATIONS.md)
 ls -la "$out/${team}_midterm_submission.zip"

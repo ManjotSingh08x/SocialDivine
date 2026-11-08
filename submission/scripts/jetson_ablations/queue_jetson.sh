@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Queue of Jetson tests that must not disturb a running benchmark. Run from a SECOND mirror
-# (REMOTE_DIR=socialdivine_manjot2 jetson_ablations/jetson_sync.sh push), no sudo:
+# (REMOTE_DIR=socialdivine_mirror2 jetson_ablations/jetson_sync.sh push), no sudo:
 #   <mirror>/submission/scripts/jetson_ablations/queue_jetson.sh            # waits, then the timing tests
 #   ACCURACY=1 <mirror>/submission/scripts/jetson_ablations/queue_jetson.sh # + the large held-out accuracy run
 # 0. waits until the sweep logged in $WAIT_LOG has ended (SWEEP_DONE/FAILED) and no worker process is left
@@ -23,7 +23,7 @@ log="$q/queue.log"
 exec > >(tee -a "$log") 2>&1
 export SD_CODE="$sub/code" SD_MAP="${SD_MAP:-$HOME/dataset/small_sat_area}" SD_MODELS="$sub/models" \
        SD_PREPROCESS="$sub/preprocess" PYTHONDONTWRITEBYTECODE=1 PY="${PY:-$HOME/uav_env/bin/python}"
-WAIT_LOG="${WAIT_LOG:-$HOME/socialdivine_manjot/submission/runs/profiling_compile.log}"
+WAIT_LOG="${WAIT_LOG:-$HOME/socialdivine_mirror/submission/runs/profiling_compile.log}"
 busy() { ps -eo pid=,comm=,args= | awk '$2 ~ /^(python[0-9.]*|trtexec)$/' \
          | grep -E 'code/run serve|profile_run.py|evaluate.py|4-2_table_6_backend_compare.py|xoftr_trt.py|4-2_table_6_compile_shapes.py|4-2_table_6_batch_check.py|4-2_text_xoftr_breakdown.py' || true; }
 filt() { grep --line-buffered -vE "Warning|warn\(|meshgrid"; }

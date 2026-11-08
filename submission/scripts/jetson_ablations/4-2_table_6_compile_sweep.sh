@@ -6,7 +6,7 @@
 #   compile_k8    XoFTR torch.compile (Inductor, dynamic shapes) fp32
 #   cbf16_k*      XoFTR torch.compile + bf16, TOP_K 4 / 8 / 12 / 16 / 24
 #   cbf16dino_k*  the same + DINOv3 torch.compile, TOP_K 8 / 16
-# Triton is NOT in the team image: it comes from ~/socialdivine_manjot/pylib (test only). Each run starts with an
+# Triton is NOT in the team image: it comes from ~/socialdivine_mirror/pylib (test only). Each run starts with an
 # empty compile cache, like a container start, so its start-up includes the full compile.
 # Results: submission/runs/profiling_compile/ (log: runs/profiling_compile.log). Then on the workstation:
 #   jetson_sync.sh pull && 4-2_figure_1_timing_report.py refdata/profiling/jetson_compile
@@ -15,7 +15,7 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 sub="$(cd -- "$here/../.." && pwd)"
 export SD_CODE="$sub/code" SD_MAP="${SD_MAP:-$HOME/dataset/small_sat_area}" SD_MODELS="$sub/models" \
        SD_PREPROCESS="$sub/preprocess" PY="${PY:-$HOME/uav_env/bin/python}" PIPEMON_NOROOT=1 SD_FRESH_COMPILE_CACHE=1 \
-       PYTHONPATH="${TRITON_DIR:-$HOME/socialdivine_manjot/pylib}${PYTHONPATH:+:$PYTHONPATH}"
+       PYTHONPATH="${TRITON_DIR:-$HOME/socialdivine_mirror/pylib}${PYTHONPATH:+:$PYTHONPATH}"
 data="${DATA:-$HOME/sd_test/dev_sc}"
 n="${1:-20}"
 "$PY" -c "import triton" || { echo "ERROR: triton not importable from $PYTHONPATH" >&2; exit 1; }

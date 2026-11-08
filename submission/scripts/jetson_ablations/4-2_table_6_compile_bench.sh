@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # On the Jetson (no sudo), when nothing else uses the GPU:   cd .../submission/scripts/jetson_ablations && ./4-2_table_6_compile_bench.sh
 # torch.compile (Inductor + Triton) on the Orin. Triton is NOT in the team image: this uses the copy installed
-# for testing only in ~/socialdivine_manjot/pylib (PYTHONPATH). Steps:
+# for testing only in ~/socialdivine_mirror/pylib (PYTHONPATH). Steps:
 #   1. recompile test over 60 real (query, crop) sizes of the dev set, fp32 and bf16 (4-2_table_6_compile_shapes.py)
 #   2. 4-2_table_6_backend_compare.py: torch fp32 / autocast bf16 / compile / compile+bf16 on real pairs (decisions, position)
 # Outputs: submission/runs/trt/compile/
@@ -10,7 +10,7 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 sub="$(cd -- "$here/../.." && pwd)"
 export SD_CODE="$sub/code" SD_MAP="${SD_MAP:-$HOME/dataset/small_sat_area}" SD_MODELS="$sub/models" \
        SD_PREPROCESS="$sub/preprocess" PYTHONDONTWRITEBYTECODE=1 \
-       PYTHONPATH="${TRITON_DIR:-$HOME/socialdivine_manjot/pylib}${PYTHONPATH:+:$PYTHONPATH}"
+       PYTHONPATH="${TRITON_DIR:-$HOME/socialdivine_mirror/pylib}${PYTHONPATH:+:$PYTHONPATH}"
 PY="${PY:-$HOME/uav_env/bin/python}"
 out="$sub/runs/trt/compile"
 mkdir -p "$out"
