@@ -1,7 +1,7 @@
 """XoFTR with its static part in TensorRT (settings.XOFTR_BACKEND = "trt").
 
 Split: normalisation + ResNet backbone + positional encoding + coarse linear transformer are fixed-shape for
-given input sizes and go to a TensorRT engine (ONNX from scripts/trt/xoftr_trt.py export, dynamic H/W).
+given input sizes and go to a TensorRT engine (ONNX from scripts/jetson_ablations/xoftr_trt.py export, dynamic H/W).
 Coarse matching, fine process and fine matching pick a variable number of matches and stay in PyTorch,
 unchanged. The maths is XoFTR.forward's, so the outputs are the same matches up to precision.
 

@@ -125,3 +125,57 @@ python train.py --config config.yaml     # 40 epochs
 | `runs/20261107-060705` | Two-tower, 1-epoch test run | Not used; checkpoints removed. |
 
 The `runs/` folders are ignored by Git; the checkpoint has to be copied separately.
+
+## 6. Reproduce on our dev set (8 Nov 2026)
+
+The checkpoint is not in git (`fine_tuning/weights/` is ignored): put `best.pt` of run `20261107-172737` at
+`fine_tuning/weights/best.pt.zip` (SHA-256 `55eb46dc700904101d55aef1c9598b78bbcfa251a17926f4e9c593191dab47f8`).
+Both commands use the local base model `submission/models/dinov3` (no download) and need `torchvision` in the repo
+`.venv` (`uv pip install --python .venv/bin/python --no-deps torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126`).
+
+### 6.1 The tile-retrieval table (`refdata/finetuneresults .csv`)
+
+```bash
+bash fine_tuning/repro_tile_retrieval.sh            # -> refdata/finetune_repro/{summary.csv, per_frame_*.csv}
+```
+
+Setup of that table: the first 400 frames of the *raw* dev set (prior = truth), colour tiles on a √2 ladder
+(0.6-3.39 m/px, no overlap), query centring mean fitted 2-fold inside the same 400 frames. The rerun matches all 64
+rows in frames and candidate counts; hit@K is within 2.75 points (11 frames) and the median rank within 4, for
+the base and the fine-tuned model alike (bf16 numerics on another GPU, presumably). Per-frame ranks, which the
+table did not have, give paired tests. Deployed level rule ("auto"), CLS, centred, fine-tuned vs base:
+R@8 32.2 -> 43.0 % (68 frames gained / 25 lost, sign test p = 1e-5), R@16 49.2 -> 55.8 % (55 / 29, p = 0.006).
+
+### 6.2 Our protocol (what decides the pipeline)
+
+```bash
+SD_MAP=refdata/small_sat_area SD_MODELS=submission/models SD_PREPROCESS=submission/preprocess \
+  .venv/bin/python submission/scripts/gpu_ablations/4-1_text_finetune_retrieval.py
+```
+
+440 held-out frames of the offset dev set (prior moved up to 5 km), the deployed tile index (grey, 50 % overlap,
+11 levels), the deployed search disc, centring with the thermal mean of the 60 tuning frames, all descriptors centred.
+
+**How retrieval is scored matters.** The script above ranks only the single tile nearest the footprint centre
+("single-tile R@K"). With 50 % tile overlap, a neighbour of that tile that ranks higher counts as a miss, although the
+pipeline would use it. The pipeline's own rule ("funnel rule", `diagnose_stages.py` `coarse_rank_topk`): non-maximum
+suppression at half a tile, top K, and a hit is any candidate within half a tile of the footprint centre. R@16,
+paired against the deployed centred CLS:
+
+| fine-tuned descriptor | single-tile R@16 (deployed 46.4 %) | **funnel-rule R@16 (deployed 65.2 %)** |
+|---|---|---|
+| CLS (1024-d), grey tiles (deployed) | 43.4 % (p = 0.21) | **71.6 %, +6.4 [2.3, 10.7], 59 / 31, p = 0.004** |
+| CLS (1024-d), colour tiles | 47.0 % (p = 0.84) | 70.0 %, +4.8, p = 0.04 |
+| head (512-d), grey tiles | 43.4 % (p = 0.22) | 66.4 %, +1.1, p = 0.70 |
+| head (512-d), colour tiles | 44.1 % (p = 0.37) | 69.3 %, +4.1, p = 0.095 |
+
+Under the funnel rule the fine-tuned CLS on grey tiles **retrieves significantly better**, almost all of it below
+150 m (53.1 -> 61.7 %, p = 0.009; 256 frames). It lifts the right *area* as a group, which single-tile rank
+misses. The 512-d head, which training optimised, is not better: the LoRA backbone's CLS carries the gain.
+
+End to end it is not yet measured. Below 150 m the matcher accepts a right candidate for only 19 % of retrieved
+frames (vs 67 % at 150-300 m), so the extra retrievals convert to few points. The frames it gains are 44 / 6 / 9
+in the three altitude bands, and it loses 8 frames that the frozen pipeline answers (72 points). The frozen
+pipeline keeps the web-trained DINOv3. A fine-tuned encoder needs an end-to-end run on the 440 frames (a new tile
+index plus `DinoEncoder` with LoRA) before it can replace it. Analysis: `refdata/final_ironing/results/finetune_why/`
+(`ft_nms.py` funnel rule, `ft_e2e.py` end-to-end estimate).
