@@ -1,7 +1,7 @@
 """All tunables of the submission in one place.
 
 Paths can be overridden with environment variables so the same code runs
-outside the evaluation container (tests, laptop runs). Inside the
+outside the evaluation container (tests, workstation runs). Inside the
 container the defaults are the paths of interface/SPEC.md.
 """
 import os
@@ -31,9 +31,13 @@ TILE_MIN_VALID = 0.6                 # drop tiles with less valid map than this
 EMBED_BATCH = 32
 SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of (lat_sc, lon_sc)
 SEARCH_MARGIN_M = 500.0
-TOP_K = 8                            # candidates passed to fine matching (budget permitting)
-MATCH_BATCH = 1                      # candidates per XoFTR pass (one query vs N same-size crops)
-XOFTR_BF16 = False                   # bf16 autocast for XoFTR (validate on the Orin before enabling)
+# Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:
+# 868 -> 1020 points from K = 8 to 16, 0 wrong; worst image 23.6 s. Fits the 24 s deadline only with fp16 XoFTR.
+TOP_K = 16
+# Centred descriptors (sd/centring.py): query - thermal mean of the 60 tuning frames, tile - its level's mean,
+# then L2-normalise. 440 held-out frames: right tile in the top 8 27.3 % -> 33.6 %, +220 points, no extra time.
+CENTRE_DESCRIPTORS = True
+THERMAL_MEAN = os.path.join(CODE_DIR, "sd", "thermal_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
 
 # ---- query ---------------------------------------------------------------
@@ -49,7 +53,9 @@ XOFTR_FINE_THR = 0.1
 # XoFTR backend. "torch" (default, as validated) | "autocast_bf16" | "trt". With "trt", the static part
 # (normalise + backbone + coarse transformer) runs as a TensorRT engine and the matching stays in PyTorch
 # (sd/trt_xoftr.py). Any TensorRT failure falls back to "torch" and is logged.
-XOFTR_BACKEND = "torch"              # + "autocast_bf16" / "autocast_fp16" / "compile" / "compile_bf16" (needs triton) / "trt"
+# "autocast_fp16" (frozen 7 Nov; mid-term: "torch" fp32): 440 held-out frames on the Orin, K = 8: 868 points vs 732
+# in fp32, 0.95 vs 1.91 s per candidate, no non-finite matches. bf16: 698 points and the only wrong answer at T = 40.
+XOFTR_BACKEND = "autocast_fp16"      # | "torch" (fp32) | "autocast_bf16" | "compile" | "compile_bf16" (needs triton) | "trt"
 COMPILE_BACKEND = "inductor"         # torch.compile backend for "compile*" (inductor needs triton; or "cudagraphs")
 COMPILE_MODE = "default"             # inductor mode: "default" | "reduce-overhead" | "max-autotune-no-cudagraphs"
 DINO_COMPILE = False                 # torch.compile DINOv3 too (fixed 256x256 input; compiles in the warm-up)
@@ -60,7 +66,7 @@ DINO_DTYPE = os.environ.get("SD_DINO_DTYPE", "bf16")
 # this many go through XoFTR together; the time budget is checked per chunk. GPU memory bounds it.
 XOFTR_BATCH = 1
 XOFTR_BATCH_SHARE_QUERY = True       # batched: the query's backbone runs once and is shared (same maths)
-XOFTR_ONNX = os.path.join(MODELS_DIR, "xoftr", "xoftr_static.onnx")  # scripts/trt/xoftr_trt.py export
+XOFTR_ONNX = os.path.join(MODELS_DIR, "xoftr", "xoftr_static.onnx")  # scripts/jetson_ablations/xoftr_trt.py export
 TRT_PRECISION = "bf16"               # bf16: fp16 overflows in DINOv3, and XoFTR's code guards fp16 overflow too
 # "startup": build the engine at every start-up into /tmp (what the evaluation container must do: an engine
 #            only loads on the GPU + TensorRT version it was built with; SPEC section 3, untimed, < 10 min)
@@ -79,7 +85,8 @@ RANSAC_PX = 3.0
 VALID_MARGIN_PX = 3
 
 # ---- acceptance (a wrong answer costs -20, no_match costs 0) ------------
-MIN_INLIERS = 40                     # 60-frame ablation (prior moved <= 5 km): best score, no wrong answers
+MIN_INLIERS = 40                     # 60-frame ablation (prior moved <= 5 km): best score, no wrong answers;
+                                     # kept at 40 for the freeze (lower T, about 26, deferred: ~1 wrong answer)
 MIN_INLIER_RATIO = 0.0               # off: with 1.5x upsampling correct fits have low ratios (ablation: 0.25 dropped 9 good answers)
 SCALE_RANGE = (0.7, 1.4)             # same GSD on both sides -> homography scale ~ 1
 MAX_ROTATION_DEG = 30.0              # yaw from metadata -> both images north-up

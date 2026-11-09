@@ -118,7 +118,20 @@ def merge_lora(backbone, sd, lora_cfg, src):
 
 
 def load_checkpoint(path):
-    ck = torch.load(str(path), map_location="cpu", weights_only=False)
+    """torch.save checkpoint, or the shipped safetensors (submission/models/finetuned/*.safetensors: tensors + metadata
+    with config / epoch / metrics as JSON strings)."""
+    with open(path, "rb") as f:
+        zip_file = f.read(2) == b"PK"
+    if zip_file:
+        ck = torch.load(str(path), map_location="cpu", weights_only=False)
+    else:
+        import json
+        from safetensors import safe_open
+        from safetensors.torch import load_file
+        with safe_open(str(path), framework="pt") as f:
+            meta = f.metadata() or {}
+        ck = {"model": load_file(str(path)), "config": json.loads(meta["config"]), "epoch": meta.get("epoch"),
+              "metrics": json.loads(meta.get("metrics", "{}"))}
     if "model" not in ck or "config" not in ck:
         raise ValueError(f"{path} is not a two-tower checkpoint (expected keys 'model' and 'config').")
     return ck
