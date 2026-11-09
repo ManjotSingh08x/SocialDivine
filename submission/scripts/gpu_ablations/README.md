@@ -15,6 +15,8 @@ Extra tools:
 - `4-4_table_8_descriptor_centring.py thermal-json WORK/means.npz OUT.json` regenerates `submission/code/sd/thermal_mean.json` (byte-identical).
 - `4-1_table_3_level_rule.py`: tile level rule, nearest (deployed) vs cover (CPU only).
 - `4-1_text_finetune_retrieval.py`: the fine-tuned DINOv3 (`fine_tuning/`) on this protocol, paired against the deployed retrieval.
+- `4-1_text_similarity_calibration.py`: the Kaggle similarity-calibration notebook on our data and code (grey tiles,
+  base and fine-tuned; `FT_WEIGHTS` at the top picks the weights, a missing file skips the fine-tuned part).
 
 ## Resume after a reboot, crash or kill
 
