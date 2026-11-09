@@ -58,7 +58,23 @@ class Head(torch.nn.Module):
 
 def read_checkpoint(path):
     """{"model": state dict, "config", "epoch", "metrics"} from the fine-tuned checkpoint: the shipped safetensors
-    (submission/models/finetuned/*.safetensors, metadata holds config/epoch/metrics) or the original torch.save file."""
+    (submission/models/finetuned/*.safetensors, metadata holds config/epoch/metrics), the original torch.save file, or
+    that file unzipped into a folder (data.pkl inside; re-packed in memory, as torch.load needs the archive)."""
+    if os.path.isdir(path):
+        import io
+        import zipfile
+        if not os.path.isfile(os.path.join(path, "data.pkl")):
+            raise FileNotFoundError(f"{path}: a folder without data.pkl is not an unzipped torch checkpoint")
+        buf, top = io.BytesIO(), os.path.basename(os.path.normpath(path))
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+            for d, _, files in sorted(os.walk(path)):
+                for fn in sorted(files):
+                    p = os.path.join(d, fn)
+                    info = zipfile.ZipInfo(f"{top}/{os.path.relpath(p, path)}", (1980, 1, 1, 0, 0, 0))  # unzip leaves 1979 dates
+                    with open(p, "rb") as fh:
+                        z.writestr(info, fh.read())
+        buf.seek(0)
+        return torch.load(buf, map_location="cpu", weights_only=False)
     with open(path, "rb") as f:
         head = f.read(16)
     if head[:2] == b"PK":  # torch.save zip
