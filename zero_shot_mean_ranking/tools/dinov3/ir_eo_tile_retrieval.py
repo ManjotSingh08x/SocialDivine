@@ -2,7 +2,7 @@
 
 Unlike ir_eo_similarity.py (one EO patch per frame, cut centred on the truth and rotated to the frame heading),
 this script reuses the pipeline's own stages:
-  tiles    pipeline/offline_grid_setup/prepare_reference.py   north-up 256 px tiles at each --gsd, no overlap
+  tiles    pipeline/offline_grid_setup/prepare_reference.py   north-up 256 px tiles at each --gsd, optional overlap
   queries  pipeline/preprocessor/query_image_preprocessor.py   whole frame warped north-up, squashed to 256 x 256
 For each frame, the candidates are the tiles within --radius-km of (lat_sc, lon_sc), as in
 pipeline/coarse_retrievel/benchmark_retrieval.py. The target is the first tile, in rank order, whose bounds
@@ -31,6 +31,7 @@ Metrics per (model, level, embedding, variant), over frames whose truth lies ins
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -94,9 +95,17 @@ def points(err, sigma):
 def build_tiles(args):
     """Run the pipeline tiler once into <tiles_dir> (skipped if tiles.csv exists) and return tiles.csv."""
     csv_path = args.tiles_dir / "tiles.csv"
+    if csv_path.exists():
+        info_path = args.tiles_dir / "run_info.json"
+        if not info_path.exists():
+            sys.exit(f"Cannot verify tile overlap: {info_path} is missing; use a fresh --tiles-dir.")
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        if info.get("tile_px") != 256 or info.get("overlap_px") != args.overlap:
+            sys.exit(f"{args.tiles_dir} has tile/overlap {info.get('tile_px')}/{info.get('overlap_px')} px, "
+                     f"requested 256/{args.overlap}; use a fresh --output or --tiles-dir.")
     if not csv_path.exists():
         cmd = [sys.executable, str(TILER), str(args.tif), str(args.tiles_dir), "--gsd", *map(str, args.gsd),
-               "--min-valid", str(args.min_valid)]
+               "--min-valid", str(args.min_valid), "--tile", "256", "--overlap", str(args.overlap)]
         print(" ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
     tiles = pd.read_csv(csv_path)
@@ -125,12 +134,40 @@ def build_queries(rows, args):
     return metas
 
 
+def encoder_image(path, grayscale=False):
+    """Convert RGB to luminance and repeat it across three channels before normalisation."""
+    with Image.open(path) as im:
+        return np.asarray(im.convert("L").convert("RGB") if grayscale else im.convert("RGB"))
+
+
+def embedding_signature(paths, args, model):
+    """Invalidate embeddings when inputs, preprocessing or fine-tuned weights change."""
+    def identity(path):
+        p = Path(path)
+        st = p.stat()
+        return [str(p.resolve()), st.st_size, st.st_mtime_ns]
+
+    settings = {"grayscale": args.grayscale, "overlap": args.overlap,
+                "ft_base": str(args.ft_base), "ft_act": args.ft_act, "ft_size": args.ft_size,
+                "weights_root": str(args.weights_root), "model": model,
+                "inputs": [identity(p) for p in paths]}
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def cached_embeddings(cache, signature):
+    if cache.exists():
+        with np.load(cache) as z:
+            if "signature" in z and str(z["signature"].item()) == signature:
+                return z["cls"], z["mean"]
+    return None
+
+
 def embed(model_key, paths, args, cache):
     """(cls, mean) embeddings of the images at `paths`, cached in `cache` (.npz)."""
-    if cache.exists():
-        z = np.load(cache)
-        if len(z["cls"]) == len(paths):
-            return z["cls"], z["mean"]
+    signature = embedding_signature(paths, args, model_key)
+    cached = cached_embeddings(cache, signature)
+    if cached is not None:
+        return cached
     from transformers import AutoImageProcessor, AutoModel  # here so --prepare-only works without them
     from ir_eo_similarity import encode
     model_id, side = MODELS[model_key]
@@ -145,7 +182,7 @@ def embed(model_key, paths, args, cache):
     n_skip = 1 + (getattr(model.config, "num_register_tokens", 0) or 0)
     cls, mean = [], []
     for s in range(0, len(paths), args.batch_size):
-        imgs = [np.asarray(Image.open(p).convert("RGB")) for p in paths[s: s + args.batch_size]]
+        imgs = [encoder_image(p, args.grayscale) for p in paths[s: s + args.batch_size]]
         c, m = encode(model, processor, imgs, (side, side), device, dtype, n_skip)
         cls.append(c)
         mean.append(m)
@@ -154,16 +191,17 @@ def embed(model_key, paths, args, cache):
         torch.cuda.empty_cache()
     cls, mean = np.concatenate(cls), np.concatenate(mean)
     cache.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, cls=cls, mean=mean)
+    np.savez(cache, cls=cls, mean=mean, signature=signature)
     return cls, mean
 
 
 def embed_ft(ckpt_path, modality, paths, args, cache):
     """Like embed(), for the fine-tuned two-tower checkpoint: tiles -> rgb tower, queries -> thermal tower."""
-    if cache.exists():
-        z = np.load(cache)
-        if len(z["cls"]) == len(paths):
-            return z["cls"], z["mean"]
+    st = ckpt_path.stat()
+    signature = embedding_signature(paths, args, [str(ckpt_path.resolve()), st.st_size, st.st_mtime_ns, modality])
+    cached = cached_embeddings(cache, signature)
+    if cached is not None:
+        return cached
     from ft_two_tower import FinetunedTower, load_checkpoint, load_image_for
     device = torch.device(args.device)
     dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if device.type == "cuda" \
@@ -175,14 +213,15 @@ def embed_ft(ckpt_path, modality, paths, args, cache):
     side = args.ft_size or tower.default_size
     cls, mean = [], []
     for s in range(0, len(paths), args.batch_size):
-        imgs = [load_image_for(modality, p) for p in paths[s: s + args.batch_size]]
+        imgs = [encoder_image(p, True) if modality == "rgb" and args.grayscale else load_image_for(modality, p)
+                for p in paths[s: s + args.batch_size]]
         c, m = tower.encode(imgs, (side, side))
         cls.append(c)
         mean.append(m)
     tower.close()
     cls, mean = np.concatenate(cls), np.concatenate(mean)
     cache.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, cls=cls, mean=mean)
+    np.savez(cache, cls=cls, mean=mean, signature=signature)
     return cls, mean
 
 
@@ -266,6 +305,11 @@ def main():
                     help="DEM for the preprocessor's AGL estimate. Default none, as benchmark_retrieval.py runs it.")
     ap.add_argument("--percentiles", type=float, nargs=2, default=[2, 98])
     ap.add_argument("--min-valid", type=float, default=0.0, help="Passed to the tiler (its default is 0).")
+    ap.add_argument("--grayscale", action="store_true",
+                    help="Convert encoder RGB inputs to luminance repeated over 3 channels before normalisation. "
+                         "Fine-tuned thermal preprocessing stays as configured in the checkpoint.")
+    ap.add_argument("--overlap", type=int, default=0,
+                    help="Tile overlap in output pixels: 128 = 50%% overlap, 128 px stride for 256 px tiles.")
     ap.add_argument("--radius-km", type=float, default=5.0, help="0 = all tiles are candidates")
     ap.add_argument("--output", type=Path, default=Path("artifacts/ir-eo-tile-retrieval"))
     ap.add_argument("--tiles-dir", type=Path, default=None, help="Default: <output>/tiles")
@@ -274,6 +318,8 @@ def main():
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--prepare-only", action="store_true", help="Build tiles and query previews, then stop.")
     args = ap.parse_args()
+    if not 0 <= args.overlap < 256:
+        ap.error("--overlap must be between 0 and 255 pixels")
     args.tiles_dir = args.tiles_dir or args.output / "tiles"
     args.queries_dir = args.output / "queries"
     args.output.mkdir(parents=True, exist_ok=True)
