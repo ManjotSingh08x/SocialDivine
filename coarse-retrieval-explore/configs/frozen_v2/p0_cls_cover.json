@@ -1,0 +1,17 @@
+{
+ "id": "p0_cls_cover",
+ "aspect": "squash",
+ "scorer": {
+  "type": "cls",
+  "layer": 24,
+  "centre": true
+ },
+ "reranker": null,
+ "shortlist_n": 100,
+ "shortlist_nms": false,
+ "fuse_alpha": 1.0,
+ "top_k": 16,
+ "nms_tiles": 0.5,
+ "notes": "serve today | same settings, cover level rule",
+ "level_policy": "cover"
+}

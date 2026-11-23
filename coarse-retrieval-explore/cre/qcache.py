@@ -1,0 +1,120 @@
+"""Query cache (processed_dir/queries/<aspect>/<frame_id>.npz) and the dev-set frame loader (CONTRACTS.md section 3)."""
+from __future__ import annotations
+
+import csv
+import os
+import re
+from typing import Dict, List
+
+import numpy as np
+
+from .types import Frame, Query, TokenBundle
+
+_LAYER_RE = re.compile(r"^cls_L(\d+)$")
+
+
+def _query_path(processed_dir: str, aspect: str, frame_id: str) -> str:
+    return os.path.join(processed_dir, "queries", aspect, frame_id + ".npz")
+
+
+def cache_dir_name(aspect: str, level_policy: str = "nearest") -> str:
+    """Query-cache folder: <aspect> for the nearest level rule; <aspect>@<policy> when the preview itself depends on
+    the level (native aspect under another level rule)."""
+    return aspect if level_policy == "nearest" else f"{aspect}@{level_policy}"
+
+
+def save_query(processed_dir: str, query: Query, bundle: TokenBundle, cache_name: str = None) -> str:
+    """Write one query cache file (uncompressed npz). Layer features are stored as float16.
+    cache_name: folder under queries/ (default query.aspect, see cache_dir_name)."""
+    path = _query_path(processed_dir, cache_name or query.aspect, query.frame_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    arrays = {
+        "preview": np.asarray(query.preview, dtype=np.uint8),
+        "preview_valid": np.asarray(query.preview_valid, dtype=bool),
+        "preview_gsd": np.float64(query.preview_gsd),
+        "level": np.float64(query.level),
+        "centre_offset_m": np.asarray(query.centre_offset_m, dtype=np.float64).reshape(2),
+        "lat_sc": np.float64(query.lat_sc),
+        "lon_sc": np.float64(query.lon_sc),
+        "grid": np.asarray(bundle.grid, dtype=np.int64).reshape(2),
+        "patch_valid": np.asarray(bundle.patch_valid, dtype=bool),
+    }
+    layers = sorted(bundle.cls.keys())
+    if sorted(bundle.patches.keys()) != layers:
+        raise ValueError("TokenBundle cls and patches must have the same layers")
+    for layer in layers:
+        arrays[f"cls_L{layer}"] = np.asarray(bundle.cls[layer]).astype(np.float16)
+        arrays[f"patches_L{layer}"] = np.asarray(bundle.patches[layer]).astype(np.float16)
+    with open(path, "wb") as f:
+        np.savez(f, **arrays)
+    return path
+
+
+def load_query(processed_dir: str, aspect: str, frame_id: str, cache_name: str = None):
+    """-> (Query, TokenBundle) with float32 feature arrays. cache_name: folder under queries/ (default aspect)."""
+    path = _query_path(processed_dir, cache_name or aspect, frame_id)
+    with np.load(path) as z:
+        query = Query(
+            frame_id=frame_id,
+            aspect=aspect,
+            preview=np.asarray(z["preview"], dtype=np.uint8),
+            preview_valid=np.asarray(z["preview_valid"], dtype=bool),
+            preview_gsd=float(z["preview_gsd"]),
+            level=float(z["level"]),
+            centre_offset_m=(float(z["centre_offset_m"][0]), float(z["centre_offset_m"][1])),
+            lat_sc=float(z["lat_sc"]),
+            lon_sc=float(z["lon_sc"]),
+        )
+        layers = sorted(int(m.group(1)) for m in (_LAYER_RE.match(k) for k in z.files) if m)
+        cls = {l: np.asarray(z[f"cls_L{l}"], dtype=np.float32) for l in layers}
+        patches = {l: np.asarray(z[f"patches_L{l}"], dtype=np.float32) for l in layers}
+        grid = z["grid"]
+        bundle = TokenBundle(
+            grid=(int(grid[0]), int(grid[1])),
+            cls=cls,
+            patches=patches,
+            patch_valid=np.asarray(z["patch_valid"], dtype=bool),
+        )
+    return query, bundle
+
+
+def _read_csv(path: str) -> List[Dict[str, str]]:
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def load_frames(processed_dir: str) -> List[Frame]:
+    """devset/frames.csv joined with the metadata.csv of its split (tune100 / test400), sorted by frame_id.
+    Columns containing 'gtruth' are dropped from meta."""
+    devset = os.path.join(processed_dir, "devset")
+    rows = _read_csv(os.path.join(devset, "frames.csv"))
+    meta_by_split: Dict[str, Dict[str, Dict[str, str]]] = {}
+    frames: List[Frame] = []
+    for r in rows:
+        split = r["split"]
+        sub = "tune100" if split == "tune" else "test400"
+        if sub not in meta_by_split:
+            meta_rows = _read_csv(os.path.join(devset, sub, "metadata.csv"))
+            meta_by_split[sub] = {m["filename"]: m for m in meta_rows}
+        m = meta_by_split[sub].get(r["filename"])
+        if m is None:
+            raise KeyError(f"{r['filename']} not in {sub}/metadata.csv")
+        meta = {k: v for k, v in m.items() if k is not None and "gtruth" not in k}
+        frames.append(Frame(
+            frame_id=r["frame_id"],
+            filename=r["filename"],
+            image_path=os.path.join(devset, sub, "images", r["filename"]),
+            split=split,
+            band=r["band"],
+            alt=float(r["alt"]),
+            lat_sc=float(r["lat_sc"]),
+            lon_sc=float(r["lon_sc"]),
+            lat_gt=float(r["lat_gt"]),
+            lon_gt=float(r["lon_gt"]),
+            centre_off_e=float(r["centre_off_e"]),
+            centre_off_n=float(r["centre_off_n"]),
+            debug=float(r["debug"]) != 0.0,
+            meta=meta,
+        ))
+    frames.sort(key=lambda f: f.frame_id)
+    return frames

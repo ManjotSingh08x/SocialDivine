@@ -1,0 +1,86 @@
+{
+ "name": "fused_grid_native_cover",
+ "base": {
+  "aspect": "native",
+  "level_policy": "cover",
+  "scorer": {
+   "type": "fuse",
+   "parts": [
+    {
+     "type": "cls",
+     "layer": 24,
+     "centre": true,
+     "weight": 0.5
+    },
+    {
+     "type": "vlad",
+     "layer": 20,
+     "clusters": 32,
+     "weight": 0.5
+    }
+   ]
+  },
+  "reranker": {
+   "type": "grid",
+   "store": "patch_L24_pca64_g16",
+   "params": {
+    "psr": true
+   }
+  }
+ },
+ "grid": {
+  "scorer": [
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.5
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "weight": 0.5
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.7
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "weight": 0.3
+     }
+    ]
+   }
+  ],
+  "fuse_alpha": [
+   0.25,
+   0.5,
+   0.75
+  ],
+  "shortlist_n": [
+   100,
+   200
+  ],
+  "reranker.params.psr": [
+   true,
+   false
+  ],
+  "shortlist_nms": [
+   false,
+   true
+  ]
+ }
+}
