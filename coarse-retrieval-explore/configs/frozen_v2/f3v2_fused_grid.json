@@ -1,0 +1,35 @@
+{
+ "aspect": "native",
+ "level_policy": "cover",
+ "scorer": {
+  "type": "fuse",
+  "parts": [
+   {
+    "type": "cls",
+    "layer": 24,
+    "centre": true,
+    "weight": 0.5
+   },
+   {
+    "type": "vlad",
+    "layer": 20,
+    "clusters": 32,
+    "weight": 0.5
+   }
+  ]
+ },
+ "reranker": {
+  "type": "grid",
+  "store": "patch_L24_pca64_g16",
+  "params": {
+   "psr": true
+  }
+ },
+ "fuse_alpha": 0.25,
+ "shortlist_n": 200,
+ "shortlist_nms": false,
+ "id": "f3v2_fused_grid",
+ "top_k": 16,
+ "nms_tiles": 0.5,
+ "notes": "frozen 23 Nov, cover rule, best of 48 in sweeps/fused_grid_native_cover (tune100): hit@16 0.76, median calls 6.5"
+}
