@@ -10,6 +10,7 @@ import os
 from typing import List, Tuple
 
 from . import config
+from .ext import load_ext_query
 from .index import FeatureStore, TileIndex
 from .pca import PCAModel
 from .levels import POLICIES, make_policy
@@ -78,6 +79,13 @@ def load_cfg_query(processed_dir: str, cfg: dict, frame_id: str, levels):
     nearest: the cached query as built. Another policy: squash / pad previews do not depend on the level, so only
     query.level is re-chosen; native previews are resampled to the level, so they come from queries/native@<policy>/
     (scripts/build_query_features.py --level-policy)."""
+    q, b = _load_cfg_query_tokens(processed_dir, cfg, frame_id, levels)
+    if cfg["scorer"].get("type") == "ext":  # external descriptor of the same preview (cre/ext)
+        b.ext = load_ext_query(processed_dir, cfg["scorer"]["name"], cfg["aspect"], frame_id)
+    return q, b
+
+
+def _load_cfg_query_tokens(processed_dir: str, cfg: dict, frame_id: str, levels):
     policy = cfg.get("level_policy", "nearest")
     aspect = cfg["aspect"]
     if policy == "nearest":
