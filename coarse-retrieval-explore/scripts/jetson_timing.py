@@ -119,35 +119,42 @@ def _reranker_store(cfg: dict) -> Optional[str]:
     return rr["store"] if rr else None
 
 
-def run_config(cfg_path: str, n_frames: int, processed_dir: str, guard: dict) -> dict:
+def run_config(cfg_path: str, n_frames: int, processed_dir: str, guard: dict, device: str = "cpu") -> dict:
     """Time one pipeline config on n_frames cached test-split queries. Timing only."""
     import torch
     from cre.extract import DinoExtractor
     from cre.index import FeatureStore
     from cre.qcache import load_frames, load_query
-    from cre.registry import build_retriever
-    from cre.scorers import SCORER_TYPES
+    from cre.index import TileIndex
+    from cre.registry import build_retriever, build_scorer, load_cfg_query
+    from cre.qcache import cache_dir_name
 
     with open(cfg_path) as f:
         cfg = json.load(f)
     aspect = cfg["aspect"]
+    policy = cfg.get("level_policy", "nearest")
+    # native previews depend on the level policy (queries/native@cover); squash / pad do not (registry.load_cfg_query)
+    qdir = cache_dir_name(aspect, policy) if aspect == "native" else aspect
     frames = [f for f in load_frames(processed_dir) if f.split == "test"]
     cached = [f for f in frames
-              if os.path.exists(os.path.join(processed_dir, "queries", aspect, f.frame_id + ".npz"))]
+              if os.path.exists(os.path.join(processed_dir, "queries", qdir, f.frame_id + ".npz"))]
     if not cached:
-        raise SystemExit(f"no cached test-split queries for aspect {aspect} in {processed_dir}")
+        raise SystemExit(f"no cached test-split queries in queries/{qdir} of {processed_dir}")
     cached = cached[:n_frames]
 
-    scorer_params = {k: v for k, v in cfg["scorer"].items() if k != "type"}
-    global_name = SCORER_TYPES[cfg["scorer"]["type"]](**scorer_params).store_name()
+    # global store name(s): one for a plain scorer, one per part for "fuse" (registry.build_scorer)
+    sc = cfg["scorer"]
+    parts = sc["parts"] if sc["type"] == "fuse" else [sc]
+    _, gstore = build_scorer(sc, processed_dir, TileIndex(processed_dir))
+    global_names = [st.name for st in getattr(gstore, "parts", [gstore])]
     rr_name = _reranker_store(cfg)
-    used = [global_name] + ([rr_name] if rr_name else [])
+    used = global_names + ([rr_name] if rr_name else [])
 
     t0 = time.time()
-    retriever, info = build_retriever(cfg, processed_dir)
+    retriever, info = build_retriever(cfg, processed_dir, device=device)
     startup_s = time.time() - t0
 
-    layers = {int(cfg["scorer"]["layer"])}
+    layers = {int(p.get("layer", 24)) for p in parts}
     if rr_name:
         m = re.match(r"patch_L(\d+)_", rr_name)
         if m:
@@ -160,7 +167,7 @@ def run_config(cfg_path: str, n_frames: int, processed_dir: str, guard: dict) ->
         torch.cuda.reset_peak_memory_stats()
 
     def run_one(frame, record: bool):
-        query, bundle = load_query(processed_dir, aspect, frame.frame_id)
+        query, bundle = load_cfg_query(processed_dir, cfg, frame.frame_id, retriever.index.levels)
         ts = time.time()
         extractor(np.asarray(query.preview, dtype=np.uint8)[None], layers)
         _sync()
@@ -171,7 +178,7 @@ def run_config(cfg_path: str, n_frames: int, processed_dir: str, guard: dict) ->
         rec = {"extract_ms": t_extract, "retrieve": dict(res.timings_ms), "shortlist_len": 0}
         sl = res.shortlist_rows if len(res.shortlist_rows) else res.order_rows[:int(cfg.get("shortlist_n", 100))]
         rec["shortlist_len"] = int(len(sl))
-        for tag, name in [("global", global_name)] + ([("rerank", rr_name)] if rr_name else []):
+        for tag, name in [(f"global_{n}", n) for n in global_names] + ([("rerank", rr_name)] if rr_name else []):
             st = store_objs[name]
             a = time.time(); st.rows(sl); b = time.time()
             st.rows(sl); c = time.time()
@@ -235,6 +242,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("configs", nargs="*")
     ap.add_argument("--n-frames", type=int, default=20)
+    ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="reranker device")
     ap.add_argument("--processed-dir", default=config.PROCESSED_DIR)
     ap.add_argument("--out-dir", default=os.path.join(config.REPORTS_DIR, "jetson"))
     ap.add_argument("--allow-non-jetson", action="store_true")
@@ -256,7 +264,7 @@ def main(argv=None) -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     for c in args.configs:
         cfg_path = _resolve_config(c)
-        out = run_config(cfg_path, args.n_frames, args.processed_dir, guard)
+        out = run_config(cfg_path, args.n_frames, args.processed_dir, guard, device=args.device)
         path = os.path.join(args.out_dir, f"{out['config_id']}_timing.json")
         with open(path, "w") as f:
             json.dump(out, f, indent=1)
