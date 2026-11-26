@@ -27,8 +27,9 @@ The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `M
 | XoFTR 640 | `xoftr/weights_xoftr_640.ckpt` | `6e7f24e553f7` | kratos `~/ext/sd_final2/models/xoftr`, Jetson | Apache-2.0 |
 | MINIMA LightGlue (zero-shot) | `minima/minima_lightglue.pth` | `bd981be2f5e8` | kratos `~/ext/sd_final2/models/minima` | Apache-2.0 |
 | SuperPoint v1 | `minima/superpoint_v1.pth` | `52b670862964` | same | **non-commercial research only**: check against the rules |
-| CAEVL (all scenes, patience 15) | `caevl/caevl.pt` | **pending** | `chayan@192.168.184.71` | team's own weights (CC BY 4.0 paper, re-implemented) |
-| SP+LG fine-tuned with MINIMA | `minima/splg_ft.pth` | **pending** | the team's WhatsApp | |
+| CAEVL (all scenes, stage 2, patience 15) | `caevl/caevl.pt` (= `caevl_all_scenes_vicregl.pt`) | `23181069705b` | `chayan@192.168.184.71:~/work/caevl/share/caevl_cnn_weights/` | team's own weights (CC BY 4.0 paper, re-implemented) |
+| CAEVL, other checkpoints | `caevl/` (stage-1 AE, held-out model; Chayan's 180-frame query means, reference only, no `encoder` key) | see `caevl/MANIFEST.json` | same | |
+| SP+LG fine-tuned | — | — | none yet; zero-shot SP+LG ships until one exists | |
 
 ## Documented numbers (not yet re-run on the common split)
 
@@ -53,12 +54,11 @@ kratos once the code is in, then end to end on the Orin.
 | new (port of goku's dev rerank) | CFOG+RIFT rerank in serve, torch on the GPU; 128 candidates in 3.4 s on kratos | 7ec18b1 |
 | `final-improve` 3f2e495 | SP+LG → XoFTR cascade and vendored `code/MINIMA`; TOP_K and deadline left at the freeze values | 50017c7 |
 | `midterm_presubmit` 5673a47 (Spoctic47) | Rerank study tools only (`zero_shot_mean_ranking/`). Not taken: the parallel `submission/code/solution` pipeline | 6f7f948 |
-| Waiting | `expt-coarse-retrieval` (fusion, DSMAC, interleave → `sd/fuse.py`), after Manjot; fine-tuned SP+LG | |
+| Waiting | `expt-coarse-retrieval` (fusion, DSMAC, interleave → `sd/fuse.py`), after Manjot. A fine-tuned SP+LG later replaces the zero-shot weights | |
 | Skipped | `pipe`, `jetson-submission`, `tile-compression-bench`, `pipeline-monitor`, `drone-encoder-profiling`, `laabhanvi` (already in the base); `Blastoise`, `aandhiiz`, `thermalgen_branch` (old experiments, 5–8 Nov); `cre-sccloc` (folded into 3ef7cf0) | |
 
 ## Before serving with the defaults
 
-1. `caevl.pt` into the store (`caevl/`).
-2. `python3 submission/tools/query_mean.py DEV OUT/caevl_query_mean.json --encoder caevl --frames TUNE100.txt`, then copy it to `submission/code/sd/`.
-3. Re-run `code/preprocess` with CAEVL.
-4. To run the mid-term configuration: `RETRIEVAL_ENCODER=dinov3`, `RERANK=none`, `SD_MATCHER2=""`.
+1. `python3 submission/tools/query_mean.py DEV OUT/caevl_query_mean.json --encoder caevl --frames TUNE100.txt`, then copy it to `submission/code/sd/`.
+2. Re-run `code/preprocess` with CAEVL.
+3. To run the mid-term configuration: `RETRIEVAL_ENCODER=dinov3`, `RERANK=none`, `SD_MATCHER2=""`.
