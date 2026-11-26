@@ -11,6 +11,17 @@ MODELS_DIR = os.environ.get("SD_MODELS", "/data/models")
 PREPROCESS_DIR = os.environ.get("SD_PREPROCESS", "/data/preprocess")
 IMAGES_DIR = os.environ.get("SD_IMAGES", "/data/dataset/images")
 CODE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Fine matcher. xoftr: sd/models.XoFTRMatcher (mid-term). Else MINIMA (CVPR 2025, Apache-2.0, code/MINIMA/):
+# minima_xoftr | loftr | roma | sp_lg, weights in models/minima/ (roma also needs DINOv2 ViT-L/14 there, sp_lg SuperPoint).
+MATCHER = os.environ.get("SD_MATCHER", "xoftr")
+# Optional second matcher run per candidate before MATCHER ("" = off). sp_lg finds a different set of frames than the
+# fine-tuned XoFTR (440 held-out frames: 50 frames XoFTR misses), so each candidate goes through MATCHER2 first (fast),
+# and through MATCHER only when MATCHER2 did not accept it. MIN_INLIERS2: its own threshold (different inlier scale).
+MATCHER2 = os.environ.get("SD_MATCHER2", "sp_lg")  # 440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s
+SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
+MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
+MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
+MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
 DINOV3_DIR = os.path.join(MODELS_DIR, "dinov3")
 XOFTR_CKPT = os.path.join(MODELS_DIR, "xoftr", "weights_xoftr_640.ckpt")
@@ -44,7 +55,8 @@ SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of
 SEARCH_MARGIN_M = 500.0
 # Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:
 # 868 -> 1020 points from K = 8 to 16, 0 wrong; worst image 23.6 s. Fits the 24 s deadline only with fp16 XoFTR.
-TOP_K = 16
+TOP_K = 16                           # final-improve used 32 with a 27 s deadline (440 held-out: 1722 -> 1902 points);
+                                     # re-tune with the rerank on (it spends part of the budget, changes the order)
 # Centred descriptors (sd/centring.py): query - thermal mean of the 60 tuning frames, tile - its level's mean,
 # then L2-normalise. 440 held-out frames: right tile in the top 8 27.3 % -> 33.6 %, +220 points, no extra time.
 CENTRE_DESCRIPTORS = True
@@ -118,7 +130,7 @@ MAX_ROTATION_DEG = 30.0              # yaw from metadata -> both images north-up
 STRONG_INLIERS = 120                 # stop trying candidates after a match this good
 
 # ---- time budget -----------------------------------------------------------
-DEADLINE_S = 24.0                    # SPEC limit is 30 s from the row; keep headroom
+DEADLINE_S = 24.0                    # SPEC limit 30 s from the row; final-improve used 27 s (440 held-out max 26.8 s)
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
