@@ -1,0 +1,64 @@
+# SocialDivine: what ships, and where it lives
+
+Branch **`xeon-optimize`** is the head: every other branch merges into it. It starts from the mid-term freeze
+`7f4c68e` (8 Nov, image `team4389:mid2`). Code: `submission/code/` (`run`, `preprocess`, `sd/`). Every switch is in
+`sd/settings.py`; `code/overrides.json` or `SD_OVERRIDES=<json>` override them for ablations.
+
+## Pipeline (as on this branch)
+
+| Stage | What | Where | Switch |
+|---|---|---|---|
+| Map preprocess | Tile pyramid, 256 px tiles at 11 GSD levels, one descriptor per tile | `sd/build.py` | `RETRIEVAL_ENCODER` (preprocess and serve must match; checked) |
+| Query preprocess | North-up warp, 256 px preview | `sd/query.py` | |
+| Encoder | **CAEVL** (Canny edges → CNN, trained on map tiles only) | `sd/caevl.py` | `RETRIEVAL_ENCODER` = `caevl` (default) \| `dinov3` (mid-term) |
+| Coarse ranking | Cosine in the 5 km disc, centred: tile − level mean, query − tuning-frame mean; NMS 0.5 tile | `sd/localise.py`, `sd/centring.py` | `CENTRE_DESCRIPTORS`; query mean `sd/caevl_query_mean.json` (CAEVL) or `sd/thermal_mean.json` (DINOv3) |
+| Re-ranking | Top `RERANK_N`=128 reordered by z(cosine, CFOG peak, RIFT inliers); first `TOP_K`=16 go on | `sd/rerank.py`, `sd/handcrafted.py` | `RERANK` = `handcrafted` \| `none`; `RERANK_BUDGET_S` 6 |
+| Fine matching | **MINIMA SP+LightGlue** first (zero-shot); **XoFTR 640** if SP+LG does not accept | `sd/models.py` (`MinimaMatcher`, `XoFTRMatcher`) | `SD_MATCHER2` = `sp_lg` \| `""` (XoFTR only); `SD_MATCHER` |
+| Accept | MAGSAC homography; inliers ≥ 30 (each matcher), scale, rotation, inside, prior | `sd/localise.py` | `MIN_INLIERS`, `MIN_INLIERS2`, `DEADLINE_S` 24 |
+
+## Models
+
+The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `MANIFEST.sha256` there. Pull it with
+`submission/fetch_models.sh`; it lands in `submission/models/`, which is mounted as `/data/models`.
+
+| Model | Path in the store | sha256 (first 12) | Other copies | Licence |
+|---|---|---|---|---|
+| DINOv3 ViT-L/16 LVD-1689M | `dinov3/` | `dcb2e45127cc` (safetensors) | kratos `~/SocialDivine/submission/models/dinov3` | DINOv3 License |
+| XoFTR 640 | `xoftr/weights_xoftr_640.ckpt` | `6e7f24e553f7` | kratos `~/ext/sd_final2/models/xoftr`, Jetson | Apache-2.0 |
+| MINIMA LightGlue (zero-shot) | `minima/minima_lightglue.pth` | `bd981be2f5e8` | kratos `~/ext/sd_final2/models/minima` | Apache-2.0 |
+| SuperPoint v1 | `minima/superpoint_v1.pth` | `52b670862964` | same | **non-commercial research only**: check against the rules |
+| CAEVL (all scenes, patience 15) | `caevl/caevl.pt` | **pending** | `chayan@192.168.184.71` | team's own weights (CC BY 4.0 paper, re-implemented) |
+| SP+LG fine-tuned with MINIMA | `minima/splg_ft.pth` | **pending** | the team's WhatsApp | |
+
+## Documented numbers (not yet re-run on the common split)
+
+| What | Number | Split | Source |
+|---|---|---|---|
+| Mid-term freeze, end to end | 1354 points, 0 wrong | 440 held-out Orin frames | `submission/README.md` |
+| + SP+LG → XoFTR, TOP_K 32, deadline 27 s | 1902 points, 0 wrong, max 26.8 s | same 440 | `final-improve` 3f2e495 |
+| CAEVL + centring, coarse funnel R@16 / R@32 | 0.734 / 0.822 | 180 tune / 320 test | `fine_tuning/caevl/README.md` |
+| + CFOG/RIFT rerank of top 128 | 0.888 / 0.909 (R@1 0.731) | same | same |
+| Fusion `f3v2_fused_grid` / DSMAC / interleave, hit@32 | 0.81 / 0.775 / 0.89 | 100 tune / 400 test | `expt-coarse-retrieval` RESULTS_pokhran.md |
+
+Agreed protocol from now on: **100 tune / 400 test** (`make_devset.py` seed 0, prior moved ≤ 5 km). Measure on
+kratos once the code is in, then end to end on the Orin.
+
+## Merge log
+
+| From | What came in | Commit |
+|---|---|---|
+| `midterm-final` 7f4c68e | Base (mid-term freeze) | — |
+| `goku` 258f597 (Chayan) | CAEVL encoder and switch, `fine_tuning/caevl/`, fine-matching bench. `models.py` keeps the freeze's `finetune.json` path | dfffb1d |
+| new | CAEVL centring with a per-encoder query mean (`tools/query_mean.py`) | 27f0754 |
+| new (port of goku's dev rerank) | CFOG+RIFT rerank in serve, torch on the GPU; 128 candidates in 3.4 s on kratos | 7ec18b1 |
+| `final-improve` 3f2e495 | SP+LG → XoFTR cascade and vendored `code/MINIMA`; TOP_K and deadline left at the freeze values | 50017c7 |
+| `midterm_presubmit` 5673a47 (Spoctic47) | Rerank study tools only (`zero_shot_mean_ranking/`). Not taken: the parallel `submission/code/solution` pipeline | 6f7f948 |
+| Waiting | `expt-coarse-retrieval` (fusion, DSMAC, interleave → `sd/fuse.py`), after Manjot; fine-tuned SP+LG | |
+| Skipped | `pipe`, `jetson-submission`, `tile-compression-bench`, `pipeline-monitor`, `drone-encoder-profiling`, `laabhanvi` (already in the base); `Blastoise`, `aandhiiz`, `thermalgen_branch` (old experiments, 5–8 Nov); `cre-sccloc` (folded into 3ef7cf0) | |
+
+## Before serving with the defaults
+
+1. `caevl.pt` into the store (`caevl/`).
+2. `python3 submission/tools/query_mean.py DEV OUT/caevl_query_mean.json --encoder caevl --frames TUNE100.txt`, then copy it to `submission/code/sd/`.
+3. Re-run `code/preprocess` with CAEVL.
+4. To run the mid-term configuration: `RETRIEVAL_ENCODER=dinov3`, `RERANK=none`, `SD_MATCHER2=""`.
