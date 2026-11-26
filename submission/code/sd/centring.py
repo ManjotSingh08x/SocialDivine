@@ -5,8 +5,9 @@ Before the cosine, each side has a fixed mean subtracted and is L2-normalised ag
 
     tile:  unit(t - mu_L)   mu_L = mean tile token of level L, computed from the map at preprocessing
                             (preprocess/sat_means.npz; recomputed from tokens.npy at load if the file is missing)
-    query: unit(q - mu_T)   mu_T = mean query token of the 60 tuning frames (code/sd/thermal_mean.json, a frozen
-                            constant; never computed from the evaluated images, SPEC section 6)
+    query: unit(q - mu_T)   mu_T = mean query token of the tuning frames, per encoder (DINOv3: code/sd/thermal_mean.json,
+                            60 frames; CAEVL: code/sd/caevl_query_mean.json), a frozen constant; never computed from
+                            the evaluated images, SPEC section 6
 
 Same maths as the 440-frame experiment (submission/scripts/gpu_ablations/4-4_table_8_descriptor_centring.py): float32 throughout, means over the
 stored float16 tokens converted to float32.
@@ -54,9 +55,23 @@ def load_sat_means(pre_dir, tiles, tokens, log=None):
     return {float(g): means[i] for i, g in enumerate(lv)}
 
 
-def load_thermal_mean(path, dim):
+def query_mean_path(encoder=None):
+    """The query-mean file for the retrieval encoder (settings.RETRIEVAL_ENCODER by default)."""
+    from . import settings
+    encoder = encoder or settings.RETRIEVAL_ENCODER
+    return settings.CAEVL_QUERY_MEAN if encoder == "caevl" else settings.THERMAL_MEAN
+
+
+def load_thermal_mean(path, dim, encoder=None):
+    """Query mean (dim,) from a JSON file. With `encoder`, the file must have been computed with that encoder
+    (key "encoder"; files without it predate CAEVL and are DINOv3)."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"{path}: no query mean for encoder {encoder}; compute it from the tuning frames "
+                                f"with submission/tools/query_mean.py, or set CENTRE_DESCRIPTORS false")
     with open(path) as f:
         d = json.load(f)
+    if encoder is not None and d.get("encoder", "dinov3") != encoder:
+        raise ValueError(f"{path} is a {d.get('encoder', 'dinov3')} query mean, the retrieval encoder is {encoder}")
     mu = np.array(d["mean"], dtype=np.float32)
     if mu.shape != (dim,) or not np.isfinite(mu).all():
         raise ValueError(f"{path}: thermal mean of shape {mu.shape}, expected ({dim},) finite values")

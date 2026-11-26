@@ -74,7 +74,8 @@ class Localiser:
         # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
         self.thermal_mean, sat_means = None, None
         if settings.CENTRE_DESCRIPTORS:
-            self.thermal_mean = centring.load_thermal_mean(settings.THERMAL_MEAN, tokens.shape[1])
+            self.thermal_mean = centring.load_thermal_mean(centring.query_mean_path(), tokens.shape[1],
+                                                           settings.RETRIEVAL_ENCODER)
             sat_means = centring.load_sat_means(pre, tiles, tokens, log)
         self.by_level = {}  # level -> (lats, lons, tokens as ranked: float32, L2-normalised, centred if enabled)
         for g in self.levels:

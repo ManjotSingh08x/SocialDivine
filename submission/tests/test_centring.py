@@ -2,6 +2,7 @@
 
     python -m pytest -q tests/test_centring.py
 """
+import json
 import os
 import sys
 
@@ -64,3 +65,36 @@ def test_shipped_thermal_mean():
     assert mu.dtype == np.float32 and 0.3 < np.linalg.norm(mu) < 1.0  # mean of unit vectors
     with pytest.raises(ValueError):
         centring.load_thermal_mean(settings.THERMAL_MEAN, 768)
+
+
+def _write_mean(path, dim, encoder=None):
+    d = {"mean": [0.1] * dim, "dim": dim}
+    if encoder:
+        d["encoder"] = encoder
+    with open(path, "w") as f:
+        json.dump(d, f)
+
+
+def test_query_mean_path_follows_encoder():
+    assert centring.query_mean_path("dinov3") == settings.THERMAL_MEAN
+    assert centring.query_mean_path("caevl") == settings.CAEVL_QUERY_MEAN
+    assert settings.THERMAL_MEAN != settings.CAEVL_QUERY_MEAN
+
+
+def test_query_mean_encoder_checked(tmp_path):
+    legacy, caevl = str(tmp_path / "legacy.json"), str(tmp_path / "caevl.json")
+    _write_mean(legacy, 8)                     # pre-CAEVL file: no "encoder" key -> DINOv3
+    _write_mean(caevl, 8, "caevl")
+    assert centring.load_thermal_mean(legacy, 8, "dinov3").shape == (8,)
+    assert centring.load_thermal_mean(caevl, 8, "caevl").shape == (8,)
+    with pytest.raises(ValueError):            # same dimension, wrong encoder: must not centre silently
+        centring.load_thermal_mean(legacy, 8, "caevl")
+    with pytest.raises(ValueError):
+        centring.load_thermal_mean(caevl, 8, "dinov3")
+    with pytest.raises(FileNotFoundError):
+        centring.load_thermal_mean(str(tmp_path / "missing.json"), 8, "caevl")
+
+
+def test_shipped_thermal_mean_is_dinov3():
+    mu = centring.load_thermal_mean(settings.THERMAL_MEAN, 1024, "dinov3")
+    assert mu.shape == (1024,)
