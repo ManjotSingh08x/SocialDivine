@@ -22,12 +22,23 @@ PYRAMID_FACTORS = (4, 8, 16, 32, 64)  # decimated uint8 copies of the map kept i
 MAX_NATIVE_DECIMATION = 3            # coarser than this -> read the pyramid instead of the GeoTIFF
 
 # ---- coarse retrieval (DINOv3 CLS on 256 x 256 tiles) -------------------
+# Tile/query descriptor: "dinov3" (validated) | "caevl" (sd/caevl.py, Canny edges -> CNN, trained on the map's
+# tiles only: fine_tuning/caevl/) | "dinov3_canny" (DINOv3 on the same edge maps; ablation). preprocess/tokens.npy
+# must come from the same encoder: Localiser checks index.json.
+RETRIEVAL_ENCODER = "dinov3"
+CAEVL_WEIGHTS = os.path.join(MODELS_DIR, "caevl", "caevl.pt")
+CAEVL_CANNY_TILE = (70, 200)         # paper's thresholds (uint8); the encoder is trained on these tile edges
+# query side, picked on the pokhran tuning split (180 frames) from a 14-point grid; LWIR edges are weaker and noisier:
+# test split R@16 0.397 vs 0.331 for (70, 200) without blur, sign test p = 0.0016
+CAEVL_CANNY_QUERY = (30, 90)
+CAEVL_QUERY_BLUR = 1.0               # Gaussian sigma (px) before the query's Canny; 0 = off
 TILE_PX = 256
 TILE_STRIDE_FRACTION = 0.5           # stride = 0.5 * tile ground size (50 % overlap)
 # Tile GSD levels in m/px, sqrt(2) apart. Query previews are ~1.4-1.6x the camera GSD (AGL / fx):
 # dev altitudes 100-350 m (fx 200) give 0.7-2.6 m/px; the coarse levels cover high-altitude frames.
 TILE_GSD_LEVELS = (0.57, 0.8, 1.13, 1.6, 2.26, 3.2, 4.5, 6.4, 9.0, 12.8, 18.0)
 TILE_MIN_VALID = 0.6                 # drop tiles with less valid map than this
+TILE_BBOX = None                     # (west, south, east, north) WGS84: tile only inside it. Dev runs only (None = whole map)
 EMBED_BATCH = 32
 SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of (lat_sc, lon_sc)
 SEARCH_MARGIN_M = 500.0

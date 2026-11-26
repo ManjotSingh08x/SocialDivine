@@ -116,10 +116,12 @@ def prepare(meta, image_path):
     ho, wo = u8.shape
     interp = cv2.INTER_AREA if min(ho, wo) >= PREVIEW_PX else cv2.INTER_LINEAR
     preview = cv2.resize(u8, (PREVIEW_PX, PREVIEW_PX), interpolation=interp)
+    preview_valid = cv2.resize(mask.astype(np.uint8), (PREVIEW_PX, PREVIEW_PX), interpolation=cv2.INTER_NEAREST) > 0
     g = info["gsd"]
     preview_gsd = math.sqrt((wo * g / PREVIEW_PX) * (ho * g / PREVIEW_PX))
     e_min, e_max, n_min, n_max = info["extent_m"]
-    return {"image": img, "valid": mask, "info": info, "preview": preview, "preview_gsd": preview_gsd,
+    return {"image": img, "valid": mask, "info": info, "preview": preview, "preview_valid": preview_valid,
+            "preview_gsd": preview_gsd,
             # footprint centre relative to the nadir: retrieval finds the footprint, not the UAV
             "centre_offset_m": ((e_min + e_max) / 2, (n_min + n_max) / 2),
             "agl": agl}

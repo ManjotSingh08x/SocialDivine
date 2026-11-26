@@ -157,7 +157,7 @@ def main():
         e, n = geo.approx_offsets_m(lats, lons, lat_sc, lon_sc)
         radius = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
         near = np.flatnonzero(e * e + n * n <= radius * radius)
-        qt = loc.query_descriptor(q["preview"])  # centred as in serve when settings.CENTRE_DESCRIPTORS
+        qt = loc.query_descriptor(q["preview"], q["preview_valid"])  # centred as in serve when settings.CENTRE_DESCRIPTORS
         scores = toks[near] @ qt
         fe, fn = geo.approx_offsets_m(lats[near], lons[near], fc_lat, fc_lon)
         d = np.hypot(fe, fn)
