@@ -106,12 +106,15 @@ def tile_centres(maps, gsd):
     n = max(m.bounds_wgs84[3] for m in maps)
     lat_ref = (s + n) / 2
     m_lat, m_lon = geo.m_per_deg(lat_ref)
+    bbox = settings.TILE_BBOX
     step = settings.TILE_STRIDE_FRACTION * settings.TILE_PX * gsd
     lats = np.arange(n, s, -step / m_lat)
     lons = np.arange(w, e, step / m_lon)
     out = []
     for la in lats:
         for lo in lons:
+            if bbox and not (bbox[0] <= lo <= bbox[2] and bbox[1] <= la <= bbox[3]):
+                continue
             if any(m.bounds_wgs84[0] <= lo <= m.bounds_wgs84[2] and m.bounds_wgs84[1] <= la <= m.bounds_wgs84[3]
                    for m in maps):
                 out.append((la, lo))
@@ -119,17 +122,26 @@ def tile_centres(maps, gsd):
 
 
 def run(map_dir=None, out_dir=None, device="auto"):
-    from .models import DinoEncoder, seed_all  # torch only here, so the rest stays importable without it
+    from .models import make_encoder, seed_all  # torch only here, so the rest stays importable without it
 
     map_dir = map_dir or settings.MAP_DIR
     out_dir = out_dir or settings.PREPROCESS_DIR
-    os.makedirs(os.path.join(out_dir, "pyramid"), exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     log = Log(os.path.join(out_dir, "preprocess.log"))
     t_all = time.time()
     seed_all(settings.SEED)
     # GPU memory first: on Jetson, page cache from reading a large map can starve NvMap allocations
-    enc = DinoEncoder(device=device)
-    log(f"encoder on {enc.device} ({enc.dtype})")
+    enc = make_encoder(device=device)
+    index = build_maps(map_dir, out_dir, log)
+    log(f"encoder {settings.RETRIEVAL_ENCODER} on {enc.device} ({enc.dtype})")
+    maps = MapSet.from_index(index, map_dir, out_dir)
+    embed_tiles(index, maps, enc, out_dir, log)
+    log(f"done in {time.time() - t_all:.0f} s")
+
+
+def build_maps(map_dir, out_dir, log=print):
+    """Stretch + uint8 pyramid of every map file; writes index.json (rewritten with the tiles by run)."""
+    os.makedirs(os.path.join(out_dir, "pyramid"), exist_ok=True)
     files = find_maps(map_dir)
     if not files:
         raise SystemExit(f"no georeferenced raster in {map_dir}")
@@ -147,7 +159,13 @@ def run(map_dir=None, out_dir=None, device="auto"):
             pyr = build_pyramid(ds, bands, ds.nodata, stretch, os.path.join(out_dir, "pyramid", f"m{i}"), log)
         index["maps"].append({"file": rel, "stretch": stretch,
                               "pyramid": {f: os.path.join("pyramid", p) for f, p in pyr.items()}})
-    maps = MapSet.from_index(index, map_dir, out_dir)
+    with open(os.path.join(out_dir, "index.json"), "w") as f:
+        json.dump(index, f, indent=1)
+    return index
+
+
+def embed_tiles(index, maps, enc, out_dir, log=print):
+    """Tile grid at every TILE_GSD_LEVELS level -> tiles.npy, tokens.npy, sat_means.npz, index.json."""
     rows, toks = [], []
     T = settings.TILE_PX
     for g in settings.TILE_GSD_LEVELS:
@@ -164,14 +182,14 @@ def run(map_dir=None, out_dir=None, device="auto"):
             for la, lo in centres[b:b + settings.EMBED_BATCH]:
                 im, m = maps.render(la, lo, g, T, T)
                 if m.mean() >= settings.TILE_MIN_VALID:
-                    sel.append((la, lo, float(m.mean()), np.rint(im * 255).astype(np.uint8)))
+                    sel.append((la, lo, float(m.mean()), np.rint(im * 255).astype(np.uint8), m))
             t_render += time.time() - t1
             if not sel:
                 continue
             t1 = time.time()
-            toks.append(enc(np.stack([s[3] for s in sel])).astype(np.float16))
+            toks.append(enc(np.stack([s[3] for s in sel]), np.stack([s[4] for s in sel])).astype(np.float16))
             t_embed += time.time() - t1
-            rows += [(g, la, lo, fr) for la, lo, fr, _ in sel]
+            rows += [(g, la, lo, fr) for la, lo, fr, _, _ in sel]
             kept += len(sel)
         log(f"level {g} m/px: {kept}/{len(centres)} tiles ({time.time() - t:.0f} s)")
     if not rows:
@@ -183,4 +201,4 @@ def run(map_dir=None, out_dir=None, device="auto"):
     log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
     with open(os.path.join(out_dir, "index.json"), "w") as f:
         json.dump(index, f, indent=1)
-    log(f"done: {len(rows)} tiles in {time.time() - t_all:.0f} s")
+    log(f"{len(rows)} tiles")
