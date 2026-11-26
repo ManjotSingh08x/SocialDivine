@@ -54,6 +54,15 @@ THERMAL_MEAN = os.path.join(CODE_DIR, "sd", "thermal_mean.json")
 # refuses a mismatch. Written by tools/query_mean.py from the tuning frames only.
 CAEVL_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "caevl_query_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
+# Handcrafted rerank of the coarse pool (sd/rerank.py): retrieval keeps its top RERANK_N after NMS, CFOG + RIFT
+# reorder them by z(cosine, CFOG peak, RIFT inliers), the first TOP_K go to fine matching. fine_tuning/caevl README,
+# CAEVL + centring, top 128, 320 test frames: funnel R@16 0.734 -> 0.888 (numpy on CPU; not yet timed on the Orin).
+RERANK = "handcrafted"               # "none" | "handcrafted"
+RERANK_N = 128
+RERANK_SIGNALS = ("cos", "cfog", "rift")
+RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
+RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
+RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
 
 # ---- query ---------------------------------------------------------------
 QUERY_PERCENTILES = (2.0, 98.0)
