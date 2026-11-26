@@ -14,7 +14,7 @@ import numpy as np
 
 from . import centring, geo, settings
 from .mapsrc import MapSet, load_index
-from .models import DinoEncoder, XoFTRMatcher, seed_all, warmup
+from .models import XoFTRMatcher, make_encoder, seed_all, warmup
 from .query import fnum, prepare
 
 
@@ -47,6 +47,18 @@ def homography(p0, p1):
     return H / H[2, 2], m.ravel().astype(bool)
 
 
+def nms_topk(scores, e, n, tile_m, k):
+    """Indices into scores of the top k by score, greedily skipping any closer than NMS_RADIUS_TILES tiles
+    (e, n in metres) to one already picked: the coarse funnel that feeds fine matching."""
+    picked, r2 = [], (settings.NMS_RADIUS_TILES * tile_m) ** 2
+    for i in np.argsort(-scores):
+        if all((e[i] - e[j]) ** 2 + (n[i] - n[j]) ** 2 > r2 for j in picked):
+            picked.append(int(i))
+            if len(picked) >= k:
+                break
+    return np.array(picked, dtype=np.int64)
+
+
 class Localiser:
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
@@ -73,14 +85,18 @@ class Localiser:
             self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks)
         log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
             f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
-        self.encoder = DinoEncoder(device=device)
+        built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
+        if built_with != settings.RETRIEVAL_ENCODER:
+            raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
+                             f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
+        self.encoder = make_encoder(device=device)
         self.matcher = XoFTRMatcher(device=device)
         warmup(self.encoder, self.matcher, log)
 
     # -- coarse ------------------------------------------------------------------
-    def query_descriptor(self, preview):
-        """The query's retrieval descriptor (D,): DINOv3 CLS, centred on the thermal mean if enabled."""
-        qt = self.encoder(preview, query=True)
+    def query_descriptor(self, preview, valid=None):
+        """The query's retrieval descriptor (D,): encoder output, centred on the thermal mean if enabled."""
+        qt = self.encoder(preview, valid, query=True)
         if self.thermal_mean is not None:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
@@ -95,15 +111,9 @@ class Localiser:
         near = np.flatnonzero(e * e + n * n <= radius * radius)
         if near.size == 0:
             return g, []
-        qt = self.query_descriptor(q["preview"])
+        qt = self.query_descriptor(q["preview"], q["preview_valid"])
         scores = toks[near] @ qt
-        order = near[np.argsort(-scores)]
-        picked, nms = [], settings.NMS_RADIUS_TILES * tile_m
-        for i in order:
-            if all((e[i] - e[j]) ** 2 + (n[i] - n[j]) ** 2 > nms * nms for j in picked):
-                picked.append(i)
-                if len(picked) >= settings.TOP_K:
-                    break
+        picked = near[nms_topk(scores, e[near], n[near], tile_m, settings.TOP_K)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         return g, [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
 

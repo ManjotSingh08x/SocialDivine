@@ -148,7 +148,6 @@ class PairedTransform:
         self.th_std = [data_cfg["thermal"]["std"]] * 3
         a = self.aug
         self.color_jitter = T.RandomApply([T.ColorJitter(*a["rgb_color_jitter"])], p=a["rgb_color_jitter_p"])
-        self.grayscale = T.RandomGrayscale(p=a["rgb_grayscale_p"])
 
     def _thermal_photometric(self, th: torch.Tensor) -> torch.Tensor:
         a = self.aug
@@ -168,6 +167,9 @@ class PairedTransform:
     def __call__(self, rgb_u8: torch.Tensor, th: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """rgb_u8: uint8 (3,H,W); th: float (1,H,W) in [0,1]. Returns two normalized (3,S,S) tensors."""
         rgb = rgb_u8.float() / 255.0
+        # Arithmetic grayscale (R + G + B) / 3, repeated for the encoder's RGB input.
+        # Do this before augmentation and normalization for both train and validation.
+        rgb = rgb.mean(dim=0, keepdim=True).repeat(3, 1, 1)
         s = self.size
         if self.train:
             i, j, h, w = T.RandomResizedCrop.get_params(rgb, self.aug["crop_scale"], self.aug["crop_ratio"])
@@ -175,7 +177,7 @@ class PairedTransform:
             th = TF.resized_crop(th, i, j, h, w, [s, s], antialias=True)
             if random.random() < self.aug["hflip_p"]:
                 rgb, th = TF.hflip(rgb), TF.hflip(th)
-            rgb = self.grayscale(self.color_jitter(rgb))
+            rgb = self.color_jitter(rgb)
             th = self._thermal_photometric(th)
         else:
             rgb = TF.center_crop(TF.resize(rgb, s, antialias=True), s)

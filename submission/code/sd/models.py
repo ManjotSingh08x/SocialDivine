@@ -95,7 +95,7 @@ class DinoEncoder:
                 print(f"DINOv3 torch.compile unavailable, eager: {e!r}"[:300], file=sys.stderr, flush=True)
 
     @torch.inference_mode()
-    def __call__(self, tiles_u8, query=False):
+    def __call__(self, tiles_u8, valid=None, query=False):  # valid: CaevlEncoder's contract, unused here
         x = torch.from_numpy(np.ascontiguousarray(tiles_u8)).to(self.device)
         if x.ndim == 2:
             x = x[None]
@@ -133,6 +133,30 @@ class DinoEncoder:
         else:
             x = (x.expand(-1, 3, -1, -1) - self.mean) / self.std
         return x.to(self.dtype)
+
+
+class DinoCannyEncoder(DinoEncoder):
+    """Ablation: DINOv3 on the CAEVL edge maps (edges = 255, rest 0) instead of the grey image."""
+
+    def __call__(self, tiles_u8, valid=None, query=False):
+        from .caevl import edges
+
+        tiles_u8 = np.asarray(tiles_u8)
+        if tiles_u8.ndim == 2:
+            tiles_u8, valid = tiles_u8[None], None if valid is None else np.asarray(valid)[None]
+        thr = settings.CAEVL_CANNY_QUERY if query else settings.CAEVL_CANNY_TILE
+        blur = settings.CAEVL_QUERY_BLUR if query else 0.0
+        e = [edges(t, None if valid is None else valid[i], thr, blur) for i, t in enumerate(tiles_u8)]
+        return super().__call__((np.stack(e) * 255).astype(np.uint8))
+
+
+def make_encoder(kind=None, device="auto", **kw):
+    """Retrieval encoder named by settings.RETRIEVAL_ENCODER (or `kind`)."""
+    kind = kind or settings.RETRIEVAL_ENCODER
+    if kind == "caevl":
+        from .caevl import CaevlEncoder
+        return CaevlEncoder(device=device, **kw)
+    return {"dinov3": DinoEncoder, "dinov3_canny": DinoCannyEncoder}[kind](device=device, **kw)
 
 
 def _lower_config(c):

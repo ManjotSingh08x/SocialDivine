@@ -19,6 +19,7 @@ counts overlapping neighbours of the right tile as misses.
 | 3.5 | `gpu_ablations/3-5_text_early_stop.py` | early stop at 60 vs 120 inliers, replayed |
 | 4.1 Table 3 | `gpu_ablations/4-1_table_3_level_rule.py` | tile level rule: nearest (deployed) vs cover, single-tile rank and funnel rule |
 | 4.1 | `gpu_ablations/4-1_text_finetune_retrieval.py` | the fine-tuned DINOv3 (`fine_tuning/`) on our protocol; single-tile rank only, see `fine_tuning/finetune.md` 6.2 for the funnel rule |
+| 4.1 | `gpu_ablations/4-1_text_similarity_calibration.py` | the Kaggle calibration notebook redone as serve: base and fine-tuned on grey tiles, the deployed search disc, retrieval hits with the exact serve rule (matches `coarse_rank_topk` on 440/440 frames), right-tile vs non-matching cosine per level, thresholds tuned on the 60 and scored on the 440 |
 | 4.2 Figure 1 | `jetson_ablations/4-2_figure_1_timing_report.py` | per-stage timeline and timing tables from `sweep.sh` runs |
 | 4.2 Figure 2 | `jetson_ablations/4-2_figure_2_k_sweep.sh` | time per image vs `TOP_K` and backend (Orin) |
 | 4.2 Table 5 | `gpu_ablations/4-2_table_5_candidate_replay.py`, `jetson_ablations/4-2_table_5_orin_accuracy.py` | points vs K (replay, Orin time limit), paired tests on the Orin runs |

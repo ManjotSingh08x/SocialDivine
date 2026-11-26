@@ -17,7 +17,8 @@ echo "[$(date +%H:%M)] $n start ($(cat $here/overrides/$n.json))"
 # Since the 7 Nov freeze, settings.py defaults are centring + fp16 + K = 16. These jobs were defined against the
 # mid-term defaults, so the mid-term values go under each job's own overrides (4-4_table_8_descriptor_centring.py adds its own centring).
 mkdir -p "results/$n"; merged="$WORK/results/$n/overrides_merged.json"
-$py -c 'import json,sys; b={"CENTRE_DESCRIPTORS": False, "XOFTR_BACKEND": "torch", "TOP_K": 8}; b.update(json.load(open(sys.argv[1]))); json.dump(b, open(sys.argv[2], "w"))' "$here/overrides/$n.json" "$merged"
+# a value "@path" is a path relative to submission/ (e.g. "@models/xoftr/weights_xoftr_840.ckpt"): weights ship with the package
+$py -c 'import json,os,sys; b={"CENTRE_DESCRIPTORS": False, "XOFTR_BACKEND": "torch", "TOP_K": 8}; b.update(json.load(open(sys.argv[1]))); b={k: os.path.join(sys.argv[3], v[1:]) if isinstance(v, str) and v.startswith("@") else v for k, v in b.items()}; json.dump(b, open(sys.argv[2], "w"))' "$here/overrides/$n.json" "$merged" "$root/submission"
 for s in ds_shards/s*; do
   out="results/$n/shards/$(basename "$s")"
   [ -s "$out/frames.csv" ] && continue
