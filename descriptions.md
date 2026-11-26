@@ -31,7 +31,27 @@ The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `M
 | CAEVL, other checkpoints | `caevl/` (stage-1 AE, held-out model; Chayan's 180-frame query means, reference only, no `encoder` key) | see `caevl/MANIFEST.json` | same | |
 | SP+LG fine-tuned | — | — | none yet; zero-shot SP+LG ships until one exists | |
 
-## Documented numbers (not yet re-run on the common split)
+## Latest result: xeon-optimize defaults on the 400 test frames (kratos, 26 Nov)
+
+Commit `c190222`: CAEVL + centring (mean of the 100 tuning frames), CFOG+RIFT rerank of the top 128, SP+LG → XoFTR,
+TOP_K 16, deadline 24 s. Map tiled inside the frames' search-disc box only (`TILE_BBOX`), 254,797 tiles. Run with
+`scripts/diagnose_stages.py --skip-fine --skip-oracle`; outputs in kratos `~/xo_run/test400_default/`.
+
+| Altitude (m) | Frames | Right tile in top 16 | Right tile #1 | Answered | Points | Accuracy |
+|---|---|---|---|---|---|---|
+| < 150 | 32 | 62% | 50% | 14 | 116 | 0.362 |
+| 150–300 | 56 | 82% | 80% | 38 | 342 | 0.611 |
+| 300–500 | 54 | 94% | 91% | 46 | 372 | 0.689 |
+| 500–800 | 87 | 95% | 92% | 72 | 605 | 0.695 |
+| 800–1200 | 51 | 90% | 69% | 28 | 189 | 0.371 |
+| ≥ 1200 | 120 | 94% | 62% | 36 | 253 | 0.211 |
+| **All** | **400** | **90%** | **75%** | **234** | **1877** | **0.469, 0 wrong** |
+
+- Answers came from SP+LG for 150 frames and from XoFTR for 84.
+- Rerank time: median 3.6 s, max 5.4 s. Serve time: mean 4.3 s, max 8.3 s (kratos; not yet on the Orin).
+- Losses: in 131 frames the right tile reached fine matching but was not accepted; in 41 it never reached the top 16.
+
+## Documented numbers from before (other splits)
 
 | What | Number | Split | Source |
 |---|---|---|---|
