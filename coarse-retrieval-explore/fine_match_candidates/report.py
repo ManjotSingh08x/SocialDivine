@@ -29,21 +29,26 @@ PLOT_VARIANTS = ["xoftr_fp16", "splg_1024_adapt_cache", "splg_2048_adapt_cache",
 
 
 def frame_curves(df: pd.DataFrame, k_cap: int):
-    """-> {variant: (frames x k_cap) array of T(K) in ms, K = 1..k_cap}, {variant: measured K per frame}."""
-    curves, measured = {}, {}
+    """-> {variant: (frames x k_cap) T(K) in ms}, {variant: measured K per frame}, {variant: K_max of the run}.
+
+    A frame with fewer candidates than the variant's K_max ran out of candidates (small search disc at high
+    altitude): like the serve, it has nothing more to try, so T stays flat. Only beyond K_max is T extrapolated
+    (the frame's mean per-candidate cost)."""
+    curves, measured, kmax_of = {}, {}, {}
     for v, dv in df.groupby("variant", sort=False):
         rows, kms = [], []
+        kmax = int(dv.groupby("frame_id").size().max())
         for _, d in dv.groupby("frame_id", sort=False):
             d = d.sort_values("rank")
             per = d[PER_PAIR].sum(axis=1).to_numpy()
             fixed = float(d["query_prep_ms"].iloc[0] + d["qfeat_ms"].iloc[0])
             n = len(per)
-            ext = np.full(k_cap, per.mean())
+            ext = np.zeros(k_cap) if n < kmax else np.full(k_cap, per.mean())
             ext[:min(n, k_cap)] = per[:k_cap]
             rows.append(fixed + np.cumsum(ext))
             kms.append(n)
-        curves[v], measured[v] = np.vstack(rows), np.array(kms)
-    return curves, measured
+        curves[v], measured[v], kmax_of[v] = np.vstack(rows), np.array(kms), kmax
+    return curves, measured, kmax_of
 
 
 def largest_k(curve: np.ndarray, limit_ms: float) -> int:
@@ -76,7 +81,7 @@ def main(argv=None):
         raise SystemExit("no frame has every variant")
     df["pair_ms"] = df[PER_PAIR].sum(axis=1)
     variants = list(dict.fromkeys(df["variant"]))
-    curves, measured = frame_curves(df, a.k_cap)
+    curves, measured, kmax_of = frame_curves(df, a.k_cap)
     if a.baseline not in curves:
         raise SystemExit(f"baseline {a.baseline} not in pairs.csv")
 
@@ -106,19 +111,19 @@ def main(argv=None):
     base = curves[a.baseline]
     bk = a.budget_k
     budget = {s: float(np.percentile(base[:, bk - 1], q)) for s, q in STATS.items()}
-    ext_base = bool((measured[a.baseline] < bk).any())
+    ext_base = bk > kmax_of[a.baseline]
     L += ["", f"## How many candidates fit", "",
           f"Budget = `{a.baseline}` at K = {bk}: T median {budget['median'] / 1e3:.2f} s, p90 "
           f"{budget['p90'] / 1e3:.2f} s, max {budget['max'] / 1e3:.2f} s"
-          + (" (partly extrapolated: some frames have fewer measured candidates)" if ext_base else "") +
+          + (" (extrapolated: K above the measured K_max)" if ext_base else "") +
           f". Deadline = {a.deadline_s:.0f} s minus coarse {a.coarse_ms} ms.", "",
-          "| variant | K_equal median | K_equal p90 | K_equal max | K_deadline p90 | K_deadline max | measured K |",
-          "|---|---|---|---|---|---|---|"]
+          "| variant | K_equal median | K_equal p90 | K_equal max | K_deadline p90 | K_deadline max | measured K_max | frames that ran out of candidates |",
+          "|---|---|---|---|---|---|---|---|"]
     lim_dead = a.deadline_s * 1e3 - a.coarse_ms
     summary = {}
     for v in variants:
         c = curves[v]
-        kmeas = int(measured[v].min())
+        kmeas = kmax_of[v]
         cells, summary[v] = [], {}
         for s, q in STATS.items():
             stat_curve = np.percentile(c, q, axis=0)
@@ -131,8 +136,9 @@ def main(argv=None):
             return f"{k}*" if k > kmeas else str(k)
         L.append(f"| `{v}` | " + " | ".join(fmt(summary[v][k]) for k in
                  ("k_equal_median", "k_equal_p90", "k_equal_max", "k_deadline_p90", "k_deadline_max")) +
-                 f" | {kmeas} |")
-    L += ["", "\\* beyond the measured candidates: extrapolated at the frame's mean per-candidate cost.", ""]
+                 f" | {kmeas} | {int((measured[v] < kmeas).sum())}/{len(measured[v])} |")
+    L += ["", "\\* above the measured K_max: extrapolated at the frame's mean per-candidate cost. A frame that ran out "
+          "of candidates (fewer than K_max exist in its search disc) stays flat, as the serve has nothing more to try.", ""]
 
     # by altitude band: median per-candidate total
     bands = sorted(df["band"].unique(), key=lambda b: df.loc[df["band"] == b, "alt"].median())
@@ -155,18 +161,19 @@ def main(argv=None):
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.6), sharey=True)
     kk = np.arange(1, a.k_cap + 1)
+    x_hi = min(a.k_cap, 96)
     plot_v = [v for v in PLOT_VARIANTS if v in curves]
     for ax, s in zip(axes, ("median", "p90")):
         for i, v in enumerate(plot_v):
             c = np.percentile(curves[v], STATS[s], axis=0) / 1e3
-            km = int(measured[v].min())
+            km = kmax_of[v]
             ax.plot(kk[:km], c[:km], color=PALETTE[i], lw=2, label=v)
             ax.plot(kk[km - 1:], c[km - 1:], color=PALETTE[i], lw=1.2, ls=":")
         ax.axhline(budget[s] / 1e3, color="#666666", lw=1, ls="--")
-        ax.text(a.k_cap, budget[s] / 1e3, f" XoFTR K={bk}", va="bottom", ha="right", color="#666666", fontsize=8)
+        ax.text(x_hi, budget[s] / 1e3, f" XoFTR K={bk}", va="bottom", ha="right", color="#666666", fontsize=8)
         ax.axhline(lim_dead / 1e3, color="#191919", lw=1, ls="--")
-        ax.text(a.k_cap, lim_dead / 1e3, " deadline", va="bottom", ha="right", color="#191919", fontsize=8)
-        ax.set_xlim(1, min(a.k_cap, 128))
+        ax.text(x_hi, lim_dead / 1e3, " deadline", va="bottom", ha="right", color="#191919", fontsize=8)
+        ax.set_xlim(1, x_hi)
         ax.set_ylim(0, lim_dead / 1e3 * 1.15)
         ax.set_title(f"{s} frame", color="#191919", fontsize=10)
         ax.set_xlabel("candidates tried (K)", color="#666666")

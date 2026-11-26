@@ -23,35 +23,75 @@ and max frame.
 SP+LG uses the stock cvg weights by default; `--splg-weights minima` uses MINIMA's LightGlue. The architecture is
 the same, so the latency is too. Keypoints on invalid (no-data) pixels are dropped before LightGlue.
 
-## Run
+## Reproduce
 
-From this folder, with the repo `.venv` on the laptop:
+### 1. Inputs (not in git: competition data, derived data, weights)
+
+| what | where | how |
+|---|---|---|
+| drone frames + metadata (ground truth `lat_gtruth`/`lon_gtruth`) | `refdata/drone/d1/` | competition data |
+| Cartosat-3 PAN scenes (4 used, 42 GB) | `refdata/satellite/cartosat3_pan/` | competition data, see `../RESULTS_pokhran.md` |
+| devset (100 tune / 400 test, offset priors, truth) | `../processed_data/devset/` | `../scripts/make_devset.py` (seeded) |
+| tiles, pyramid, `sd_preprocess`, cls_L24 store, query cache | `../processed_data/` | `../scripts/build_tiles.py`, then `../scripts/run_gpu_chain.sh` (fit feats queries sdpre p0) |
+| baseline candidates, 16 per frame | `../results/test/p0_cls/` | `../scripts/evaluate.py configs/p0_cls.json --split test` (part of `run_gpu_chain.sh`) |
+| baseline candidates, 64 per frame | `results/coarse_k64/test/p0_cls/` | `make_coarse_k64.py` (checks ranks 1-16 equal the line above) |
+| SP+LG weights | `../processed_data/models/splg/` | `./setup_weights.sh [--minima]` (sha256-checked) |
+| XoFTR sources + `weights_xoftr_640.ckpt` | e.g. `../../submission/code/XoFTR`, `../../submission/models/xoftr/` | `../../submission/setup_assets.sh`; on the Jetson `~/sd_final2/{code/XoFTR,models/xoftr}` |
+
+### 2. Laptop (repo `.venv`)
 
 ```bash
 PY=../../.venv/bin/python
-./setup_weights.sh [--minima]                 # once, needs network -> ../processed_data/models/splg/
+./setup_weights.sh --minima
+$PY make_coarse_k64.py
 $PY -m pytest tests -q
 XO="--xoftr-src ../../submission/code/XoFTR --xoftr-ckpt ../../submission/models/xoftr/weights_xoftr_640.ckpt"
-$PY bench.py $XO --allow-non-jetson --n-frames 3 --k-max-splg 8 --k-max-xoftr 4     # laptop dry run
+$PY bench.py $XO --allow-non-jetson --coarse-dir results/coarse_k64 --n-frames 3 --k-max-splg 8 --k-max-xoftr 4
 $PY report.py results/laptop
 ```
 
-Jetson: the 15 W mode and unlocked clocks are checked, otherwise it refuses. Needs `processed_data/{devset,
-sd_preprocess,pyramid,models/splg}`, `results/test/p0_cls/`, `refdata/{drone/d1,satellite/cartosat3_pan}` and
-the XoFTR sources and checkpoint.
+### 3. Copy to the Jetson (once)
+
+The mirror on `white` is `~/cre_timing/SocialDivine` (same layout as the repo; not a git checkout):
 
 ```bash
-python bench.py $XO --n-frames 30            # all variants; resumable; about 1-1.5 h
-python report.py results/jetson               # report.md, k_summary.json, latency_vs_k.png
+C=coarse-retrieval-explore; J=box@white.goose-salary.ts.net   # from the repo root
+tar --exclude=__pycache__ --exclude="$C/fine_match_candidates/results/jetson*" -cf - \
+    $C/cre $C/scripts $C/fine_match_candidates $C/processed_data/{devset,sd_preprocess,models/splg} \
+    $C/results/test/p0_cls/{frames,candidates}.csv refdata/drone/d1 \
+  | zstd -3 -T0 | ssh $J 'cd ~/cre_timing/SocialDivine && zstd -d | tar -xf -'
+tar -cf - $C/processed_data/pyramid refdata/satellite/cartosat3_pan \
+  | zstd -3 -T0 | ssh $J 'cd ~/cre_timing/SocialDivine && zstd -d | tar -xf -'   # ~44 GB, ~50 min
 ```
 
-Frames are spread over altitude, since crop size and keypoint load vary with it. All crops of a frame are
-rendered once and every variant reuses them. The variant order rotates per frame, and each variant gets one
-untimed warm-up. XoFTR is measured up to 24 candidates and SP+LG up to 64. Beyond that, the report
-extrapolates at the frame's mean per-candidate cost and marks the value with `*`.
+### 4. Orin NX (15 W, clocks not locked)
+
+Environment used: JetPack R36.4.7, `~/uav_env` with Python 3.10.12, torch 2.8.0, OpenCV 4.11.0, numpy 1.26.4,
+pandas 2.3.3, matplotlib 3.10.9, rasterio 1.4.4, yacs, einops. `bench.py` refuses to start unless `nvpmodel -q` says
+15W and the GPU/CPU clock limits are unlocked, re-checks both before every frame, and logs `nvpmodel -q` and the GPU
+clock per frame in `run_*.json`. Nothing else should use the GPU during the run.
+
+```bash
+cd ~/cre_timing/SocialDivine/coarse-retrieval-explore/fine_match_candidates
+O=results/jetson_k64; mkdir -p $O
+setsid nohup bash -c "~/uav_env/bin/python bench.py \
+    --xoftr-src ~/sd_final2/code/XoFTR --xoftr-ckpt ~/sd_final2/models/xoftr/weights_xoftr_640.ckpt \
+    --coarse-dir results/coarse_k64 --n-frames 30 --k-max-splg 64 --k-max-xoftr 40 --out-dir $O \
+  && ~/uav_env/bin/python report.py $O" > $O.log 2>&1 < /dev/null &
+```
+
+About 75 min. Copy `results/jetson_k64/` back to the laptop; results are git-ignored, the summary goes in
+`RESULTS.md`.
+
+The 30 frames are the test split sorted by altitude, every n-th (deterministic). All crops of a frame are
+rendered once and reused by every variant. The variant order rotates per frame, and each variant gets one
+untimed warm-up. A frame with fewer candidates than K_max ran out of candidates in its search disc (high
+altitude); like the serve, it stops there, and its T(K) stays flat. Only K above the measured K_max would be
+extrapolated (`*` in the report).
 
 ## Files
 
+- `make_coarse_k64.py`: baseline candidates with 64 per frame (evaluate.py, one constant changed)
 - `bench.py`: the experiment, writes `results/<jetson|laptop>/pairs.csv` (one row per variant × frame × candidate) and `run_<time>.json`
 - `report.py`: K tables and the plot
 - `matchers.py`: `XoFTRMatcher` (copied from `submission/code/sd/models.py`) and `SPLGMatcher`

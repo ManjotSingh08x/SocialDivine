@@ -72,6 +72,24 @@ def thermal_c():
     return max(temps) if temps else None
 
 
+def gpu_cur_hz():
+    nodes = sorted(glob.glob("/sys/class/devfreq/17000000.g*/cur_freq"))
+    try:
+        with open(nodes[0]) as f:
+            return int(f.read().strip())
+    except (IndexError, OSError, ValueError):
+        return None
+
+
+def nvpmodel_q():
+    import subprocess
+    try:
+        return subprocess.run(["nvpmodel", "-q"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              universal_newlines=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def build_matcher(name, a, device):
     kind, kw = VARIANTS[name]
     if kind == "xoftr":
@@ -86,7 +104,7 @@ def load_inputs(a):
     pd_ = a.processed_dir
     with open(os.path.join(pd_, "devset", "frames.csv")) as f:
         frames = [r for r in csv.DictReader(f) if r["split"] == a.split]
-    res = os.path.join(CRE_ROOT, "results", a.split, a.coarse)
+    res = os.path.join(a.coarse_dir or os.path.join(CRE_ROOT, "results"), a.split, a.coarse)
     with open(os.path.join(res, "frames.csv")) as f:
         level_of = {r["frame_id"]: float(r["level"]) for r in csv.DictReader(f)}
     kmax = max(a.k_max_splg, a.k_max_xoftr)
@@ -101,6 +119,10 @@ def load_inputs(a):
         meta_of = {os.path.splitext(r["filename"])[0]: r for r in csv.DictReader(f)}
     # spread over altitude: frames sorted by altitude, then every n-th (crop size and keypoint load vary with it)
     frames = [fr for fr in frames if fr["frame_id"] in cands and fr["frame_id"] in level_of]
+    have = max((len(v) for v in cands.values()), default=0)
+    if have < kmax:
+        print(f"WARNING: {a.coarse}/candidates.csv holds at most {have} candidates per frame (< K_max {kmax}); "
+              f"re-run scripts/evaluate.py with a larger top_k to measure beyond {have}", flush=True)
     frames.sort(key=lambda fr: float(fr["alt"]))
     if a.n_frames and a.n_frames < len(frames):
         idx = np.unique(np.linspace(0, len(frames) - 1, a.n_frames).round().astype(int))
@@ -152,6 +174,9 @@ def main(argv=None):
     ap.add_argument("--xoftr-src", required=True, help="XoFTR sources (has src/), e.g. ../../submission/code/XoFTR")
     ap.add_argument("--xoftr-ckpt", required=True, help="weights_xoftr_640.ckpt")
     ap.add_argument("--coarse", default="p0_cls", help="coarse config whose candidates are matched (baseline p0_cls)")
+    ap.add_argument("--coarse-dir", default=None,
+                    help="results root holding <split>/<coarse>/candidates.csv (default ../results; "
+                         "results/coarse_k64 has 64 per frame)")
     ap.add_argument("--split", default="test", choices=["tune", "test"])
     ap.add_argument("--n-frames", type=int, default=30)
     ap.add_argument("--k-max-splg", type=int, default=64)
@@ -216,11 +241,23 @@ def main(argv=None):
 
     warm = set()
     t_all = time.time()
+    guard_checks, gpu_hz = 0, []
+    nvp_start = nvpmodel_q() if guard["jetson"] else None
     for i, fr in enumerate(frames):
         fid = fr["frame_id"]
         todo = [n for n in names if (n, fid) not in done]
         if not todo:
             continue
+        if guard["jetson"]:  # 15 W + unlocked clocks re-checked before every frame (untimed); abort on any change
+            try:
+                g2 = enforce_guard(False)
+            except GuardError as e:
+                fo.close()
+                raise SystemExit(f"REFUSED mid-run before frame {i + 1}: {e}")
+            if g2["clocks"] != guard["clocks"]:
+                fo.close()
+                raise SystemExit(f"REFUSED mid-run: clock limits changed {guard['clocks']} -> {g2['clocks']}")
+            guard_checks += 1
         fd = prepare_frame(fr, level_of[fid], cands[fid], meta_of, maps, a, max(kmax_of.values()))
         if not fd["crops"]:
             continue
@@ -237,6 +274,7 @@ def main(argv=None):
                             "crop_w": g["wc"], "crop_h": g["hc"], "query_prep_ms": round(fd["query_prep_ms"], 2),
                             **r})
             fo.flush()
+        gpu_hz.append(gpu_cur_hz())
         el = time.time() - t_all
         print(f"{i + 1}/{len(frames)} frames ({fr['band']}, crop {fd['geo']['wc']}x{fd['geo']['hc']}, "
               f"{len(fd['crops'])} crops), {el / 60:.1f} min, temp {thermal_c()}", flush=True)
@@ -246,7 +284,9 @@ def main(argv=None):
            "host": platform.node(), "args": vars(a), "variants": {n: VARIANTS[n] for n in names},
            "torch": torch.__version__, "cuda": torch.version.cuda, "device": str(device),
            "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
-           "model_load_s": round(load_s, 1), "temp_c_start": temp0, "temp_c_end": thermal_c(),
+           "model_load_s": round(load_s, 1), "guard_checks_passed": guard_checks,
+           "nvpmodel_q_start": nvp_start, "nvpmodel_q_end": nvpmodel_q() if guard["jetson"] else None,
+           "gpu_cur_hz_after_frames": gpu_hz, "temp_c_start": temp0, "temp_c_end": thermal_c(),
            "cuda_peak_mb": round(torch.cuda.max_memory_allocated() / 2 ** 20, 1) if device.type == "cuda" else None,
            "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1),
            "xoftr_nonfinite": {n: getattr(m, "nonfinite", None) for n, m in models.items() if VARIANTS[n][0] == "xoftr"},

@@ -17,4 +17,10 @@ get https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/superpoint_lig
 if [ "${1:-}" = "--minima" ]; then
   get "${MINIMA_URL:-https://github.com/LSXI7/storage/releases/download/MINIMA/minima_lightglue.pth}" minima_lightglue.pth
 fi
-( cd "$dst" && sha256sum *.pth )
+# expected hashes (downloaded 26 Nov 2026); a mismatch means different weights than the reported runs
+( cd "$dst" && sha256sum -c --ignore-missing - <<'SUMS'
+52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e  superpoint_v1.pth
+6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a  superpoint_lightglue_v0-1_arxiv.pth
+bd981be2f5e8cdab120bb0380d132bf7d2ec20cd61499f92f283660bf2f5b126  minima_lightglue.pth
+SUMS
+)

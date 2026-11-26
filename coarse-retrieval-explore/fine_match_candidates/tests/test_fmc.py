@@ -67,3 +67,16 @@ def test_splg_drops_keypoints_on_invalid_pixels():
     assert len(kp) > 0 and (kp[:, 0] < 64.5).all()
     out = m.match_crops([img, img], [mask, mask])
     assert len(out) == 2 and all(r["p0"].shape[1] == 2 for r in out)
+
+
+def test_frame_that_runs_out_stays_flat():
+    rows = []
+    for f, n in (("full", 6), ("short", 3)):
+        for k in range(1, n + 1):
+            rows.append({"variant": "v", "frame_id": f, "rank": k, "query_prep_ms": 0.0, "qfeat_ms": 0.0,
+                         "render_ms": 0.0, "feat_ms": 0.0, "match_ms": 10.0, "ransac_ms": 0.0})
+    curves, measured, kmax = report.frame_curves(pd.DataFrame(rows), 10)
+    assert kmax["v"] == 6
+    full, short = curves["v"]
+    assert full[9] == pytest.approx(100.0)      # beyond K_max: extrapolated
+    assert short[9] == pytest.approx(30.0)      # ran out after 3: flat
