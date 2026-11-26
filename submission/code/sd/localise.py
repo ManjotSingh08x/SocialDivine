@@ -14,7 +14,7 @@ import numpy as np
 
 from . import centring, geo, settings
 from .mapsrc import MapSet, load_index
-from .models import XoFTRMatcher, make_encoder, seed_all, warmup
+from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
 from .rerank import make_reranker
 from .query import fnum, prepare
 
@@ -92,9 +92,17 @@ class Localiser:
             raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
                              f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
         self.encoder = make_encoder(device=device)
-        self.matcher = XoFTRMatcher(device=device)
+        if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
+            ck = None if settings.MATCHER == "xoftr" else os.path.join(settings.MINIMA_WEIGHTS, "minima_xoftr.ckpt")
+            self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
+        else:
+            self.matcher = MinimaMatcher(settings.MATCHER, device)
         self.reranker = make_reranker(self.maps, device)
         warmup(self.encoder, self.matcher, log)
+        self.matcher2 = None
+        if settings.MATCHER2:
+            self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
+            warmup(self.encoder, self.matcher2, log)
 
     # -- coarse ------------------------------------------------------------------
     def query_descriptor(self, preview, valid=None):
@@ -131,11 +139,18 @@ class Localiser:
     def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
         if smask.mean() < 0.2:
-            return None
+            return None, None
+        r2 = None
+        if self.matcher2 is not None:  # cascade: the second matcher first; an accept there skips MATCHER
+            p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
+            r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
+                                       min_inliers=settings.MIN_INLIERS2)
+            if r2["ok"]:
+                return None, r2
         p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
-        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc)
+        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
 
-    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
+    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, min_inliers=None):
         """Filtering, homography, UAV position and acceptance checks for one candidate's matches."""
         keep = valid_points(p0, qmask, settings.VALID_MARGIN_PX) & valid_points(p1, smask, settings.VALID_MARGIN_PX)
         p0, p1 = p0[keep], p1[keep]
@@ -156,7 +171,7 @@ class Localiser:
         dist_sc = float(geo.haversine_m(lat, lon, lat_sc, lon_sc))
         ratio = res["inliers"] / max(1, res["matches"])
         res.update(lat=float(lat), lon=float(lon), scale=scale, rot=rot, ratio=ratio, dist_sc=dist_sc)
-        checks = {"inliers": res["inliers"] >= settings.MIN_INLIERS,
+        checks = {"inliers": res["inliers"] >= (settings.MIN_INLIERS if min_inliers is None else min_inliers),
                   "ratio": ratio >= settings.MIN_INLIER_RATIO,
                   "scale": settings.SCALE_RANGE[0] <= scale <= settings.SCALE_RANGE[1],
                   "rot": abs(rot) <= settings.MAX_ROTATION_DEG,
@@ -195,7 +210,7 @@ class Localiser:
         qmask = cv2.resize(q["valid"].astype(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST) > 0
         sx, sy = rw / wo, rh / ho
         quav = ((qi["uav_px"][0] + 0.5) * sx - 0.5, (qi["uav_px"][1] + 0.5) * sy - 0.5)
-        best, slowest, tried = None, 0.0, []
+        best, slowest, tried, tried2, best2 = None, 0.0, [], [], None
 
         def record(k, score, r):
             nonlocal best
@@ -215,8 +230,14 @@ class Localiser:
                 t = time.time()
                 # crop centred on the candidate footprint centre; quav is relative to the query image,
                 # whose centre is the footprint centre (extent symmetric about it)
-                r = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
                 slowest = max(slowest, time.time() - t)
+                if r2 is not None:
+                    tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
+                                   round(r2.get("rot", 0.0), 1), r2.get("fail", ["nofit"]), r2.get("lat"), r2.get("lon")))
+                    if r2["ok"]:
+                        best2 = dict(r2, rank=k, score=round(score, 4))
+                        break
                 if r is None:
                     continue
                 if record(k, score, r):
@@ -243,6 +264,11 @@ class Localiser:
                 if strong:
                     break
             info["batch"] = B
+        if self.matcher2 is not None:
+            info["tried2"] = tried2  # second matcher, same tuple layout
+            if best2 is not None and not (best and best["ok"]):  # XoFTR accept wins; else the MATCHER2 accept
+                best = best2
+                info["by"] = settings.MATCHER2
         info["best"] = best
         info["tried"] = tried  # (rank, inliers, ratio, scale, rot, failed checks, lat, lon): ablations offline
         conf = min(1.0, best["inliers"] / settings.STRONG_INLIERS) if best else 0.0

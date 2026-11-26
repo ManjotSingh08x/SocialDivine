@@ -3,10 +3,13 @@
 Both load once from /data/models with no network access.
 """
 import json
+import hashlib
 import os
 import sys
+import tempfile
 import time
 
+import cv2
 import numpy as np
 import torch
 
@@ -188,9 +191,15 @@ class XoFTRMatcher:
         model = XoFTR(config=cfg)
         # official checkpoint (trusted file); Lightning extras need weights_only=False
         ckpt = checkpoint or settings.XOFTR_CKPT
-        state = torch.load(ckpt, map_location="cpu", weights_only=False)
+        try:  # tensors only (no pickled code); older Lightning checkpoints with extras need the full loader
+            state = torch.load(ckpt, map_location="cpu", weights_only=True)
+        except Exception:
+            state = torch.load(ckpt, map_location="cpu", weights_only=False)
         drop_page_cache(ckpt)
-        model.load_state_dict(state["state_dict"] if "state_dict" in state else state, strict=True)
+        state = state["state_dict"] if "state_dict" in state else state
+        # Lightning-trained checkpoints (MINIMA's) prefix the model's keys with "matcher."
+        state = {k[len("matcher."):] if k.startswith("matcher.") else k: v for k, v in state.items()}
+        model.load_state_dict(state, strict=True)
         self.device = pick_device(device)
         self.model = model.eval().to(self.device)
         self.forward, self.backend, self.backend_info = self.model, "torch", {}
@@ -379,3 +388,91 @@ def warmup(encoder, matcher, log=print):
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     log(f"warm-up {time.time() - t:.1f} s")
+
+
+class MinimaMatcher:
+    """MINIMA matchers through MINIMA's own loader (load_model.py), path based as in its demo.py."""
+    CKPT = {"xoftr": "minima_xoftr.ckpt", "loftr": "minima_loftr.ckpt",
+            "sp_lg": "minima_lightglue.pth", "roma": "minima_roma.pth"}
+
+    def __init__(self, method, device="auto"):
+        method = method.replace("minima_", "")
+        import argparse
+        repo = os.path.abspath(settings.MINIMA_REPO)
+        # XoFTR's repo is also imported as the package "src": park its modules while MINIMA's own "src" loads
+        # (all MINIMA imports happen inside load_model), then put XoFTR's back
+        parked = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "src" or k.startswith("src.")}
+        if repo in sys.path:
+            sys.path.remove(repo)
+        sys.path.insert(0, repo)
+        # offline: RoMa's DINOv2 and SuperPoint weights come from models/minima, never from the network
+        os.environ.setdefault("SD_DINOV2_VITL14", os.path.join(settings.MINIMA_WEIGHTS, "dinov2_vitl14_pretrain.pth"))
+        os.environ.setdefault("SD_SUPERPOINT", os.path.join(settings.MINIMA_WEIGHTS, "superpoint_v1.pth"))
+        a = argparse.Namespace(match_threshold=settings.XOFTR_COARSE_THR, fine_threshold=settings.XOFTR_FINE_THR,
+                               thr=0.2, ckpt=os.path.join(settings.MINIMA_WEIGHTS, self.CKPT[method]), ckpt2="large")
+        cwd = os.getcwd()
+        os.chdir(repo)  # MINIMA uses relative third_party paths
+        try:
+            from load_model import load_model
+            self.m = load_model(method, a)  # path-based matcher, as in demo.py
+            w = self.m.__self__          # load_model returns the bound method from_paths
+            w.img0_size = None
+            w.img1_size = None
+            w.padding = False
+            self._rbd = None
+            if method == "sp_lg":  # in-memory path with the query's SuperPoint features cached (same maths)
+                from third_party.LightGlue.lightglue.utils import rbd
+                self._rbd, self.w = rbd, w
+        finally:
+            os.chdir(cwd)
+            sys.path.remove(repo)
+            for k in [k for k in sys.modules if k == "src" or k.startswith("src.")]:
+                del sys.modules[k]
+            sys.modules.update(parked)
+        self.tmp = tempfile.mkdtemp()
+        self.backend, self.backend_info, self.nonfinite = method, {}, 0
+        self._q = None
+
+    @staticmethod
+    def _u8(img, mask):
+        im = np.array(img, np.float32)
+        ok = mask & np.isfinite(im)
+        im[~ok] = im[ok].mean()
+        return (im.clip(0, 1) * 255).astype(np.uint8)
+
+    def _save(self, img, mask, name):
+        p = os.path.join(self.tmp, name)
+        cv2.imwrite(p, self._u8(img, mask))
+        return p
+
+    def _sp_lg(self, img0, mask0, img1, mask1):
+        """= from_paths on the PNGs (lossless), without the disk round trip; the query's SuperPoint features are
+        computed once per query image (the same for every candidate) instead of once per pair."""
+        w, m = self.w, self.w.model
+        a, b = self._u8(img0, mask0), self._u8(img1, mask1)
+        key = (a.shape, hashlib.blake2b(a.tobytes(), digest_size=16).digest())
+        t0, s0, _, _, _ = w.preprocess_image(a, w.device, resize=w.img0_size, df=w.df, padding=w.padding)
+        t1, s1, _, _, _ = w.preprocess_image(b, w.device, resize=w.img1_size, df=w.df, padding=w.padding)
+        with torch.no_grad():
+            if self._q is None or self._q[0] != key:
+                self._q = (key, m.extractor.extract(t0))
+            f0, f1 = self._q[1], m.extractor.extract(t1)
+            mt = m.matcher({"image0": f0, "image1": f1})
+            f0, f1, mt = [self._rbd(x) for x in (f0, f1, mt)]
+            idx = mt["matches"]
+            p0 = f0["keypoints"][idx[..., 0]].cpu().numpy() * s0
+            p1 = f1["keypoints"][idx[..., 1]].cpu().numpy() * s1
+            conf = mt["matching_scores0"][idx[..., 0]].cpu().numpy()
+        return (np.asarray(p0, np.float64).reshape(-1, 2), np.asarray(p1, np.float64).reshape(-1, 2),
+                np.asarray(conf).reshape(-1))
+
+    def __call__(self, img0, mask0, img1, mask1):
+        if self._rbd is not None and settings.SP_LG_FAST:
+            return self._sp_lg(img0, mask0, img1, mask1)
+        r = self.m(self._save(img0, mask0, "a.png"), self._save(img1, mask1, "b.png"))
+        return (np.asarray(r["mkpts0"], np.float64).reshape(-1, 2),
+                np.asarray(r["mkpts1"], np.float64).reshape(-1, 2),
+                np.asarray(r["mconf"]).reshape(-1))
+
+    def match_batch(self, img0, mask0, imgs1, masks1):
+        return [self(img0, mask0, i, m) for i, m in zip(imgs1, masks1)]

@@ -15,9 +15,16 @@ docker run --rm --runtime nvidia --network none --read-only --tmpfs /tmp:size=1g
   -v "$here/code:/data/code:ro" -v "$here/models:/data/models:ro" --entrypoint python3 "$tag" -c "
 import sys; sys.path.insert(0, '/data/code')
 import rasterio, pyproj, transformers, kornia, einops, yacs, loguru, torch
-from sd.models import DinoEncoder, XoFTRMatcher
-e = DinoEncoder(); m = XoFTRMatcher()
-print('solution imports + model load OK on', e.device, '| rasterio', rasterio.__version__, '| transformers', transformers.__version__)"
+from sd import settings
+from sd.models import MinimaMatcher, XoFTRMatcher, make_encoder
+from sd.rerank import make_reranker
+e = make_encoder()
+m = XoFTRMatcher() if settings.MATCHER in ('xoftr', 'minima_xoftr') else MinimaMatcher(settings.MATCHER, e.device)
+m2 = MinimaMatcher(settings.MATCHER2, e.device) if settings.MATCHER2 else None
+make_reranker(None)
+print('solution imports + model load OK on', e.device, '| encoder', settings.RETRIEVAL_ENCODER, '| matcher',
+      settings.MATCHER, '+', settings.MATCHER2 or '-', '| rerank', settings.RERANK,
+      '| rasterio', rasterio.__version__, '| transformers', transformers.__version__)"
 echo "--- labels / history (check for names before freezing) ---"
 docker image inspect --format '{{json .Config.Labels}}' "$tag"
 docker history --no-trunc --format '{{.CreatedBy}}' "$tag" | grep -iE 'iit|institute' && { echo "NAME FOUND IN HISTORY" >&2; exit 1; } || true
