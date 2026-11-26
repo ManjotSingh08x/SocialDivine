@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import sys
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -23,6 +24,7 @@ if _CRE_ROOT not in sys.path:
     sys.path.insert(0, _CRE_ROOT)
 
 from cre import config  # noqa: E402
+from cre import resources  # noqa: E402
 from cre.index import TileIndex  # noqa: E402
 from cre.pca import PCAModel, project_patches, project_valid  # noqa: E402
 from cre.qcache import load_frames, load_query  # noqa: E402
@@ -331,7 +333,11 @@ def evaluate_config(cfg_path: str, split: str, frames_all: List[Frame], processe
                     device: str = "cpu", limit: Optional[int] = None, frame_ids: Optional[Sequence[str]] = None,
                     ) -> dict:
     cfg = load_config(cfg_path)
+    resources.reset_gpu_peak()
+    t_build = time.perf_counter()
     retriever, info = build_retriever(cfg, processed_dir, device)
+    t_build = time.perf_counter() - t_build
+    t_run = time.perf_counter()
     frames = [f for f in frames_all if f.split == split]
     if frame_ids:
         keep = set(frame_ids)
@@ -356,6 +362,18 @@ def evaluate_config(cfg_path: str, split: str, frames_all: List[Frame], processe
                        query, bundle, retriever, processed_dir)
 
     summary = summarise(rows, cfg, split, stores=info["stores"])
+    fh = np.array([r["first_hit_rank"] if r["first_hit_rank"] is not None else 10 ** 9 for r in rows])
+    summary["recall_at"] = {str(k): float(np.mean(fh <= k)) for k in (1, 2, 4, 8, 16, 32, 64, 128, 200)}
+    sb = resources.store_bytes(processed_dir, info["stores"])
+    summary["resources"] = {
+        "machine": os.uname().nodename, "device": device, "n_frames": len(rows),
+        "build_s": round(t_build, 2), "run_s": round(time.perf_counter() - t_run, 2),
+        "t_total_ms": resources.pct([r["t_total_ms"] for r in rows]),
+        "t_global_ms": resources.pct([r["t_global_ms"] for r in rows]),
+        "t_rerank_ms": resources.pct([r["t_rerank_ms"] for r in rows]),
+        "rss_peak_mb": resources.rss_peak_mb(), "gpu_peak_mb": resources.gpu_peak_mb(),
+        "store_bytes": sb, "store_gb_total": round(sum(sb.values()) / 1e9, 3),
+    }
     _write_csv(os.path.join(out_dir, "frames.csv"), FRAME_COLUMNS, rows)
     _write_csv(os.path.join(out_dir, "candidates.csv"), CAND_COLUMNS, cand_out)
     with open(os.path.join(out_dir, "summary.json"), "w") as f:

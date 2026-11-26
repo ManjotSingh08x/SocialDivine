@@ -52,7 +52,7 @@ class SccLocNet(nn.Module):
         return gem(feats["x_norm_patchtokens"], float(self.p.clamp(min=1.0)))
 
     @torch.no_grad()
-    def encode_u8(self, images_u8: np.ndarray, dtype=torch.float16) -> np.ndarray:
+    def encode_u8(self, images_u8: np.ndarray, valid=None, query: bool = False, dtype=torch.float16) -> np.ndarray:
         dev = next(self.parameters()).device
         x = torch.from_numpy(np.ascontiguousarray(images_u8)).to(dev).float().div_(255.0).unsqueeze(1)
         with torch.autocast(device_type=dev.type, dtype=dtype, enabled=dev.type == "cuda"):
@@ -60,7 +60,8 @@ class SccLocNet(nn.Module):
         return d.float().cpu().numpy()
 
 
-def load_sccloc(weights: Optional[str] = None, device: str = "cuda", p: float = 4.0, size: int = 336) -> SccLocNet:
+def load_sccloc(weights: Optional[str] = None, device: str = "cuda", p: float = 4.0, size: int = 336,
+                **_) -> SccLocNet:
     net = SccLocNet(p=p, size=size)
     if weights:
         sd = torch.load(weights, map_location="cpu", weights_only=True)
@@ -72,4 +73,17 @@ def load_sccloc(weights: Optional[str] = None, device: str = "cuda", p: float = 
     return net.to(device).eval()
 
 
-ENCODERS = {"sccloc": load_sccloc}
+def load_caevl(weights: Optional[str] = None, device: str = "cuda", vlad_dir: Optional[str] = None, **_):
+    from .caevl import CaevlNet
+    return CaevlNet(weights, device)
+
+
+def load_caevl_vlad(weights: Optional[str] = None, device: str = "cuda", vlad_dir: Optional[str] = None, **_):
+    from .caevl import CaevlVladNet
+    if not vlad_dir:
+        raise ValueError("caevl_vlad needs --vlad-dir (scripts/fit_caevl_vlad.py output)")
+    return CaevlVladNet(weights, vlad_dir, device)
+
+
+# encode_u8(images, valid=None, query=False) -> (B, d) L2-normalised. caevl / caevl_vlad: cre/ext/caevl.py
+ENCODERS = {"sccloc": load_sccloc, "caevl": load_caevl, "caevl_vlad": load_caevl_vlad}

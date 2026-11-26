@@ -39,91 +39,9 @@ if CRE_ROOT not in sys.path:
 from cre import config  # noqa: E402
 from cre.vendor import geo  # noqa: E402
 from cre.vendor.mapsrc import MapSet  # noqa: E402
+from cre.dsmac import MAX_PEAKS, correlate_disc, peaks, score_maps  # noqa: E402,F401
 
 KS = (1, 8, 16, 32, 64)
-MAX_PEAKS = 200
-
-
-def _fft_corr(A: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
-    """sum_{u,v} A[y+u, x+v] * conj(K[u, v]) for every top-left (y, x), circular (caller masks the wrap)."""
-    H, W = A.shape
-    Kp = torch.zeros((H, W), dtype=K.dtype, device=K.device)
-    Kp[: K.shape[0], : K.shape[1]] = K
-    return torch.fft.ifft2(torch.fft.fft2(A) * torch.conj(torch.fft.fft2(Kp)))
-
-
-def _grad(img: torch.Tensor):
-    x = img[None, None]
-    k = cv2.getGaussianKernel(7, 1.0)
-    g = torch.tensor(k @ k.T, dtype=img.dtype, device=img.device)[None, None]
-    x = F.conv2d(F.pad(x, (3, 3, 3, 3), mode="replicate"), g)
-    sx = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=img.dtype, device=img.device)[None, None] / 8
-    gx = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), sx)[0, 0]
-    gy = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), sx.transpose(-1, -2))[0, 0]
-    return gx, gy
-
-
-def score_maps(I: torch.Tensor, Vi: torch.Tensor, T: torch.Tensor, Vt: torch.Tensor, variants):
-    """I, Vi: map (H, W) float / valid; T, Vt: template (h, w). Returns {variant: (H-h+1, W-w+1) score}, overlap."""
-    H, W = I.shape
-    h, w = T.shape
-    M = Vt.float()
-    n = M.sum().clamp_min(1)
-    Ii = I * Vi
-    out = {}
-    valid_frac = (_fft_corr(Vi.float().to(torch.complex64), M.to(torch.complex64)).real / n)
-    for v in variants:
-        if v in ("raw", "grad"):
-            if v == "raw":
-                a, t = Ii, T
-            else:
-                gx, gy = _grad(I)
-                a = torch.sqrt(gx * gx + gy * gy) * Vi
-                tx, ty = _grad(T)
-                t = torch.sqrt(tx * tx + ty * ty)
-            t0 = (t - (t * M).sum() / n) * M
-            tn = torch.sqrt((t0 * t0).sum()).clamp_min(1e-8)
-            num = _fft_corr(a.to(torch.complex64), t0.to(torch.complex64)).real
-            s1 = _fft_corr(a.to(torch.complex64), M.to(torch.complex64)).real
-            s2 = _fft_corr((a * a).to(torch.complex64), M.to(torch.complex64)).real
-            var = (s2 - s1 * s1 / n).clamp_min(1e-8)
-            out[v] = num / (torch.sqrt(var) * tn)
-        elif v == "orient":
-            gx, gy = _grad(I)
-            mag = torch.sqrt(gx * gx + gy * gy) * Vi
-            ang = torch.atan2(gy, gx)
-            Gi = torch.polar(mag, 2 * ang)
-            tx, ty = _grad(T)
-            tmag = torch.sqrt(tx * tx + ty * ty) * M
-            Gt = torch.polar(tmag, 2 * torch.atan2(ty, tx))
-            num = _fft_corr(Gi, Gt).real
-            e_i = _fft_corr((mag * mag).to(torch.complex64), M.to(torch.complex64)).real.clamp_min(1e-8)
-            e_t = (tmag * tmag).sum().clamp_min(1e-8)
-            out[v] = num / torch.sqrt(e_i * e_t)
-        else:
-            raise ValueError(v)
-    crop = lambda s: s[: H - h + 1, : W - w + 1]  # noqa: E731  (drop circular wrap)
-    return {k: crop(s) for k, s in out.items()}, crop(valid_frac)
-
-
-def peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k: int = MAX_PEAKS):
-    """Greedy NMS over local maxima -> list of (y, x) top-left positions, best first."""
-    S = torch.where(ok, S, torch.full_like(S, -1e9))
-    r = max(1, int(nms_px))
-    mx = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
-    cand = torch.nonzero((S == mx) & ok)
-    if cand.numel() == 0:
-        return []
-    vals = S[cand[:, 0], cand[:, 1]]
-    order = torch.argsort(vals, descending=True)
-    cand = cand[order][: 20 * k].cpu().numpy()
-    kept = []
-    for y, x in cand:
-        if all((y - a) ** 2 + (x - b) ** 2 > nms_px * nms_px for a, b in kept):
-            kept.append((int(y), int(x)))
-            if len(kept) >= k:
-                break
-    return kept
 
 
 def main(argv=None):
@@ -151,42 +69,10 @@ def main(argv=None):
         fid = fr["frame_id"]
         z = np.load(os.path.join(pd_, "queries", "native@cover", fid + ".npz"))
         level = float(z["level"])
-        prev, pv = z["preview"].astype(np.float32) / 255.0, z["preview_valid"].astype(bool)
-        gsd_c = max(level, a.min_gsd)
-        s = level / gsd_c
-        th, tw = max(8, int(round(prev.shape[0] * s))), max(8, int(round(prev.shape[1] * s)))
-        T = cv2.resize(prev, (tw, th), interpolation=cv2.INTER_AREA)
-        Vt = cv2.resize(pv.astype(np.uint8), (tw, th), interpolation=cv2.INTER_NEAREST) > 0
         lat_sc, lon_sc = float(fr["lat_sc"]), float(fr["lon_sc"])
-        tile_m = config.TILE_PX * level
-        R = (config.SEARCH_RADIUS_M + config.SEARCH_MARGIN_M
-             + math.hypot(float(fr["centre_off_e"]), float(fr["centre_off_n"])) + tile_m / 2)
-        S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
-        img, val = maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-        def run_variant(v, d):
-            I = torch.from_numpy(np.ascontiguousarray(img, np.float32)).to(d)
-            Vi = torch.from_numpy(np.ascontiguousarray(val)).to(d).float()
-            sm, vf = score_maps(I, Vi, torch.from_numpy(T).to(d), torch.from_numpy(Vt).to(d), [v])
-            return sm[v], vf
-
-        smap, vfrac = {}, None
-        for v in variants:  # one variant at a time (GPU shared with other users); CPU if the GPU is full
-            try:
-                smap[v], vfrac = run_variant(v, dev)
-            except torch.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                smap[v], vfrac = run_variant(v, torch.device("cpu"))
-        # variants may have landed on different devices (GPU OOM fallback): put everything on one
-        dev_f = torch.device("cpu") if any(s.device.type == "cpu" for s in smap.values()) else vfrac.device
-        smap = {k: s.to(dev_f) for k, s in smap.items()}
-        vfrac = vfrac.to(dev_f)
-        # footprint-centre offsets (m) of each top-left position, relative to the prior
-        hh, ww = vfrac.shape
-        yy = torch.arange(hh, device=dev_f, dtype=torch.float32)[:, None]
-        xx = torch.arange(ww, device=dev_f, dtype=torch.float32)[None, :]
-        east = (xx + tw / 2 - S_px / 2) * gsd_c
-        north = (S_px / 2 - (yy + th / 2)) * gsd_c
-        ok = (vfrac >= 0.6) & (east * east + north * north <= R * R)
+        ds = correlate_disc(maps, z["preview"], z["preview_valid"].astype(bool), level, lat_sc, lon_sc,
+                            float(fr["centre_off_e"]), float(fr["centre_off_n"]), variants, a.min_gsd, "cuda")
+        smap, east, north, ok, gsd_c, tile_m = ds.scores, ds.east, ds.north, ds.ok, ds.gsd_c, ds.tile_m
         fp_lat, fp_lon = geo.local_to_latlon(float(fr["centre_off_e"]), float(fr["centre_off_n"]),
                                              float(fr["lat_gt"]), float(fr["lon_gt"]))
         te, tn = geo.approx_offsets_m(np.array([fp_lat]), np.array([fp_lon]), lat_sc, lon_sc)
@@ -203,7 +89,7 @@ def main(argv=None):
             np.savez(os.path.join(out_dir, f"cand_{v}_{fid}.npz"), east=pe, north=pn,
                      score=np.array([float(smap[v][y, x]) for y, x in pk]), dist=d)
         rows.append(row)
-        del smap, vfrac
+        del smap, ds
         torch.cuda.empty_cache()
         if i % 20 == 0:
             el = time.time() - t0

@@ -34,6 +34,9 @@ class ExtScorer(ClsScorer):
 
     def encode_bundle(self, bundle) -> np.ndarray:
         q = getattr(bundle, "ext", None)
+        if isinstance(q, dict):
+            q = q.get(self.ext_name)
         if q is None:
-            raise ValueError("bundle has no .ext descriptor: load queries with registry.load_cfg_query")
+            raise ValueError(f"bundle has no ext descriptor {self.ext_name!r}: load queries with "
+                             "registry.load_cfg_query")
         return np.asarray(q, np.float32).reshape(-1)

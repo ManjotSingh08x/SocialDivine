@@ -45,7 +45,7 @@ for p in (CRE_ROOT, HERE):
 
 from cre import config  # noqa: E402
 from cre import resources  # noqa: E402
-from cre.dsmac import correlate_disc, disc_peaks, window_max  # noqa: E402
+from cre.dsmac import correlate_disc, disc_peaks, render_disc, window_max  # noqa: E402
 from cre.qcache import load_frames  # noqa: E402
 from cre.registry import build_retriever, load_cfg_query, load_config  # noqa: E402
 from cre.vendor import geo  # noqa: E402
@@ -87,36 +87,22 @@ def first_hit(e, n, te, tn, half):
     return int(h[0] + 1) if h.size else None
 
 
-def build_cache(cfg_paths, split, out_dirs, processed_dir, n_max, radii, min_gsd, device):
-    """Fill <out_dir>/cache/<frame_id>.npz for every config. Frames are the outer loop: the DSMAC correlation over
-    the search disc depends only on the frame (preview, level, prior), so it is computed once per frame and shared
-    by all configs; each config only adds its own retrieval and window maxima. Frames whose caches all exist are
-    skipped (resumable)."""
-    cfgs = [load_config(p) for p in cfg_paths]
-    retrievers = [build_retriever(c, processed_dir, device)[0] for c in cfgs]
-    with open(os.path.join(processed_dir, "map_index.json")) as f:
-        maps = MapSet.from_index(json.load(f), config.SAT_DIR, processed_dir)
+def retrieve_pass(cfg_paths, split, out_dirs, processed_dir, device, log=print):
+    """Pass 1: per config, ONE retriever in memory at a time (a shared box's OOM killer stopped the run when all
+    configs were loaded together). Writes <out_dir>/cand/<frame_id>.npz: candidate positions (m from the prior),
+    pipeline scores, tile size and retrieval time. Resumable per frame."""
+    import gc
     frames = [f for f in load_frames(processed_dir) if f.split == split]
-    cdirs = [os.path.join(o, "cache") for o in out_dirs]
-    for c in cdirs:
-        os.makedirs(c, exist_ok=True)
-    t0, done = time.time(), 0
-    for i, fr in enumerate(frames, 1):
-        todo = [j for j, c in enumerate(cdirs) if not os.path.exists(os.path.join(c, fr.frame_id + ".npz"))]
+    for cfg_path, out_dir in zip(cfg_paths, out_dirs):
+        cand = os.path.join(out_dir, "cand")
+        os.makedirs(cand, exist_ok=True)
+        todo = [fr for fr in frames if not os.path.exists(os.path.join(cand, fr.frame_id + ".npz"))]
         if not todo:
             continue
-        z = np.load(os.path.join(processed_dir, config.QUERIES_SUBDIR, "native@cover", fr.frame_id + ".npz"))
-        t1 = time.perf_counter()
-        ds = correlate_disc(maps, z["preview"], z["preview_valid"].astype(bool), float(z["level"]), fr.lat_sc,
-                            fr.lon_sc, fr.centre_off_e, fr.centre_off_n, ("orient",), min_gsd, device)
-        t_corr = time.perf_counter() - t1
-        t2 = time.perf_counter()
-        pe, pn, ps = disc_peaks(ds, "orient", N_PEAKS)
-        t_peaks = time.perf_counter() - t2
-        fp = footprint(fr)
-        te, tn = geo.approx_offsets_m(np.array([fp[0]]), np.array([fp[1]]), fr.lat_sc, fr.lon_sc)
-        for j in todo:
-            cfg, retriever = cfgs[j], retrievers[j]
+        cfg = load_config(cfg_path)
+        t0 = time.time()
+        retriever = build_retriever(cfg, processed_dir, device)[0]
+        for fr in todo:
             q, b = load_cfg_query(processed_dir, cfg, fr.frame_id, retriever.index.levels)
             t3 = time.perf_counter()
             res = retriever.retrieve(q, b, max_k=config.EVAL_MAX_K)
@@ -124,26 +110,87 @@ def build_cache(cfg_paths, split, out_dirs, processed_dir, n_max, radii, min_gsd
             lat = np.array([c.lat for c in res.candidates])
             lon = np.array([c.lon for c in res.candidates])
             ce, cn = geo.approx_offsets_m(lat, lon, fr.lat_sc, fr.lon_sc) if lat.size else (np.zeros(0), np.zeros(0))
-            ce, cn = np.asarray(ce, np.float64), np.asarray(cn, np.float64)
             score = np.array([c.fused_score if np.isfinite(c.fused_score) else c.global_score
                               for c in res.candidates])
+            np.savez(os.path.join(cand, fr.frame_id + ".npz"), cand_e=np.asarray(ce, np.float64),
+                     cand_n=np.asarray(cn, np.float64), cand_score=score, tile_m=res.tile_m, t_retrieve_s=t_ret)
+        log(f"  retrieval {cfg['id']}: {len(todo)} frames in {time.time() - t0:.0f} s, "
+            f"rss peak {resources.rss_peak_mb():.0f} MB")
+        del retriever
+        gc.collect()
+    return frames
+
+
+def build_cache(cfg_paths, split, out_dirs, processed_dir, n_max, radii, min_gsd, device):
+    """Fill <out_dir>/cache/<frame_id>.npz for every config.
+    Pass 1 (retrieve_pass): candidates per config, one retriever at a time.
+    Pass 2 (here): frames outer; the DSMAC correlation over the search disc depends only on the frame (preview,
+    level, prior), so it is computed once per frame and shared by all configs, which add their window maxima from
+    the pass-1 candidates. No retriever is in memory in pass 2. Resumable per (config, frame)."""
+    frames = retrieve_pass(cfg_paths, split, out_dirs, processed_dir, device)
+    with open(os.path.join(processed_dir, "map_index.json")) as f:
+        maps = MapSet.from_index(json.load(f), config.SAT_DIR, processed_dir)
+    cdirs = [os.path.join(o, "cache") for o in out_dirs]
+    kdirs = [os.path.join(o, "cand") for o in out_dirs]
+    for c in cdirs:
+        os.makedirs(c, exist_ok=True)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def todo_of(fr):
+        return [j for j, c in enumerate(cdirs) if not os.path.exists(os.path.join(c, fr.frame_id + ".npz"))]
+
+    def qz(fr):
+        return np.load(os.path.join(processed_dir, config.QUERIES_SUBDIR, "native@cover", fr.frame_id + ".npz"))
+
+    def render(fr):  # background thread: CPU map render of a frame, timed on its own
+        z = qz(fr)
+        t = time.perf_counter()
+        out = render_disc(maps, z["preview"], z["preview_valid"].astype(bool), float(z["level"]), fr.lat_sc,
+                          fr.lon_sc, fr.centre_off_e, fr.centre_off_n, min_gsd)
+        return out, time.perf_counter() - t
+
+    pending = [fr for fr in frames if todo_of(fr)]
+    pool = ThreadPoolExecutor(1)
+    nxt = pool.submit(render, pending[0]) if pending else None
+    t0, done = time.time(), 0
+    for i, fr in enumerate(frames, 1):
+        todo = todo_of(fr)
+        if not todo:
+            continue
+        rendered, t_render = nxt.result()
+        k = pending.index(fr)
+        nxt = pool.submit(render, pending[k + 1]) if k + 1 < len(pending) else None   # overlap with the GPU
+        z = qz(fr)
+        t1 = time.perf_counter()
+        ds = correlate_disc(maps, z["preview"], z["preview_valid"].astype(bool), float(z["level"]), fr.lat_sc,
+                            fr.lon_sc, fr.centre_off_e, fr.centre_off_n, ("orient",), min_gsd, device,
+                            rendered=rendered)
+        t_corr = time.perf_counter() - t1 + t_render     # render + correlation, as on a device without overlap
+        t2 = time.perf_counter()
+        pe, pn, ps = disc_peaks(ds, "orient", N_PEAKS)
+        t_peaks = time.perf_counter() - t2
+        fp = footprint(fr)
+        te, tn = geo.approx_offsets_m(np.array([fp[0]]), np.array([fp[1]]), fr.lat_sc, fr.lon_sc)
+        for j in todo:
+            c = np.load(os.path.join(kdirs[j], fr.frame_id + ".npz"))
+            ce, cn, tile_m = c["cand_e"], c["cand_n"], float(c["tile_m"])
             win = {}
             t4 = time.perf_counter()
             m = min(n_max, len(ce))
             for r in radii:
-                sw, e2, n2 = window_max(ds, "orient", ce[:m], cn[:m], r * res.tile_m)
+                sw, e2, n2 = window_max(ds, "orient", ce[:m], cn[:m], r * tile_m)
                 win[f"w{r}_s"], win[f"w{r}_e"], win[f"w{r}_n"] = sw, e2, n2
-            np.savez(os.path.join(cdirs[j], fr.frame_id + ".npz"), cand_e=ce, cand_n=cn, cand_score=score,
+            np.savez(os.path.join(cdirs[j], fr.frame_id + ".npz"), cand_e=ce, cand_n=cn, cand_score=c["cand_score"],
                      peak_e=pe, peak_n=pn, peak_s=ps, true_e=float(np.asarray(te)[0]),
-                     true_n=float(np.asarray(tn)[0]), tile_m=res.tile_m, t_corr_s=t_corr, t_peaks_s=t_peaks,
-                     t_retrieve_s=t_ret, t_window_s=time.perf_counter() - t4, **win)
+                     true_n=float(np.asarray(tn)[0]), tile_m=tile_m, t_corr_s=t_corr, t_peaks_s=t_peaks,
+                     t_retrieve_s=float(c["t_retrieve_s"]), t_window_s=time.perf_counter() - t4, **win)
         del ds
         if device == "cuda":
             torch.cuda.empty_cache()
         done += 1
         if done % 10 == 0:
-            print(f"  cache {i}/{len(frames)}  {(time.time() - t0) / done:.1f} s/frame ({len(todo)} configs)",
-                  flush=True)
+            print(f"  cache {i}/{len(frames)}  {(time.time() - t0) / done:.1f} s/frame ({len(todo)} configs), "
+                  f"rss peak {resources.rss_peak_mb():.0f} MB", flush=True)
     return frames
 
 

@@ -80,9 +80,19 @@ def load_cfg_query(processed_dir: str, cfg: dict, frame_id: str, levels):
     query.level is re-chosen; native previews are resampled to the level, so they come from queries/native@<policy>/
     (scripts/build_query_features.py --level-policy)."""
     q, b = _load_cfg_query_tokens(processed_dir, cfg, frame_id, levels)
-    if cfg["scorer"].get("type") == "ext":  # external descriptor of the same preview (cre/ext)
-        b.ext = load_ext_query(processed_dir, cfg["scorer"]["name"], cfg["aspect"], frame_id)
+    names = ext_names(cfg["scorer"])
+    if names:  # external descriptors of the same preview (cre/ext), one per ext part
+        cache = cache_dir_name(cfg["aspect"], cfg.get("level_policy", "nearest")) if cfg["aspect"] == "native" \
+            else cfg["aspect"]
+        b.ext = {n: load_ext_query(processed_dir, n, cache, frame_id) for n in names}
     return q, b
+
+
+def ext_names(sc: dict) -> List[str]:
+    """Names of the ext scorers in a scorer dict (fused parts included)."""
+    if sc.get("type") == "fuse":
+        return [n for p in sc["parts"] for n in ext_names(p)]
+    return [sc["name"]] if sc.get("type") == "ext" else []
 
 
 def _load_cfg_query_tokens(processed_dir: str, cfg: dict, frame_id: str, levels):

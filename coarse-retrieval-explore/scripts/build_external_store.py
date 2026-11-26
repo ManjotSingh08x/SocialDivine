@@ -1,10 +1,13 @@
 """Encode every tile and every cached query preview with an external encoder (cre/ext/encoders.py).
 
-usage: build_external_store.py --encoder sccloc [--name NAME] [--weights CKPT] [--aspects squash,pad]
-                               [--batch 64] [--processed-dir DIR] [--device cuda]
+usage: build_external_store.py --encoder sccloc|caevl|caevl_vlad [--name NAME] [--weights CKPT]
+                               [--vlad-dir DIR] [--aspects squash,native@cover] [--batch 64]
+                               [--processed-dir DIR] [--device cuda] [--queries-only]
 
 Writes processed_data/stores/ext_<name>/ (rows aligned with tiles.npy, resumable) and
 processed_data/ext_queries/<name>/<aspect>.npz (frame_ids, desc) from queries/<aspect>/<frame_id>.npz previews.
+An aspect is a query-cache folder name (squash, pad, native, native@cover). Query previews are encoded with their
+preview_valid mask and query=True (CAEVL: query Canny settings); tiles with query=False.
 Evaluate with a config whose scorer is {"type": "ext", "name": "<name>"}.
 """
 from __future__ import annotations
@@ -38,13 +41,13 @@ def build_tiles(net, processed_dir: str, name: str, meta: dict, batch: int) -> N
         print(f"{store}: complete, skipped")
         return
     n = tiles_u8.shape[0]
-    probe = net.encode_u8(np.asarray(tiles_u8[:2]))
+    probe = net.encode_u8(np.asarray(tiles_u8[:2]), query=False)
     manifest = dict(meta, name=store, kind="ext", layer=None, dim=int(probe.shape[1]), grid=None, pca=None,
                     pool=None, vlad=None, l2=True, tiles_sha1=mi.get("tiles_sha1"), priors_sha1=mi.get("priors_sha1"))
     w = FeatureStore.create(processed_dir, store, (n, probe.shape[1]), manifest)
     t0, start = time.time(), w.rows_done
     for s in range(start, n, batch):
-        w.write(s, net.encode_u8(np.asarray(tiles_u8[s:s + batch])))
+        w.write(s, net.encode_u8(np.asarray(tiles_u8[s:s + batch]), query=False))
         if (s // batch) % 50 == 0:
             done = s + batch - start
             print(f"  tiles {min(s + batch, n)}/{n}  {done / max(time.time() - t0, 1e-9):.0f}/s", flush=True)
@@ -59,12 +62,15 @@ def build_queries(net, processed_dir: str, name: str, aspect: str, batch: int) -
     ids, desc = [], []
     for s in range(0, len(files), batch):
         chunk = files[s:s + batch]
-        previews = [np.load(p)["preview"] for p in chunk]
+        zs = [np.load(p) for p in chunk]
+        previews = [z["preview"] for z in zs]
+        valids = [z["preview_valid"].astype(bool) for z in zs]
         shapes = {pv.shape for pv in previews}
         if len(shapes) == 1:
-            desc.append(net.encode_u8(np.stack(previews)))
-        else:  # pad / native previews differ in size: one at a time (the encoder resizes to its input size)
-            desc.append(np.concatenate([net.encode_u8(pv[None]) for pv in previews]))
+            desc.append(net.encode_u8(np.stack(previews), valid=np.stack(valids), query=True))
+        else:  # pad / native previews differ in size: one at a time
+            desc.append(np.concatenate([net.encode_u8(pv[None], valid=v[None], query=True)
+                                        for pv, v in zip(previews, valids)]))
         ids += [os.path.splitext(os.path.basename(p))[0] for p in chunk]
     out = ext_query_path(processed_dir, name, aspect)
     os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -76,18 +82,21 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--encoder", required=True, choices=sorted(ENCODERS))
     ap.add_argument("--name", default=None, help="store / query-file name (default: the encoder name)")
-    ap.add_argument("--weights", default=None, help="fine-tuned state dict")
+    ap.add_argument("--weights", default=None, help="fine-tuned state dict / CAEVL checkpoint")
+    ap.add_argument("--vlad-dir", default=None, help="caevl_vlad: scripts/fit_caevl_vlad.py output folder")
+    ap.add_argument("--queries-only", action="store_true", help="skip the tile store")
     ap.add_argument("--aspects", default="squash")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--processed-dir", default=config.PROCESSED_DIR)
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args(argv)
     name = a.name or a.encoder
-    net = ENCODERS[a.encoder](weights=a.weights, device=a.device)
-    meta = {"encoder": a.encoder, "weights": a.weights}
+    net = ENCODERS[a.encoder](weights=a.weights, device=a.device, vlad_dir=a.vlad_dir)
+    meta = {"encoder": a.encoder, "weights": a.weights, "vlad_dir": a.vlad_dir}
     for aspect in a.aspects.split(","):
         build_queries(net, a.processed_dir, name, aspect, a.batch)
-    build_tiles(net, a.processed_dir, name, meta, a.batch)
+    if not a.queries_only:
+        build_tiles(net, a.processed_dir, name, meta, a.batch)
 
 
 if __name__ == "__main__":
