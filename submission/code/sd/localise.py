@@ -15,6 +15,7 @@ import numpy as np
 from . import centring, geo, settings
 from .mapsrc import MapSet, load_index
 from .models import XoFTRMatcher, make_encoder, seed_all, warmup
+from .rerank import make_reranker
 from .query import fnum, prepare
 
 
@@ -92,6 +93,7 @@ class Localiser:
                              f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
         self.encoder = make_encoder(device=device)
         self.matcher = XoFTRMatcher(device=device)
+        self.reranker = make_reranker(self.maps, device)
         warmup(self.encoder, self.matcher, log)
 
     # -- coarse ------------------------------------------------------------------
@@ -102,7 +104,8 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc):
+    def candidates(self, q, lat_sc, lon_sc, info=None):
+        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on."""
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
         lats, lons, toks = self.by_level[g]
         tile_m = settings.TILE_PX * g
@@ -114,9 +117,15 @@ class Localiser:
             return g, []
         qt = self.query_descriptor(q["preview"], q["preview_valid"])
         scores = toks[near] @ qt
-        picked = near[nms_topk(scores, e[near], n[near], tile_m, settings.TOP_K)]
+        pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
+        picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
-        return g, [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        if self.reranker is not None:
+            cands, rinfo = self.reranker(q, g, cands)
+            if info is not None:
+                info.update(rinfo)
+        return g, cands[:settings.TOP_K]
 
     # -- fine ---------------------------------------------------------------------
     def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
@@ -162,8 +171,9 @@ class Localiser:
         t0 = t0 or time.time()
         lat_sc, lon_sc = fnum(meta, "lat_sc"), fnum(meta, "lon_sc")
         q = prepare(meta, image_path)
-        g, cands = self.candidates(q, lat_sc, lon_sc)
-        info = {"level": g, "preview_gsd": round(q["preview_gsd"], 3), "n_cand": len(cands)}
+        info = {}
+        g, cands = self.candidates(q, lat_sc, lon_sc, info)
+        info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
         if not cands:
             return "no_match", lat_sc, lon_sc, 0.0, info
         # retrieval-only estimate: top tile centre (= footprint centre) moved back to the nadir
