@@ -79,14 +79,12 @@ def main():
         else:
             enc = make_encoder(kind, model_dir=model_dir or settings.DINOV3_DIR, dtype=dtype)
         mu_t = None
-        if name.endswith("+c"):  # centred as in serve: tiles minus their level mean, query minus the thermal mean
-            if kind != "dinov3":
-                raise SystemExit(f"{name}: centring needs the DINOv3 thermal mean, encoder is {kind}")
+        if name.endswith("+c"):  # centred as in serve: tiles minus their level mean, query minus the encoder's query mean
             means = centring.load_sat_means(pre, tiles, tokens)
             for g, mu in means.items():
                 sel = np.isclose(tiles[:, 0], g)
                 tokens[sel] = centring.unit(tokens[sel] - mu)
-            mu_t = centring.load_thermal_mean(settings.THERMAL_MEAN, tokens.shape[1])
+            mu_t = centring.load_thermal_mean(centring.query_mean_path(kind), tokens.shape[1], kind)
         ranks, franks = [], []
         for r, q, (flat, flon) in queries:
             g = min(levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))

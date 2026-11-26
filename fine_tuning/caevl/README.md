@@ -31,7 +31,9 @@ The encoder is a 33 M parameter CNN (1.4 GFLOPs per tile), about 100 times cheap
 `settings.RETRIEVAL_ENCODER = "caevl"` with `CAEVL_WEIGHTS` pointing at a stage-2 checkpoint.
 `code/preprocess` then writes CAEVL tile tokens and serve encodes queries with it.
 Serve refuses tokens built by another encoder.
-Centring (`CENTRE_DESCRIPTORS`) is DINOv3-only and must be off for CAEVL.
+Centring (`CENTRE_DESCRIPTORS`) works for CAEVL too: the query mean is `code/sd/caevl_query_mean.json`
+(`settings.CAEVL_QUERY_MEAN`, written by `submission/tools/query_mean.py --encoder caevl` from the tuning frames);
+`sd/centring.py` refuses a query mean computed with another encoder.
 
 ## Run (dev)
 

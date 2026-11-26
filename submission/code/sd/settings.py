@@ -49,6 +49,10 @@ TOP_K = 16
 # then L2-normalise. 440 held-out frames: right tile in the top 8 27.3 % -> 33.6 %, +220 points, no extra time.
 CENTRE_DESCRIPTORS = True
 THERMAL_MEAN = os.path.join(CODE_DIR, "sd", "thermal_mean.json")
+# CAEVL is centred the same way (fine_tuning/caevl sweep r2: test funnel R@16 0.625 -> 0.734) with its own query
+# mean; both encoders give 1024-d descriptors, so each mean file names its encoder and centring.load_thermal_mean
+# refuses a mismatch. Written by tools/query_mean.py from the tuning frames only.
+CAEVL_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "caevl_query_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
 
 # ---- query ---------------------------------------------------------------
