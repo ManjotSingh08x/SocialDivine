@@ -36,7 +36,7 @@ MAX_NATIVE_DECIMATION = 3            # coarser than this -> read the pyramid ins
 # Tile/query descriptor: "dinov3" (validated) | "caevl" (sd/caevl.py, Canny edges -> CNN, trained on the map's
 # tiles only: fine_tuning/caevl/) | "dinov3_canny" (DINOv3 on the same edge maps; ablation). preprocess/tokens.npy
 # must come from the same encoder: Localiser checks index.json.
-RETRIEVAL_ENCODER = "dinov3"
+RETRIEVAL_ENCODER = "caevl"               # xeon-optimize default; needs models/caevl/caevl.pt + sd/caevl_query_mean.json
 CAEVL_WEIGHTS = os.path.join(MODELS_DIR, "caevl", "caevl.pt")
 CAEVL_CANNY_TILE = (70, 200)         # paper's thresholds (uint8); the encoder is trained on these tile edges
 # query side, picked on the pokhran tuning split (180 frames) from a 14-point grid; LWIR edges are weaker and noisier:
