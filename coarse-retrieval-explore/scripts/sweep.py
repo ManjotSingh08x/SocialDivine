@@ -45,6 +45,13 @@ SPLIT = "tune"
 
 
 def set_path(cfg: dict, key: str, value) -> None:
+    if "+" in key:  # paired keys, e.g. "aspect+level_policy": ["native", "cover"]
+        keys = key.split("+")
+        if not isinstance(value, (list, tuple)) or len(value) != len(keys):
+            raise ValueError(f"{key}: expected {len(keys)} values, got {value!r}")
+        for k, v in zip(keys, value):
+            set_path(cfg, k, v)
+        return
     parts = key.split(".")
     d = cfg
     for p in parts[:-1]:
@@ -55,11 +62,17 @@ def set_path(cfg: dict, key: str, value) -> None:
 
 
 def short(v) -> str:
+    if isinstance(v, (list, tuple)):
+        return "@".join(short(x) for x in v)
     if isinstance(v, dict):
         if v.get("type") == "fuse":
-            return "fuse(" + "+".join(f"{p['type']}L{p.get('layer', '')}w{p.get('weight', 1)}" for p in v["parts"]) + ")"
-        return f"{v.get('type')}L{v.get('layer', '')}" + ("c" if v.get("centre") else "")
+            return "fuse(" + "+".join(f"{_part(p)}w{p.get('weight', 1)}" for p in v["parts"]) + ")"
+        return _part(v) + ("c" if v.get("centre") else "")
     return str(v)
+
+
+def _part(p: dict) -> str:
+    return p["name"] if p.get("type") == "ext" else f"{p.get('type')}L{p.get('layer', '')}"
 
 
 def variants(spec: dict):
@@ -68,7 +81,7 @@ def variants(spec: dict):
         cfg = copy.deepcopy(spec["base"])
         for k, v in zip(keys, combo):
             set_path(cfg, k, v)
-        vid = "__".join(f"{k.split('.')[-1]}={short(v)}" for k, v in zip(keys, combo)) or "base"
+        vid = "__".join(f"{k.split('.')[-1].split('+')[0]}={short(v)}" for k, v in zip(keys, combo)) or "base"
         cfg["id"] = f"{spec['name']}:{vid}"
         yield vid, dict(zip(keys, combo)), _validate(_with_defaults(cfg), vid)
 
@@ -97,7 +110,7 @@ def configure(retriever, cfg: dict, processed_dir: str, device: str, cache: dict
 
 def row_stats(rows: list) -> dict:
     fh = np.array([r["first_hit_rank"] if r["first_hit_rank"] is not None else config.EVAL_MAX_K + 1 for r in rows])
-    out = {f"hit@{k}": float(np.mean(fh <= k)) for k in (1, 2, 4, 8, 16, 32)}
+    out = {f"hit@{k}": float(np.mean(fh <= k)) for k in (1, 2, 4, 8, 16, 32, 64, 128)}
     g = np.array([r["best_hit_global_rank"] if r["best_hit_global_rank"] is not None else 10 ** 9 for r in rows])
     out.update({f"sr@{n}": float(np.mean(g <= n)) for n in (50, 100, 200)})
     out["median_calls"] = float(np.median(fh))

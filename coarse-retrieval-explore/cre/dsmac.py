@@ -123,16 +123,31 @@ def template(preview_u8: np.ndarray, preview_valid: np.ndarray, level: float, gs
     return T, Vt
 
 
+def render_disc(maps, preview_u8, preview_valid, level, lat_sc, lon_sc, centre_off_e, centre_off_n, min_gsd=1.6):
+    """CPU part of one frame: the map square around the prior covering the search disc at gsd_c. Returns
+    (img, valid). Separate from correlate_disc so the next frame can be rendered while the GPU correlates."""
+    gsd_c = max(float(level), float(min_gsd))
+    T, _ = template(preview_u8, preview_valid, level, gsd_c)
+    th, tw = T.shape
+    tile_m = config.TILE_PX * float(level)
+    R = config.SEARCH_RADIUS_M + config.SEARCH_MARGIN_M + math.hypot(centre_off_e, centre_off_n) + tile_m / 2
+    S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
+    return maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+
+
 def correlate_disc(maps, preview_u8, preview_valid, level, lat_sc, lon_sc, centre_off_e, centre_off_n,
-                   variants=("orient",), min_gsd=1.6, device="cuda") -> DiscScores:
-    """One frame: render + correlate. GPU OOM falls back to the CPU per variant."""
+                   variants=("orient",), min_gsd=1.6, device="cuda", rendered=None) -> DiscScores:
+    """One frame: render (unless `rendered` = render_disc(...) of the same arguments) + correlate. GPU OOM falls
+    back to the CPU per variant."""
     gsd_c = max(float(level), float(min_gsd))
     T, Vt = template(preview_u8, preview_valid, level, gsd_c)
     th, tw = T.shape
     tile_m = config.TILE_PX * float(level)
     R = config.SEARCH_RADIUS_M + config.SEARCH_MARGIN_M + math.hypot(centre_off_e, centre_off_n) + tile_m / 2
     S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
-    img, val = maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+    img, val = rendered if rendered is not None else maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+    if img.shape != (S_px, S_px):
+        raise ValueError(f"rendered map {img.shape} != {(S_px, S_px)}")
 
     def run(v, d):
         I = torch.from_numpy(np.ascontiguousarray(img, np.float32)).to(d)

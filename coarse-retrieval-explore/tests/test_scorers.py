@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import torch
 
-from cre.scorers import ClsScorer, GemScorer, VladScorer, SCORER_TYPES, raw_vlad, spherical_kmeans
+from cre.scorers import ClsScorer, ExtScorer, GemScorer, VladScorer, SCORER_TYPES, raw_vlad, spherical_kmeans
 
 
 def _unit(x):
@@ -193,5 +193,5 @@ def test_vlad_scorer_raw_vlad_without_projection(tmp_path):
 
 
 def test_registry_and_exports():
-    assert SCORER_TYPES == {"cls": ClsScorer, "gem": GemScorer, "vlad": VladScorer}
+    assert SCORER_TYPES == {"cls": ClsScorer, "gem": GemScorer, "vlad": VladScorer, "ext": ExtScorer}
     assert ClsScorer.type_name == "cls" and GemScorer.type_name == "gem" and VladScorer.type_name == "vlad"

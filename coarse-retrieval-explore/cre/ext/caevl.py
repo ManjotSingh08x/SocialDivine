@@ -69,6 +69,18 @@ def to_canvas(img: np.ndarray, valid: np.ndarray, size: int = SIZE):
     return out, ov
 
 
+_POOL = None
+
+
+def _pool():
+    """Shared thread pool for edge extraction (CAEVL_THREADS, default min(16, cpu count))."""
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL = ThreadPoolExecutor(int(os.environ.get("CAEVL_THREADS", min(16, os.cpu_count() or 4))))
+    return _POOL
+
+
 class Encoder(nn.Module):
     """5 x (3x3 conv stride 2 + BatchNorm + LeakyReLU), flatten, linear to `latent` (paper section 3.1)."""
 
@@ -118,14 +130,19 @@ class CaevlNet:
     def edge_batch(self, images_u8: np.ndarray, valid: Optional[np.ndarray], query: bool) -> torch.Tensor:
         thr = CANNY_QUERY if query else CANNY_TILE
         blur = QUERY_BLUR if query else 0.0
-        out = []
-        for i, im in enumerate(images_u8):
+
+        def one(i):
+            im = images_u8[i]
             v = valid[i] if valid is not None else (None if query else tile_valid(im))
             if v is not None:
                 im, v = to_canvas(im, v)
             elif im.shape != (SIZE, SIZE):
                 im, v = to_canvas(im, np.ones(im.shape, bool))
-            out.append(edges(im, v, thr, blur))
+            return edges(im, v, thr, blur)
+
+        # OpenCV releases the GIL: threads keep the GPU fed (the CNN is far cheaper than the edges on one core)
+        out = list(_pool().map(one, range(len(images_u8)))) if len(images_u8) > 4 else \
+            [one(i) for i in range(len(images_u8))]
         return torch.from_numpy(np.stack(out))[:, None].to(self.device)
 
     @torch.inference_mode()

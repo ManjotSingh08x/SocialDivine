@@ -14,6 +14,12 @@
 #   dsmac   DSMAC rerank / interleave variants chosen on tune for every frozen config and the baselines
 #   test    every frozen config (and its DSMAC variant) scored once on test
 #   report  RESULTS_caevl.md
+#   materialise   copy the tune / test frames into processed_data/devset/{tune180,test320} (md5-checked)
+#   fs_match_tune CFOG / RIFT matching of the c2 / c0 pools on tune (fusion_sweep/match.py; HC_WORKERS, default 20)
+#   fs_select     variants scored on tune only, best per ablation row frozen (fusion_sweep/frozen/*.json)
+#   fs_match_test the same matching on test (skipped when its match.done marker exists)
+#   fs_test       frozen rows applied to test (fusion_sweep/results/test/*.csv)
+#   fs_report     fusion_sweep/results/RESULTS_fusion_sweep.md
 #
 # Environment: CRE_PROCESSED, CRE_SAT, CRE_DRONE, CRE_REPORTS (see cre/config.py); CAEVL_DIR (default
 # <repo>/weights/caevl); CRE_DINO_DIR (default submission/models/dinov3, else refdata/jetson_models/dinov3);
@@ -53,7 +59,7 @@ for f in caevl_all_scenes_vicregl.pt caevl_heldout_vicregl.pt; do
   [ -f "$CAEVL_DIR/$f" ] || { echo "missing $CAEVL_DIR/$f (set CAEVL_DIR)" >&2; exit 1; }
 done
 
-STEPS=${*:-devset tiles dino caevl sweep freeze dsmac test report}
+STEPS=${*:-devset tiles dino caevl sweep freeze dsmac test report materialise fs_match_tune fs_select fs_match_test fs_test fs_report}
 for s in $STEPS; do
   echo "$(date '+%F %T') ===== $s"
   case $s in
@@ -78,20 +84,28 @@ for s in $STEPS; do
       "$PY" scripts/caevl_specs.py --print-stores | while read -r name enc wf layer clusters; do
         if [ "$enc" = caevl ]; then
           step "ext_$name" "$PY" scripts/build_external_store.py --encoder caevl --name "$name" \
-               --weights "$CAEVL_DIR/$wf" --aspects squash,native@cover --device "$DEVICE"
+               --weights "$CAEVL_DIR/$wf" --aspects squash,native@cover --device "$DEVICE" --batch 256
         else
           step "fit_$name" "$PY" scripts/fit_caevl_vlad.py --weights "$CAEVL_DIR/$wf" --layer "$layer" \
-               --clusters "$clusters" --device "$DEVICE"
+               --clusters "$clusters" --device "$DEVICE" --batch 256
           vdir=$(tail -1 "$LOGS/fit_$name.log")
           step "ext_$name" "$PY" scripts/build_external_store.py --encoder caevl_vlad --name "$name" \
-               --weights "$CAEVL_DIR/$wf" --vlad-dir "$vdir" --aspects squash,native@cover --device "$DEVICE"
+               --weights "$CAEVL_DIR/$wf" --vlad-dir "$vdir" --aspects squash,native@cover --device "$DEVICE" --batch 256
         fi
       done ;;
     sweep)
       "$PY" scripts/caevl_specs.py
+      # families are independent: SWEEP_JOBS (default 5) at a time; tune-split timings are not reported
+      pids=()
       for f in "${FAMILIES[@]}"; do
-        [ -f "$RD/tune/sweeps/$f/results.csv" ] && echo "sweep $f done" || \
-          step "sweep_$f" "$PY" scripts/sweep.py "configs/sweeps/caevl/$f.json" --device "$DEVICE"
+        if [ -f "$RD/tune/sweeps/$f/results.csv" ]; then echo "sweep $f done"; continue; fi
+        step "sweep_$f" "$PY" scripts/sweep.py "configs/sweeps/caevl/$f.json" --device "$DEVICE" &
+        pids+=($!)
+        while [ "$(jobs -rp | wc -l)" -ge "${SWEEP_JOBS:-5}" ]; do wait -n || true; done
+      done
+      wait
+      for f in "${FAMILIES[@]}"; do
+        [ -f "$RD/tune/sweeps/$f/results.csv" ] || { echo "sweep $f failed (see $LOGS/sweep_$f.log)" >&2; exit 1; }
       done ;;
     freeze)
       step freeze "$PY" scripts/freeze_sweep.py "${FAMILIES[@]}"
@@ -110,6 +124,24 @@ for s in $STEPS; do
     report)
       step report "$PY" scripts/caevl_report.py --caevl-dir "$CAEVL_DIR"
       cat RESULTS_caevl.md ;;
+    materialise)
+      step materialise "$PY" scripts/make_devset.py --materialise ;;
+    fs_match_tune|fs_match_test)
+      split=${s#fs_match_}
+      if [ -f "fusion_sweep/results/$split/logs/match.done" ]; then
+        echo "fusion_sweep match ($split) done"
+      else
+        step "fs_match_$split" "$PY" fusion_sweep/match.py --split "$split" --backend gpu --workers "${HC_WORKERS:-20}"
+      fi ;;
+    fs_select)
+      step fs_select "$PY" fusion_sweep/ensemble.py --split tune --select
+      tail -3 "$LOGS/fs_select.log" ;;
+    fs_test)
+      step fs_test "$PY" fusion_sweep/ensemble.py --split test --frozen
+      tail -3 "$LOGS/fs_test.log" ;;
+    fs_report)
+      step fs_report "$PY" fusion_sweep/report.py
+      cat fusion_sweep/results/RESULTS_fusion_sweep.md ;;
     *) echo "unknown step $s" >&2; exit 2 ;;
   esac
 done
