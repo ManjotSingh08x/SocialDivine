@@ -1,0 +1,147 @@
+{
+ "name": "c4_all",
+ "base": {
+  "reranker": null,
+  "shortlist_n": 100,
+  "shortlist_nms": false,
+  "fuse_alpha": 1.0,
+  "top_k": 16,
+  "nms_tiles": 0.5,
+  "aspect": "squash",
+  "level_policy": "nearest",
+  "scorer": {
+   "type": "fuse",
+   "parts": [
+    {
+     "type": "ext",
+     "name": "caevl_all",
+     "centre": true,
+     "weight": 0.5
+    },
+    {
+     "type": "cls",
+     "layer": 24,
+     "centre": true,
+     "weight": 0.25
+    },
+    {
+     "type": "vlad",
+     "layer": 20,
+     "clusters": 32,
+     "centre": true,
+     "weight": 0.25
+    }
+   ]
+  }
+ },
+ "grid": {
+  "scorer": [
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "ext",
+      "name": "caevl_all",
+      "centre": true,
+      "weight": 0.5
+     },
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.25
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "centre": true,
+      "weight": 0.25
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "ext",
+      "name": "caevl_all",
+      "centre": true,
+      "weight": 0.34
+     },
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.33
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "centre": true,
+      "weight": 0.33
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "ext",
+      "name": "caevl_all",
+      "centre": true,
+      "weight": 0.6
+     },
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.2
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "centre": true,
+      "weight": 0.2
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "ext",
+      "name": "caevl_all",
+      "centre": true,
+      "weight": 0.25
+     },
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.375
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "centre": true,
+      "weight": 0.375
+     }
+    ]
+   }
+  ],
+  "aspect+level_policy": [
+   [
+    "squash",
+    "nearest"
+   ],
+   [
+    "native",
+    "cover"
+   ]
+  ]
+ }
+}
