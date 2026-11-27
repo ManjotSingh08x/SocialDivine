@@ -208,8 +208,9 @@ class HandcraftedReranker:
         pq = dq = None
         if use_rift:
             pq, dq = hc.rift_from_pc(qimg, qv, *self._pc(qimg[None], qv[None])[0], P["rift_orients"], P["rift_patch"])
-        # rendering is serial: rasterio dataset handles are not thread-safe
-        tiles = [self._tile(lat, lon, g) for lat, lon, _ in cands]
+        # rendered batch by batch, just before the batch is scored, so tiles the budget never reaches cost nothing;
+        # rendering stays on this thread: rasterio dataset handles are not thread-safe
+        tiles = [None] * n
         B = max(1, int(settings.RERANK_BATCH))
         feats, rift = [None] * n, np.full(n, math.nan)
 
@@ -231,6 +232,8 @@ class HandcraftedReranker:
             if stop():
                 break
             idx = list(range(b, min(b + B, n)))
+            for i in idx:
+                tiles[i] = self._tile(cands[i][0], cands[i][1], g)
             pcs = self._pc(np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])) \
                 if use_rift else [None] * len(idx)
             futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
