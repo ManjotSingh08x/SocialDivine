@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from . import centring, geo, settings
+from .dsmac import interleave, make_dsmac
 from .mapsrc import MapSet, load_index
 from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
 from .rerank import make_reranker
@@ -98,6 +99,7 @@ class Localiser:
         else:
             self.matcher = MinimaMatcher(settings.MATCHER, device)
         self.reranker = make_reranker(self.maps, device)
+        self.dsmac = make_dsmac(self.maps, device)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
         if settings.MATCHER2:
@@ -113,7 +115,9 @@ class Localiser:
         return qt[0]
 
     def candidates(self, q, lat_sc, lon_sc, info=None):
-        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on."""
+        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on.
+        With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
+        that of its nearest indexed tile)."""
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
         lats, lons, toks = self.by_level[g]
         tile_m = settings.TILE_PX * g
@@ -129,6 +133,20 @@ class Localiser:
         picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        if self.dsmac is not None:
+            t = time.time()
+            pk, dinfo = self.dsmac(q, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE)
+            if pk:
+                pe, pn = geo.approx_offsets_m(np.array([p[0] for p in pk]), np.array([p[1] for p in pk]),
+                                              lat_sc, lon_sc)
+                en, nn = e[near], n[near]
+                nearest = [int(np.argmin((en - a) ** 2 + (nn - b) ** 2)) for a, b in zip(pe, pn)]
+                pk = [(la, lo, float(scores[j])) for (la, lo, _), j in zip(pk, nearest)]
+            cands, src = interleave(cands, pk, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
+            cands = cands[:pool]
+            if info is not None:
+                info.update(dinfo, dsmac_s=round(time.time() - t, 3),
+                            dsmac_in_pool=sum(s == "d" for s in src[:pool]))
         if self.reranker is not None:
             cands, rinfo = self.reranker(q, g, cands)
             if info is not None:

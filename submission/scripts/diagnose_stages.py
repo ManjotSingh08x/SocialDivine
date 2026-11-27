@@ -216,7 +216,7 @@ def main():
                    points=points(f_err, sig) if status == "match" else 0,
                    points_if_answered=points(f_err, sig), conf=round(conf or 0, 3),
                    serve_seconds=round(time.time() - t1, 2), tried=len(info.get("tried", [])),
-                   rerank_s=info.get("rerank_s"), by=info.get("by", settings.MATCHER if status == "match" else ""))
+                   rerank_s=info.get("rerank_s"), dsmac_s=info.get("dsmac_s"), by=info.get("by", settings.MATCHER if status == "match" else ""))
         recs.append(rec)
 
         if i < a.viz:
