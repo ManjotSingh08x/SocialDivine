@@ -85,7 +85,9 @@ RERANK_WEIGHTS = (1.0, 1.0, 1.0)
 # scored, the two pools tied: R@32 0.92 vs 0.91.) Costs 1.1 s median / 7.4 s p90 per frame on the Orin. sd/dsmac.py
 # gives the same peaks as cre/dsmac.py on 16 real frames (100-2000 m), scores within 1e-6.
 DSMAC_INTERLEAVE = 16
-DSMAC_MIN_GSD = 1.6                  # correlate at max(level, this) m/px
+DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chosen on tune100 (36 frames below 4.5 m/px): R@1/4/16/32
+                                     # 0.667/0.806/0.889/0.917 vs 0.639/0.778/0.889/0.917 at 1.6, DSMAC 3.7 vs 8.1 s median (kratos);
+                                     # test400 (145 frames): 0.683/0.821/0.890/0.910 vs 0.676/0.800/0.883/0.910, 3.5 vs 8.4 s
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
