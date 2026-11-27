@@ -11,6 +11,17 @@ MODELS_DIR = os.environ.get("SD_MODELS", "/data/models")
 PREPROCESS_DIR = os.environ.get("SD_PREPROCESS", "/data/preprocess")
 IMAGES_DIR = os.environ.get("SD_IMAGES", "/data/dataset/images")
 CODE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Fine matcher. xoftr: sd/models.XoFTRMatcher (mid-term). Else MINIMA (CVPR 2025, Apache-2.0, code/MINIMA/):
+# minima_xoftr | loftr | roma | sp_lg, weights in models/minima/ (roma also needs DINOv2 ViT-L/14 there, sp_lg SuperPoint).
+MATCHER = os.environ.get("SD_MATCHER", "xoftr")
+# Optional second matcher run per candidate before MATCHER ("" = off). sp_lg finds a different set of frames than the
+# fine-tuned XoFTR (440 held-out frames: 50 frames XoFTR misses), so each candidate goes through MATCHER2 first (fast),
+# and through MATCHER only when MATCHER2 did not accept it. MIN_INLIERS2: its own threshold (different inlier scale).
+MATCHER2 = os.environ.get("SD_MATCHER2", "sp_lg")  # 440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s
+SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
+MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
+MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
+MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
 DINOV3_DIR = os.path.join(MODELS_DIR, "dinov3")
 XOFTR_CKPT = os.path.join(MODELS_DIR, "xoftr", "weights_xoftr_640.ckpt")
@@ -22,23 +33,48 @@ PYRAMID_FACTORS = (4, 8, 16, 32, 64)  # decimated uint8 copies of the map kept i
 MAX_NATIVE_DECIMATION = 3            # coarser than this -> read the pyramid instead of the GeoTIFF
 
 # ---- coarse retrieval (DINOv3 CLS on 256 x 256 tiles) -------------------
+# Tile/query descriptor: "dinov3" (validated) | "caevl" (sd/caevl.py, Canny edges -> CNN, trained on the map's
+# tiles only: fine_tuning/caevl/) | "dinov3_canny" (DINOv3 on the same edge maps; ablation). preprocess/tokens.npy
+# must come from the same encoder: Localiser checks index.json.
+RETRIEVAL_ENCODER = "caevl"               # xeon-optimize default; needs models/caevl/caevl.pt + sd/caevl_query_mean.json
+CAEVL_WEIGHTS = os.path.join(MODELS_DIR, "caevl", "caevl.pt")
+CAEVL_CANNY_TILE = (70, 200)         # paper's thresholds (uint8); the encoder is trained on these tile edges
+# query side, picked on the pokhran tuning split (180 frames) from a 14-point grid; LWIR edges are weaker and noisier:
+# test split R@16 0.397 vs 0.331 for (70, 200) without blur, sign test p = 0.0016
+CAEVL_CANNY_QUERY = (30, 90)
+CAEVL_QUERY_BLUR = 1.0               # Gaussian sigma (px) before the query's Canny; 0 = off
 TILE_PX = 256
 TILE_STRIDE_FRACTION = 0.5           # stride = 0.5 * tile ground size (50 % overlap)
 # Tile GSD levels in m/px, sqrt(2) apart. Query previews are ~1.4-1.6x the camera GSD (AGL / fx):
 # dev altitudes 100-350 m (fx 200) give 0.7-2.6 m/px; the coarse levels cover high-altitude frames.
 TILE_GSD_LEVELS = (0.57, 0.8, 1.13, 1.6, 2.26, 3.2, 4.5, 6.4, 9.0, 12.8, 18.0)
 TILE_MIN_VALID = 0.6                 # drop tiles with less valid map than this
+TILE_BBOX = None                     # (west, south, east, north) WGS84: tile only inside it. Dev runs only (None = whole map)
 EMBED_BATCH = 32
 SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of (lat_sc, lon_sc)
 SEARCH_MARGIN_M = 500.0
 # Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:
 # 868 -> 1020 points from K = 8 to 16, 0 wrong; worst image 23.6 s. Fits the 24 s deadline only with fp16 XoFTR.
-TOP_K = 16
+TOP_K = 16                           # final-improve used 32 with a 27 s deadline (440 held-out: 1722 -> 1902 points);
+                                     # re-tune with the rerank on (it spends part of the budget, changes the order)
 # Centred descriptors (sd/centring.py): query - thermal mean of the 60 tuning frames, tile - its level's mean,
 # then L2-normalise. 440 held-out frames: right tile in the top 8 27.3 % -> 33.6 %, +220 points, no extra time.
 CENTRE_DESCRIPTORS = True
 THERMAL_MEAN = os.path.join(CODE_DIR, "sd", "thermal_mean.json")
+# CAEVL is centred the same way (fine_tuning/caevl sweep r2: test funnel R@16 0.625 -> 0.734) with its own query
+# mean; both encoders give 1024-d descriptors, so each mean file names its encoder and centring.load_thermal_mean
+# refuses a mismatch. Written by tools/query_mean.py from the tuning frames only.
+CAEVL_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "caevl_query_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
+# Handcrafted rerank of the coarse pool (sd/rerank.py): retrieval keeps its top RERANK_N after NMS, CFOG + RIFT
+# reorder them by z(cosine, CFOG peak, RIFT inliers), the first TOP_K go to fine matching. fine_tuning/caevl README,
+# CAEVL + centring, top 128, 320 test frames: funnel R@16 0.734 -> 0.888 (numpy on CPU; not yet timed on the Orin).
+RERANK = "handcrafted"               # "none" | "handcrafted"
+RERANK_N = 128
+RERANK_SIGNALS = ("cos", "cfog", "rift")
+RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
+RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
+RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
 
 # ---- query ---------------------------------------------------------------
 QUERY_PERCENTILES = (2.0, 98.0)
@@ -85,15 +121,16 @@ RANSAC_PX = 3.0
 VALID_MARGIN_PX = 3
 
 # ---- acceptance (a wrong answer costs -20, no_match costs 0) ------------
-MIN_INLIERS = 40                     # 60-frame ablation (prior moved <= 5 km): best score, no wrong answers;
-                                     # kept at 40 for the freeze (lower T, about 26, deferred: ~1 wrong answer)
+MIN_INLIERS = 30                     # 440 held-out frames on the Orin (prior moved <= 5 km, 4-4_table_9 replay):
+                                     # T 40 -> 30: 1200 -> 1354 points, 0 wrong; the first wrong answer is at T 24,
+                                     # (the 60-frame ablation had one near 26), so 30 keeps a margin
 MIN_INLIER_RATIO = 0.0               # off: with 1.5x upsampling correct fits have low ratios (ablation: 0.25 dropped 9 good answers)
 SCALE_RANGE = (0.7, 1.4)             # same GSD on both sides -> homography scale ~ 1
 MAX_ROTATION_DEG = 30.0              # yaw from metadata -> both images north-up
 STRONG_INLIERS = 120                 # stop trying candidates after a match this good
 
 # ---- time budget -----------------------------------------------------------
-DEADLINE_S = 24.0                    # SPEC limit is 30 s from the row; keep headroom
+DEADLINE_S = 24.0                    # SPEC limit 30 s from the row; final-improve used 27 s (440 held-out max 26.8 s)
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness

@@ -14,7 +14,8 @@ import numpy as np
 
 from . import centring, geo, settings
 from .mapsrc import MapSet, load_index
-from .models import DinoEncoder, XoFTRMatcher, seed_all, warmup
+from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
+from .rerank import make_reranker
 from .query import fnum, prepare
 
 
@@ -47,6 +48,18 @@ def homography(p0, p1):
     return H / H[2, 2], m.ravel().astype(bool)
 
 
+def nms_topk(scores, e, n, tile_m, k):
+    """Indices into scores of the top k by score, greedily skipping any closer than NMS_RADIUS_TILES tiles
+    (e, n in metres) to one already picked: the coarse funnel that feeds fine matching."""
+    picked, r2 = [], (settings.NMS_RADIUS_TILES * tile_m) ** 2
+    for i in np.argsort(-scores):
+        if all((e[i] - e[j]) ** 2 + (n[i] - n[j]) ** 2 > r2 for j in picked):
+            picked.append(int(i))
+            if len(picked) >= k:
+                break
+    return np.array(picked, dtype=np.int64)
+
+
 class Localiser:
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
@@ -62,7 +75,8 @@ class Localiser:
         # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
         self.thermal_mean, sat_means = None, None
         if settings.CENTRE_DESCRIPTORS:
-            self.thermal_mean = centring.load_thermal_mean(settings.THERMAL_MEAN, tokens.shape[1])
+            self.thermal_mean = centring.load_thermal_mean(centring.query_mean_path(), tokens.shape[1],
+                                                           settings.RETRIEVAL_ENCODER)
             sat_means = centring.load_sat_means(pre, tiles, tokens, log)
         self.by_level = {}  # level -> (lats, lons, tokens as ranked: float32, L2-normalised, centred if enabled)
         for g in self.levels:
@@ -73,19 +87,33 @@ class Localiser:
             self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks)
         log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
             f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
-        self.encoder = DinoEncoder(device=device)
-        self.matcher = XoFTRMatcher(device=device)
+        built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
+        if built_with != settings.RETRIEVAL_ENCODER:
+            raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
+                             f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
+        self.encoder = make_encoder(device=device)
+        if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
+            ck = None if settings.MATCHER == "xoftr" else os.path.join(settings.MINIMA_WEIGHTS, "minima_xoftr.ckpt")
+            self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
+        else:
+            self.matcher = MinimaMatcher(settings.MATCHER, device)
+        self.reranker = make_reranker(self.maps, device)
         warmup(self.encoder, self.matcher, log)
+        self.matcher2 = None
+        if settings.MATCHER2:
+            self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
+            warmup(self.encoder, self.matcher2, log)
 
     # -- coarse ------------------------------------------------------------------
-    def query_descriptor(self, preview):
-        """The query's retrieval descriptor (D,): DINOv3 CLS, centred on the thermal mean if enabled."""
-        qt = self.encoder(preview)
+    def query_descriptor(self, preview, valid=None):
+        """The query's retrieval descriptor (D,): encoder output, centred on the thermal mean if enabled."""
+        qt = self.encoder(preview, valid, query=True)
         if self.thermal_mean is not None:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc):
+    def candidates(self, q, lat_sc, lon_sc, info=None):
+        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on."""
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
         lats, lons, toks = self.by_level[g]
         tile_m = settings.TILE_PX * g
@@ -95,27 +123,34 @@ class Localiser:
         near = np.flatnonzero(e * e + n * n <= radius * radius)
         if near.size == 0:
             return g, []
-        qt = self.query_descriptor(q["preview"])
+        qt = self.query_descriptor(q["preview"], q["preview_valid"])
         scores = toks[near] @ qt
-        order = near[np.argsort(-scores)]
-        picked, nms = [], settings.NMS_RADIUS_TILES * tile_m
-        for i in order:
-            if all((e[i] - e[j]) ** 2 + (n[i] - n[j]) ** 2 > nms * nms for j in picked):
-                picked.append(i)
-                if len(picked) >= settings.TOP_K:
-                    break
+        pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
+        picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
-        return g, [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        if self.reranker is not None:
+            cands, rinfo = self.reranker(q, g, cands)
+            if info is not None:
+                info.update(rinfo)
+        return g, cands[:settings.TOP_K]
 
     # -- fine ---------------------------------------------------------------------
     def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
         if smask.mean() < 0.2:
-            return None
+            return None, None
+        r2 = None
+        if self.matcher2 is not None:  # cascade: the second matcher first; an accept there skips MATCHER
+            p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
+            r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
+                                       min_inliers=settings.MIN_INLIERS2)
+            if r2["ok"]:
+                return None, r2
         p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
-        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc)
+        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
 
-    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
+    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, min_inliers=None):
         """Filtering, homography, UAV position and acceptance checks for one candidate's matches."""
         keep = valid_points(p0, qmask, settings.VALID_MARGIN_PX) & valid_points(p1, smask, settings.VALID_MARGIN_PX)
         p0, p1 = p0[keep], p1[keep]
@@ -136,7 +171,7 @@ class Localiser:
         dist_sc = float(geo.haversine_m(lat, lon, lat_sc, lon_sc))
         ratio = res["inliers"] / max(1, res["matches"])
         res.update(lat=float(lat), lon=float(lon), scale=scale, rot=rot, ratio=ratio, dist_sc=dist_sc)
-        checks = {"inliers": res["inliers"] >= settings.MIN_INLIERS,
+        checks = {"inliers": res["inliers"] >= (settings.MIN_INLIERS if min_inliers is None else min_inliers),
                   "ratio": ratio >= settings.MIN_INLIER_RATIO,
                   "scale": settings.SCALE_RANGE[0] <= scale <= settings.SCALE_RANGE[1],
                   "rot": abs(rot) <= settings.MAX_ROTATION_DEG,
@@ -151,8 +186,9 @@ class Localiser:
         t0 = t0 or time.time()
         lat_sc, lon_sc = fnum(meta, "lat_sc"), fnum(meta, "lon_sc")
         q = prepare(meta, image_path)
-        g, cands = self.candidates(q, lat_sc, lon_sc)
-        info = {"level": g, "preview_gsd": round(q["preview_gsd"], 3), "n_cand": len(cands)}
+        info = {}
+        g, cands = self.candidates(q, lat_sc, lon_sc, info)
+        info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
         if not cands:
             return "no_match", lat_sc, lon_sc, 0.0, info
         # retrieval-only estimate: top tile centre (= footprint centre) moved back to the nadir
@@ -174,7 +210,7 @@ class Localiser:
         qmask = cv2.resize(q["valid"].astype(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST) > 0
         sx, sy = rw / wo, rh / ho
         quav = ((qi["uav_px"][0] + 0.5) * sx - 0.5, (qi["uav_px"][1] + 0.5) * sy - 0.5)
-        best, slowest, tried = None, 0.0, []
+        best, slowest, tried, tried2, best2 = None, 0.0, [], [], None
 
         def record(k, score, r):
             nonlocal best
@@ -194,8 +230,14 @@ class Localiser:
                 t = time.time()
                 # crop centred on the candidate footprint centre; quav is relative to the query image,
                 # whose centre is the footprint centre (extent symmetric about it)
-                r = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
                 slowest = max(slowest, time.time() - t)
+                if r2 is not None:
+                    tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
+                                   round(r2.get("rot", 0.0), 1), r2.get("fail", ["nofit"]), r2.get("lat"), r2.get("lon")))
+                    if r2["ok"]:
+                        best2 = dict(r2, rank=k, score=round(score, 4))
+                        break
                 if r is None:
                     continue
                 if record(k, score, r):
@@ -222,6 +264,11 @@ class Localiser:
                 if strong:
                     break
             info["batch"] = B
+        if self.matcher2 is not None:
+            info["tried2"] = tried2  # second matcher, same tuple layout
+            if best2 is not None and not (best and best["ok"]):  # XoFTR accept wins; else the MATCHER2 accept
+                best = best2
+                info["by"] = settings.MATCHER2
         info["best"] = best
         info["tried"] = tried  # (rank, inliers, ratio, scale, rot, failed checks, lat, lon): ablations offline
         conf = min(1.0, best["inliers"] / settings.STRONG_INLIERS) if best else 0.0

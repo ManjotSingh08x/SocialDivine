@@ -173,13 +173,24 @@ def main():
     parser.add_argument("--crop", type=int, nargs=2, default=[200, 160], metavar=("W", "H"),
                         help="Central crop of the undistorted frame (edges are vignetted / black after undistort).")
     parser.add_argument("--no-undistort", action="store_true")
+    parser.add_argument("--target-gsd", type=float, default=None, metavar="M_PER_PX",
+                        help="Resample both IR crop and EO patch to this GSD, keeping each frame's ground footprint "
+                             "(crop x native GSD). The encoder input size (--size) is unchanged, so this only "
+                             "changes the resolution of the content. Default: native GSD (height / fx).")
     parser.add_argument("--size", type=int, nargs=2, default=[256, 320], metavar=("H", "W"),
                         help="Encoder input size; multiples of the model's patch size (16 DINOv3, 14 DINOv2), "
                              "ideally the same aspect ratio as --crop.")
     parser.add_argument("--percentiles", type=float, nargs=2, default=[2, 98])
-    parser.add_argument("--model", default="artifacts/dinov3/model-sat",
-                        help="Local dir or HF id, e.g. facebook/dinov3-vitl16-pretrain-sat493m")
+    parser.add_argument("--model", default=None,
+                        help="Local dir or HF id, e.g. facebook/dinov3-vitl16-pretrain-sat493m. "
+                             "Default artifacts/dinov3/model-sat, or with --finetuned the checkpoint's model_id.")
     parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument("--finetuned", type=Path, default=None,
+                        help="Fine-tuned two-tower checkpoint (artifacts/best.pt). IR goes through the thermal tower, "
+                             "EO through the rgb tower; --model is then the local base model folder or HF id "
+                             "(default: model_id in the checkpoint config).")
+    parser.add_argument("--ft-act", default="gelu", choices=["gelu", "relu", "silu"],
+                        help="Activation between the two head layers (not stored in the checkpoint).")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     parser.add_argument("--batch-size", type=int, default=8)
@@ -187,6 +198,8 @@ def main():
                         help="Ground distances (m) for success@K: a retrieved EO patch this close counts as correct.")
     parser.add_argument("--output", type=Path, default=Path("artifacts/dinov3/ir-eo-similarity"))
     args = parser.parse_args()
+    if args.model is None and not args.finetuned:
+        args.model = "artifacts/dinov3/model-sat"
     if args.use_match_offset and args.height_source != "match":
         parser.error("--use-match-offset requires --height-source match.")
 
@@ -208,10 +221,19 @@ def main():
         gsd = h_m / row.cam_fx
         rot = (row.yaw - 180 + rot_offset) % 360
         E, N = sat.to_utm.transform(row.lon_gtruth, row.lat_gtruth)
-        eo, valid = sat.patch(E, N, gsd, rot, crop, (offset[0] / gsd, offset[1] / gsd))
-        ir_imgs.append(load_ir(args.images / row.filename, row, crop, not args.no_undistort, args.percentiles))
+        ir = load_ir(args.images / row.filename, row, crop, not args.no_undistort, args.percentiles)
+        px, eo_gsd = crop, gsd
+        if args.target_gsd:
+            # Same ground footprint, crop * gsd / target pixels. The EO GSD is set from the rounded width so
+            # its footprint matches the IR crop exactly in width (height differs by < 1 target pixel).
+            px = tuple(max(1, round(c * gsd / args.target_gsd)) for c in crop)
+            eo_gsd = crop[0] * gsd / px[0]
+            ir = cv2.resize(ir, px, interpolation=cv2.INTER_AREA if px[0] < crop[0] else cv2.INTER_CUBIC)
+        eo, valid = sat.patch(E, N, eo_gsd, rot, px, (offset[0] / eo_gsd, offset[1] / eo_gsd))
+        ir_imgs.append(ir)
         eo_imgs.append(eo)
         info.append({"filename": row.filename, "E": E, "N": N, "height_m": h_m, "gsd_m": gsd,
+                     "sample_gsd_m": eo_gsd, "sample_w_px": px[0], "sample_h_px": px[1],
                      "rot_deg": rot, "footprint_w_m": crop[0] * gsd, "footprint_h_m": crop[1] * gsd,
                      "eo_valid_fraction": valid})
         if valid < 0.95:
@@ -222,26 +244,44 @@ def main():
     if precision == "auto":
         precision = ("bf16" if torch.cuda.is_bf16_supported() else "fp16") if device.type == "cuda" else "fp32"
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
-    processor = AutoImageProcessor.from_pretrained(args.model, local_files_only=args.local_files_only)
-    model = AutoModel.from_pretrained(args.model, dtype=dtype,
-                                      local_files_only=args.local_files_only).to(device).eval()
-    n_skip = 1 + (getattr(model.config, "num_register_tokens", 0) or 0)
-    patch = getattr(model.config, "patch_size", None)
-    if isinstance(patch, int) and any(s % patch for s in args.size):
-        parser.error(f"--size {args.size} must be multiples of this model's patch size {patch}.")
-
     feats = {"ir_cls": [], "ir_mean": [], "eo_cls": [], "eo_mean": []}
-    for start in range(0, len(ir_imgs), args.batch_size):
-        for name, imgs in (("ir", ir_imgs), ("eo", eo_imgs)):
-            cls, mean = encode(model, processor, imgs[start: start + args.batch_size],
-                               args.size, device, dtype, n_skip)
-            feats[f"{name}_cls"].append(cls)
-            feats[f"{name}_mean"].append(mean)
+    if args.finetuned:
+        from ft_two_tower import FinetunedTower, load_checkpoint
+        ckpt = load_checkpoint(args.finetuned)
+        base = args.model  # None -> the checkpoint's model_id (vitl16 lvd1689m); NOT the sat model
+        if any(s % 16 for s in args.size):
+            parser.error(f"--size {args.size} must be multiples of 16.")
+        for name, imgs, modality in (("ir", ir_imgs, "thermal"), ("eo", eo_imgs, "rgb")):
+            tower = FinetunedTower(ckpt, modality, device, dtype, base_src=base,
+                                   local_files_only=args.local_files_only, act=args.ft_act)
+            for start in range(0, len(imgs), args.batch_size):
+                cls, mean = tower.encode(imgs[start: start + args.batch_size], tuple(args.size))
+                feats[f"{name}_cls"].append(cls)
+                feats[f"{name}_mean"].append(mean)
+            model_type = tower.backbone.config.model_type + "+finetuned"
+            tower.close()
+        n_skip = 1
+        model_name = f"{args.finetuned} (base {base or ckpt['config']['model']['model_id']})"
+    else:
+        processor = AutoImageProcessor.from_pretrained(args.model, local_files_only=args.local_files_only)
+        model = AutoModel.from_pretrained(args.model, dtype=dtype,
+                                          local_files_only=args.local_files_only).to(device).eval()
+        n_skip = 1 + (getattr(model.config, "num_register_tokens", 0) or 0)
+        patch = getattr(model.config, "patch_size", None)
+        if isinstance(patch, int) and any(s % patch for s in args.size):
+            parser.error(f"--size {args.size} must be multiples of this model's patch size {patch}.")
+        for start in range(0, len(ir_imgs), args.batch_size):
+            for name, imgs in (("ir", ir_imgs), ("eo", eo_imgs)):
+                cls, mean = encode(model, processor, imgs[start: start + args.batch_size],
+                                   args.size, device, dtype, n_skip)
+                feats[f"{name}_cls"].append(cls)
+                feats[f"{name}_mean"].append(mean)
+        model_type, model_name = model.config.model_type, args.model
     feats = {k: np.concatenate(v) for k, v in feats.items()}
 
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "pairs").mkdir(exist_ok=True)
-    summary = {"model": args.model, "model_type": model.config.model_type, "global_token_skip": n_skip,
+    summary = {"model": model_name, "model_type": model_type, "global_token_skip": n_skip,
                "precision": precision, "n": len(info), "crop_wh": crop,
                "encoder_input_hw": args.size, "height_source": args.height_source,
                "use_match_offset": args.use_match_offset, "undistort": not args.no_undistort,
@@ -275,7 +315,7 @@ def main():
         writer.writerows(info)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     for rec, ir, eo in zip(info, ir_imgs, eo_imgs):  # side-by-side IR | EO for visual alignment checks
-        sep = np.full((crop[1], 4, 3), 255, np.uint8)
+        sep = np.full((ir.shape[0], 4, 3), 255, np.uint8)
         Image.fromarray(np.hstack([ir, sep, eo])).save(args.output / "pairs" / rec["filename"])
 
     tol = args.tolerances[min(1, len(args.tolerances) - 1)]
