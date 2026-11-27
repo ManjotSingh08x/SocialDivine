@@ -85,8 +85,13 @@ class VladScorer(GlobalScorer):
     type_name = "vlad"
 
     def __init__(self, layer: int = 20, clusters: int = 32, k_in: int = 256, d_out: Optional[int] = 1024,
-                 models_dir: Optional[str] = None, **params):
-        super().__init__(layer=layer, clusters=int(clusters), k_in=int(k_in), d_out=d_out, **params)
+                 models_dir: Optional[str] = None, centre: bool = False, **params):
+        super().__init__(layer=layer, clusters=int(clusters), k_in=int(k_in), d_out=d_out, centre=bool(centre),
+                         **params)
+        # centre=True: the CLS centring (per-level tile mean, tune-query mean), so every embedding in a fused
+        # comparison is centred the same way. False keeps the plain dot product of the frozen v2 configs.
+        self.centre = bool(centre)
+        self._centring = None
         self.clusters = int(clusters)
         self.k_in = int(k_in)
         self.d_out = None if d_out is None else int(d_out)
@@ -137,5 +142,16 @@ class VladScorer(GlobalScorer):
         out = torch.as_tensor(out, dtype=torch.float32, device=device)
         return _l2(out)
 
+    def prepare(self, tile_store, tile_levels: np.ndarray, tune_query_desc) -> None:
+        if not self.centre:
+            return
+        from .cls import ClsScorer
+        self._centring = ClsScorer(layer=self.layer, centre=True)
+        self._centring.prepare(tile_store, tile_levels, tune_query_desc)
+
     def score(self, q: np.ndarray, tile_desc: np.ndarray, level: float) -> np.ndarray:
+        if self.centre:
+            if self._centring is None:
+                raise RuntimeError("VladScorer(centre=True): call prepare() before score()")
+            return self._centring.score(q, tile_desc, level)
         return (np.asarray(tile_desc, np.float32) @ np.asarray(q, np.float32)).astype(np.float32)

@@ -1,0 +1,29 @@
+{
+ "reranker": null,
+ "shortlist_n": 100,
+ "shortlist_nms": false,
+ "fuse_alpha": 1.0,
+ "top_k": 16,
+ "nms_tiles": 0.5,
+ "aspect": "native",
+ "level_policy": "cover",
+ "scorer": {
+  "type": "fuse",
+  "parts": [
+   {
+    "type": "ext",
+    "name": "caevl_heldout",
+    "centre": true,
+    "weight": 0.75
+   },
+   {
+    "type": "ext",
+    "name": "cvlad_heldout_conv3_c64",
+    "centre": true,
+    "weight": 0.25
+   }
+  ]
+ },
+ "id": "c2_heldout",
+ "notes": "frozen from sweeps/c2_heldout (tune): scorer=fuse(caevl_heldoutw0.75+cvlad_heldout_conv3_c64w0.25)__aspect=native@cover; hit@1 0.167 hit@8 0.578 hit@16 0.722 hit@32 0.800"
+}

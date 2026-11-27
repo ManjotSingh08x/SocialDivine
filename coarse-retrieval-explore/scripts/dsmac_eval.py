@@ -153,42 +153,10 @@ def main(argv=None):
         fid = fr["frame_id"]
         z = np.load(os.path.join(pd_, "queries", "native@cover", fid + ".npz"))
         level = float(z["level"])
-        prev, pv = z["preview"].astype(np.float32) / 255.0, z["preview_valid"].astype(bool)
-        gsd_c = max(level, a.min_gsd)
-        s = level / gsd_c
-        th, tw = max(8, int(round(prev.shape[0] * s))), max(8, int(round(prev.shape[1] * s)))
-        T = cv2.resize(prev, (tw, th), interpolation=cv2.INTER_AREA)
-        Vt = cv2.resize(pv.astype(np.uint8), (tw, th), interpolation=cv2.INTER_NEAREST) > 0
         lat_sc, lon_sc = float(fr["lat_sc"]), float(fr["lon_sc"])
-        tile_m = config.TILE_PX * level
-        R = (config.SEARCH_RADIUS_M + config.SEARCH_MARGIN_M
-             + math.hypot(float(fr["centre_off_e"]), float(fr["centre_off_n"])) + tile_m / 2)
-        S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
-        img, val = maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-        def run_variant(v, d):
-            I = torch.from_numpy(np.ascontiguousarray(img, np.float32)).to(d)
-            Vi = torch.from_numpy(np.ascontiguousarray(val)).to(d).float()
-            sm, vf = score_maps(I, Vi, torch.from_numpy(T).to(d), torch.from_numpy(Vt).to(d), [v])
-            return sm[v], vf
-
-        smap, vfrac = {}, None
-        for v in variants:  # one variant at a time (GPU shared with other users); CPU if the GPU is full
-            try:
-                smap[v], vfrac = run_variant(v, dev)
-            except torch.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                smap[v], vfrac = run_variant(v, torch.device("cpu"))
-        # variants may have landed on different devices (GPU OOM fallback): put everything on one
-        dev_f = torch.device("cpu") if any(s.device.type == "cpu" for s in smap.values()) else vfrac.device
-        smap = {k: s.to(dev_f) for k, s in smap.items()}
-        vfrac = vfrac.to(dev_f)
-        # footprint-centre offsets (m) of each top-left position, relative to the prior
-        hh, ww = vfrac.shape
-        yy = torch.arange(hh, device=dev_f, dtype=torch.float32)[:, None]
-        xx = torch.arange(ww, device=dev_f, dtype=torch.float32)[None, :]
-        east = (xx + tw / 2 - S_px / 2) * gsd_c
-        north = (S_px / 2 - (yy + th / 2)) * gsd_c
-        ok = (vfrac >= 0.6) & (east * east + north * north <= R * R)
+        ds = correlate_disc(maps, z["preview"], z["preview_valid"].astype(bool), level, lat_sc, lon_sc,
+                            float(fr["centre_off_e"]), float(fr["centre_off_n"]), variants, a.min_gsd, "cuda")
+        smap, east, north, ok, gsd_c, tile_m = ds.scores, ds.east, ds.north, ds.ok, ds.gsd_c, ds.tile_m
         fp_lat, fp_lon = geo.local_to_latlon(float(fr["centre_off_e"]), float(fr["centre_off_n"]),
                                              float(fr["lat_gt"]), float(fr["lon_gt"]))
         te, tn = geo.approx_offsets_m(np.array([fp_lat]), np.array([fp_lon]), lat_sc, lon_sc)
@@ -205,7 +173,7 @@ def main(argv=None):
             np.savez(os.path.join(out_dir, f"cand_{v}_{fid}.npz"), east=pe, north=pn,
                      score=np.array([float(smap[v][y, x]) for y, x in pk]), dist=d)
         rows.append(row)
-        del smap, vfrac
+        del smap, ds
         torch.cuda.empty_cache()
         if i % 20 == 0:
             el = time.time() - t0

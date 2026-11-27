@@ -27,7 +27,8 @@ class ClsScorer(GlobalScorer):
         self.centre = bool(centre)
         self._mu_t: Optional[np.ndarray] = None          # (d,) float32 query mean
         self._mu: dict = {}                              # level (float) -> (d,) float32 tile mean
-        self._centred: dict = {}                         # level (float) -> (n_g, d) float32, unit(T_g - mu_g)
+        self._centred: dict = {}                         # unused (was a full centred copy per level: score() never
+                                                         # read it, and it cost 0.76 GB per part on 185k tiles)
         self._row_level: Optional[np.ndarray] = None     # (N,) int: index into self._levels for each global row
         self._row_pos: Optional[np.ndarray] = None       # (N,) int: position of the row inside its level
         self._levels: List[float] = []

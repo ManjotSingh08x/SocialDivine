@@ -52,7 +52,7 @@ class SccLocNet(nn.Module):
         return gem(feats["x_norm_patchtokens"], float(self.p.clamp(min=1.0)))
 
     @torch.no_grad()
-    def encode_u8(self, images_u8: np.ndarray, dtype=torch.float16) -> np.ndarray:
+    def encode_u8(self, images_u8: np.ndarray, valid=None, query: bool = False, dtype=torch.float16) -> np.ndarray:
         dev = next(self.parameters()).device
         x = torch.from_numpy(np.ascontiguousarray(images_u8)).to(dev).float().div_(255.0).unsqueeze(1)
         with torch.autocast(device_type=dev.type, dtype=dtype, enabled=dev.type == "cuda"):
@@ -60,7 +60,8 @@ class SccLocNet(nn.Module):
         return d.float().cpu().numpy()
 
 
-def load_sccloc(weights: Optional[str] = None, device: str = "cuda", p: float = 4.0, size: int = 336) -> SccLocNet:
+def load_sccloc(weights: Optional[str] = None, device: str = "cuda", p: float = 4.0, size: int = 336,
+                **_) -> SccLocNet:
     net = SccLocNet(p=p, size=size)
     if weights:
         sd = torch.load(weights, map_location="cpu", weights_only=True)

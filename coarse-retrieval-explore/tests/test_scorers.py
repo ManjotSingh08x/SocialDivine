@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from cre.scorers import ClsScorer, ExtScorer, GemScorer, VladScorer, SCORER_TYPES, raw_vlad, spherical_kmeans
+from cre.scorers import ClsScorer, ExtScorer, GemScorer, VladScorer, SCORER_TYPES, raw_vlad, spherical_kmeans
 
 
 def _unit(x):

@@ -1,0 +1,25 @@
+{
+ "row": "B",
+ "W": "heldout",
+ "pool": "c2_heldout:dsmac",
+ "members": [],
+ "cfog_form": null,
+ "kind": "none",
+ "N": 0,
+ "weights": null,
+ "variant": "pool order",
+ "tune": {
+  "R@1": 0.17222222222222222,
+  "R@2": 0.45,
+  "R@4": 0.5833333333333334,
+  "R@8": 0.7222222222222222,
+  "R@16": 0.8666666666666667,
+  "R@32": 0.9111111111111111,
+  "R@64": 0.9222222222222223,
+  "R@128": 0.9555555555555556,
+  "median_rank": 3.0
+ },
+ "n_tune_frames": 180,
+ "upper_bound_tune": 0.9555555555555556,
+ "name": "B_heldout: CAEVL+CNN-VLAD (held-out weights) -> DSMAC interleave"
+}
