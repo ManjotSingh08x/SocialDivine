@@ -34,9 +34,13 @@ def main():
             continue
         meta = dict(zip(header, next(csv.reader([line]))))
         name = meta["filename"]
-        if prev is not None and not prev.done():   # a cancelled image still finishing its current step: never overlap
-            try:
-                prev.result()
+        if prev is not None and not prev.done():   # a cancelled image still finishing its current step: never overlap,
+            try:                                   # but never wait past this image's own deadline either
+                prev.result(timeout=max(0.0, settings.HARD_DEADLINE_S - (time.time() - t0)))
+            except FutureTimeout:
+                print(f"RESULT,{name},no_match,,,", flush=True)
+                log(f"{name}: no_match {time.time() - t0:.2f}s {{'hard_deadline': True, 'blocked_by_previous': True}}")
+                continue
             except Exception:
                 pass
         loc.cancel.clear()

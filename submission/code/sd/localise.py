@@ -101,7 +101,7 @@ class Localiser:
             self.matcher = MinimaMatcher(settings.MATCHER, device)
         self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
         self.reranker = make_reranker(self.maps, device, self.cancel)
-        self.dsmac = make_dsmac(self.maps, device)
+        self.dsmac = make_dsmac(self.maps, device, self.cancel)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
         if settings.MATCHER2:

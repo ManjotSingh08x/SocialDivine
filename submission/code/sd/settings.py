@@ -139,7 +139,8 @@ MAX_ROTATION_DEG = 30.0              # yaw from metadata -> both images north-up
 STRONG_INLIERS = 120                 # stop trying candidates after a match this good
 
 # ---- time budget -----------------------------------------------------------
-DEADLINE_S = 24.0                    # SPEC limit 30 s from the row; final-improve used 27 s (440 held-out max 26.8 s)
+DEADLINE_S = 27.0                    # no new candidate after this; HARD_DEADLINE_S bounds an overrun. final-improve: 24 -> 27 s
+                                     # (with TOP_K 32) took the 440 held-out frames 1722 -> 1902 points, max 26.8 s
 HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if nothing accepted) whatever localise is
                                      # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
                                      # frames. Orin syn400 had 4 late answers (33-38 s) without it
