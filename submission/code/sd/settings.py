@@ -72,10 +72,11 @@ NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many
 RERANK = "handcrafted"               # "none" | "handcrafted"
 RERANK_N = 128
 # Signals: pipe = -log(rank in the pool), cos = retrieval cosine (a DSMAC peak takes its nearest tile's), cfog = CFOG
-# peak, rift = RIFT inliers; weighted sum of per-frame z-scores. pipe/cfog/rift 0.1/0.8/0.1 = fusion_sweep row I
-# (Manjot; chosen on the 180 tune frames, test 320: R@16 0.934, R@32 0.947). Before DSMAC: cos/cfog/rift, 1/1/1.
-RERANK_SIGNALS = ("pipe", "cfog", "rift")
-RERANK_WEIGHTS = (0.1, 0.8, 0.1)
+# peak, rift = RIFT inliers; weighted sum of per-frame z-scores. cos/cfog/rift 1/1/1 on the DSMAC pool, tune100: R@1
+# 0.76, R@16 0.93 (the best of a 0.1-grid over all four was 0.78 / 0.93, within 2 frames: not worth fitting). Row I's
+# pipe/cfog/rift 0.1/0.8/0.1 (Manjot's split) gave R@1 0.63 here and 0.647 on test400 (vs 0.750 for 1/1/1 without DSMAC).
+RERANK_SIGNALS = ("cos", "cfog", "rift")
+RERANK_WEIGHTS = (1.0, 1.0, 1.0)
 # DSMAC (sd/dsmac.py): gradient-orientation correlation over the whole search disc; its first DSMAC_INTERLEAVE peaks
 # are interleaved with the retrieval list before the rerank (0 = off). Paired on the 320 test frames (row H vs E):
 # R@16 +0.066, 24 frames gained / 3 lost.
