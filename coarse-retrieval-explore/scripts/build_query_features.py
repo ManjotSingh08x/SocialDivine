@@ -6,7 +6,7 @@
 
 For each frame: prepared = querying.prepare_frame(frame) once; per aspect, query = querying.make_query(prepared,
 frame, aspect, Nearest(levels)) with levels = the tile table's levels when tiles.npy exists, else
-config.TILE_GSD_LEVELS; bundle = DinoExtractor.bundle(...); qcache.save_query. Existing files are skipped unless
+config.TILE_GSD_LEVELS; bundle = DinoExtractor.bundle(...); qcache.save_query. Complete files are skipped unless
 --force.
 """
 from __future__ import annotations
@@ -53,24 +53,25 @@ def main(argv=None) -> int:
     policy = make_policy(args.level_policy, levels)
     print(f"{len(frames)} frames, aspects {args.aspects}, levels {levels}", flush=True)
 
-    def todo(frame_id):
-        return [a for a in args.aspects
-                if args.force or not os.path.isfile(os.path.join(processed, "queries", qcache.cache_dir_name(a, args.level_policy),
-                                                             frame_id + ".npz"))]
-
-    pending = [f for f in frames if todo(f.frame_id)]
+    cache_names = {a: qcache.cache_dir_name(a, args.level_policy) for a in args.aspects}
+    pending = []
+    for frame in frames:
+        aspects = [a for a, name in cache_names.items()
+                   if args.force or not qcache.has_complete_query(processed, name, frame.frame_id, config.CACHE_LAYERS)]
+        if aspects:
+            pending.append((frame, aspects))
     print(f"{len(pending)} frames need work", flush=True)
     if not pending:
         return 0
 
     extractor = DinoExtractor(device=args.device)
     t0 = time.time()
-    for k, frame in enumerate(pending, 1):
+    for k, (frame, aspects) in enumerate(pending, 1):
         prepared = prepare_frame(frame)
-        for aspect in todo(frame.frame_id):
+        for aspect in aspects:
             query = make_query(prepared, frame, aspect, policy)
             bundle = extractor.bundle(query.preview, query.preview_valid, layers=config.CACHE_LAYERS)
-            qcache.save_query(processed, query, bundle, qcache.cache_dir_name(aspect, args.level_policy))
+            qcache.save_query(processed, query, bundle, cache_names[aspect])
         if k % 25 == 0 or k == len(pending):
             print(f"  {k}/{len(pending)} frames, {time.time() - t0:.0f} s", flush=True)
     return 0

@@ -90,13 +90,19 @@ def _sha1(path):
 
 
 def read_metadata(drone_dir):
-    with open(os.path.join(drone_dir, "metadata.csv"), newline="") as f:
+    metadata = os.path.join(drone_dir, "metadata.csv")
+    if not os.path.isfile(metadata):
+        metadata = os.path.join(drone_dir, "images", "metadata.csv")
+    with open(metadata, newline="") as f:
         rd = csv.DictReader(f)
         return list(rd.fieldnames), list(rd)
 
 
 def build_devset(processed_dir, drone_dir, n_tune=config.N_TUNE, log=print):
     header, meta_rows = read_metadata(drone_dir)
+    frames_dir = os.path.abspath(os.path.join(drone_dir, "frames"))
+    if not os.path.isdir(frames_dir):
+        frames_dir = os.path.abspath(os.path.join(drone_dir, "images"))
     frames = []
     for row in meta_rows:
         filename = row["filename"]
@@ -121,7 +127,7 @@ def build_devset(processed_dir, drone_dir, n_tune=config.N_TUNE, log=print):
 
     for i, r in enumerate(frames):
         meta = {k: (v or "") for k, v in r["meta"].items() if not k.endswith("_gtruth")}
-        prepared = vquery.prepare(meta, os.path.join(drone_dir, "frames", r["filename"]))
+        prepared = vquery.prepare(meta, os.path.join(frames_dir, r["filename"]))
         r["centre_off_e"], r["centre_off_n"] = (float(v) for v in prepared["centre_offset_m"])
         if (i + 1) % 100 == 0:
             log(f"  prepared {i + 1}/{len(frames)}")
@@ -143,7 +149,6 @@ def build_devset(processed_dir, drone_dir, n_tune=config.N_TUNE, log=print):
     for r in frames:
         counts[r["split"]][r["band"]] += 1
     n_per_split = {s: sum(counts[s].values()) for s in counts}
-    frames_dir = os.path.abspath(os.path.join(drone_dir, "frames"))
     for s in ("tune", "test"):
         folder = os.path.join(out_dir, f"{s}{n_per_split[s]}")
         if os.path.isdir(folder):
@@ -157,7 +162,14 @@ def build_devset(processed_dir, drone_dir, n_tune=config.N_TUNE, log=print):
                 m = dict(r["meta"])
                 m["lat_sc"], m["lon_sc"] = f"{r['lat_sc']:.6f}", f"{r['lon_sc']:.6f}"
                 wr.writerow(m)
-                os.symlink(os.path.join(frames_dir, r["filename"]), os.path.join(folder, "images", r["filename"]))
+                source = os.path.join(frames_dir, r["filename"])
+                target = os.path.join(folder, "images", r["filename"])
+                try:
+                    os.symlink(source, target)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != 1314:
+                        raise
+                    shutil.copyfile(source, target)
 
     max_off = max(r["prior_offset_m"] for r in frames)
     manifest = {

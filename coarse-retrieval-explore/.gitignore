@@ -1,5 +1,8 @@
 # derived competition data (tiles, tokens, PCA, devset with ground truth): never in git
 processed_data/
+weights/
+/dinov3-weights/
+/mixvpr-weights/
 # per-frame debug dumps contain imagery
 results/**/debug/
 .ipynb_checkpoints/
