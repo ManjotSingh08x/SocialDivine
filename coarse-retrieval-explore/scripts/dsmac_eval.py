@@ -38,7 +38,6 @@ if CRE_ROOT not in sys.path:
 
 from cre import config  # noqa: E402
 from cre.vendor import geo  # noqa: E402
-from cre.vendor.mapsrc import MapSet  # noqa: E402
 
 KS = (1, 8, 16, 32, 64)
 MAX_PEAKS = 200
@@ -110,7 +109,8 @@ def peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k: int = MAX_PEAKS):
     """Greedy NMS over local maxima -> list of (y, x) top-left positions, best first."""
     S = torch.where(ok, S, torch.full_like(S, -1e9))
     r = max(1, int(nms_px))
-    mx = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
+    row_max = F.max_pool2d(S[None, None], (1, 2 * r + 1), stride=1, padding=(0, r))
+    mx = F.max_pool2d(row_max, (2 * r + 1, 1), stride=1, padding=(r, 0))[0, 0]
     cand = torch.nonzero((S == mx) & ok)
     if cand.numel() == 0:
         return []
@@ -127,6 +127,8 @@ def peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k: int = MAX_PEAKS):
 
 
 def main(argv=None):
+    from cre.vendor.mapsrc import MapSet
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--split", default="test", choices=["tune", "test"])
     ap.add_argument("--variants", default="raw,grad,orient")

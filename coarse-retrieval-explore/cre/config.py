@@ -11,8 +11,9 @@ REPO = os.path.dirname(CRE_ROOT)
 
 PROCESSED_DIR = os.environ.get("CRE_PROCESSED", os.path.join(CRE_ROOT, "processed_data"))
 REPORTS_DIR = os.environ.get("CRE_REPORTS", os.path.join(CRE_ROOT, "results"))  # git-ignored repo-wide (results/)
-SAT_DIR = os.environ.get("CRE_SAT", os.path.join(REPO, "refdata", "satellite", "cartosat3_pan"))
-DRONE_DIR = os.environ.get("CRE_DRONE", os.path.join(REPO, "refdata", "drone", "d1"))
+DATA_DIR = os.path.join(REPO, "data")
+SAT_DIR = os.environ.get("CRE_SAT", os.path.join(DATA_DIR, "satellite", "cartosat3_pan"))
+DRONE_DIR = os.environ.get("CRE_DRONE", os.path.join(DATA_DIR, "d1"))
 DINO_DIR = os.environ.get("CRE_DINO_DIR", os.path.join(REPO, "submission", "models", "dinov3"))
 
 # ---- sub-folders of PROCESSED_DIR (see CONTRACTS.md) ----------------------

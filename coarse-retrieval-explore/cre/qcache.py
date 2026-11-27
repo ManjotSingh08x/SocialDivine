@@ -4,6 +4,8 @@ from __future__ import annotations
 import csv
 import os
 import re
+import tempfile
+import zipfile
 from typing import Dict, List
 
 import numpy as np
@@ -11,6 +13,8 @@ import numpy as np
 from .types import Frame, Query, TokenBundle
 
 _LAYER_RE = re.compile(r"^cls_L(\d+)$")
+_QUERY_FIELDS = ("preview", "preview_valid", "preview_gsd", "level", "centre_offset_m",
+                 "lat_sc", "lon_sc", "grid", "patch_valid")
 
 
 def _query_path(processed_dir: str, aspect: str, frame_id: str) -> str:
@@ -23,11 +27,21 @@ def cache_dir_name(aspect: str, level_policy: str = "nearest") -> str:
     return aspect if level_policy == "nearest" else f"{aspect}@{level_policy}"
 
 
+def has_complete_query(processed_dir: str, cache_name: str, frame_id: str, layers) -> bool:
+    """Check the NPZ directory and expected members without reading all token arrays."""
+    path = _query_path(processed_dir, cache_name, frame_id)
+    fields = (*_QUERY_FIELDS, *(f"{kind}_L{layer}" for layer in layers for kind in ("cls", "patches")))
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return all(archive.getinfo(field + ".npy").file_size > 0 for field in fields)
+    except (FileNotFoundError, zipfile.BadZipFile, KeyError):
+        return False
+
+
 def save_query(processed_dir: str, query: Query, bundle: TokenBundle, cache_name: str = None) -> str:
     """Write one query cache file (uncompressed npz). Layer features are stored as float16.
     cache_name: folder under queries/ (default query.aspect, see cache_dir_name)."""
     path = _query_path(processed_dir, cache_name or query.aspect, query.frame_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     arrays = {
         "preview": np.asarray(query.preview, dtype=np.uint8),
         "preview_valid": np.asarray(query.preview_valid, dtype=bool),
@@ -45,9 +59,22 @@ def save_query(processed_dir: str, query: Query, bundle: TokenBundle, cache_name
     for layer in layers:
         arrays[f"cls_L{layer}"] = np.asarray(bundle.cls[layer]).astype(np.float16)
         arrays[f"patches_L{layer}"] = np.asarray(bundle.patches[layer]).astype(np.float16)
-    with open(path, "wb") as f:
-        np.savez(f, **arrays)
+    save_npz_atomic(path, **arrays)
     return path
+
+
+def save_npz_atomic(path, *, compressed=False, **arrays) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    f = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    try:
+        with f:
+            save = np.savez_compressed if compressed else np.savez
+            save(f, **arrays)
+        os.replace(f.name, path)
+    finally:
+        if os.path.exists(f.name):
+            os.unlink(f.name)
 
 
 def load_query(processed_dir: str, aspect: str, frame_id: str, cache_name: str = None):
