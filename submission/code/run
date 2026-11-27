@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Entry point: /data/code/run serve  (interface/SPEC.md section 3).
 
-Start-up (not timed, < 10 min): load index, map, DINOv3, XoFTR, warm up, print READY.
-Then one CSV metadata row per image on stdin -> one RESULT line on stdout.
-Logs go to stderr only.
+`run serve` is a small supervisor (sd/supervisor.py): it starts the solution as a worker subprocess
+(`run serve-worker`, sd/serve.py), relays rows and RESULT lines, and starts a fresh worker when one crashes or hangs,
+so every row is answered within 30 s and the harness never sees a crash.
+
+Start-up (not timed, < 10 min): the worker loads index, map, models, warms up; READY when it is ready.
+Then one CSV metadata row per image on stdin -> one RESULT line on stdout. Logs go to stderr only.
 """
-import csv
 import os
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -17,53 +18,15 @@ os.environ.setdefault("GDAL_CACHEMAX", "512")
 
 
 def main():
-    if sys.argv[1:] != ["serve"]:
+    mode = sys.argv[1:]
+    if mode == ["serve"]:
+        from sd.supervisor import main as supervise
+        supervise()
+    elif mode == ["serve-worker"]:
+        from sd.serve import worker_main
+        worker_main()
+    else:
         sys.exit("usage: run serve")
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-    from sd import settings
-    from sd.localise import Localiser, log
-
-    loc = Localiser()
-    worker = ThreadPoolExecutor(1)   # localise runs here so the answer can go out at HARD_DEADLINE_S whatever it is doing
-    prev = None
-    print("READY", flush=True)
-    header = next(csv.reader([sys.stdin.readline()]))
-    for line in iter(sys.stdin.readline, ""):
-        t0 = time.time()
-        if not line.strip():
-            continue
-        meta = dict(zip(header, next(csv.reader([line]))))
-        name = meta["filename"]
-        if prev is not None and not prev.done():   # a cancelled image still finishing its current step: never overlap,
-            try:                                   # but never wait past this image's own deadline either
-                prev.result(timeout=max(0.0, settings.HARD_DEADLINE_S - (time.time() - t0)))
-            except FutureTimeout:
-                print(f"RESULT,{name},no_match,,,", flush=True)
-                log(f"{name}: no_match {time.time() - t0:.2f}s {{'hard_deadline': True, 'blocked_by_previous': True}}")
-                continue
-            except Exception:
-                pass
-        loc.cancel.clear()
-
-        def job(path=os.path.join(settings.IMAGES_DIR, name), meta=meta, t0=t0):
-            try:
-                return loc.localise(path, meta, t0)
-            except Exception as e:  # one bad image must not end the run
-                log(f"{name}: {e!r}")
-                return "no_match", None, None, None, {}
-
-        prev = worker.submit(job)
-        try:
-            status, lat, lon, conf, info = prev.result(timeout=max(0.0, settings.HARD_DEADLINE_S - (time.time() - t0)))
-        except FutureTimeout:
-            loc.cancel.set()                         # rerank / fine loops stop at their next check
-            status, lat, lon, conf, info = "no_match", None, None, None, {"hard_deadline": True}
-            info["answered_at_s"] = round(time.time() - t0, 3)   # how close to HARD_DEADLINE_S the answer left
-        if lat is None:
-            print(f"RESULT,{name},no_match,,,", flush=True)
-        else:
-            print(f"RESULT,{name},{status},{lat:.8f},{lon:.8f},{conf:.3f}", flush=True)
-        log(f"{name}: {status} {time.time() - t0:.2f}s {info}")
 
 
 if __name__ == "__main__":
