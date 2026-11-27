@@ -261,6 +261,46 @@ def rift_from_pc(gray, valid, M, m, A, norient=6, patch=48, max_kp=300, min_kp=5
     if not kps:
         return np.zeros((0, 2), np.float32), np.zeros((0, grid * grid * norient), np.float32)
     pts = np.array([kp.pt for kp in kps], np.float32)
+    if patch % grid == 0:
+        keep, desc = mim_descriptors(mim, valid, pts, norient, patch, grid)
+        if not len(keep):
+            return np.zeros((0, 2), np.float32), np.zeros((0, grid * grid * norient), np.float32)
+        return pts[keep], desc
+    return _mim_descriptors_loop(mim, valid, pts, norient, patch, grid)
+
+
+def mim_descriptors(mim, valid, pts, norient=6, patch=48, grid=6):
+    """MIM-histogram descriptors of all keypoints at once from integral images (patch % grid == 0): the counts of
+    _mim_descriptors_loop exactly, ~50x faster. -> (indices kept, (k, grid*grid*norient) float32, unit norm)."""
+    H, W = mim.shape
+    half, cell = patch // 2, patch // grid
+    v = valid.astype(bool)
+    onehot = (mim[..., None] == np.arange(norient)) & v[..., None]
+    S = np.zeros((H + 1, W + 1, norient), np.int32)
+    S[1:, 1:] = onehot.cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+    V = np.zeros((H + 1, W + 1), np.int32)
+    V[1:, 1:] = v.cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+    x0 = np.rint(pts[:, 0]).astype(np.int64) - half
+    y0 = np.rint(pts[:, 1]).astype(np.int64) - half
+    ok = (x0 >= 0) & (y0 >= 0) & (x0 + patch <= W) & (y0 + patch <= H)
+    idx = np.flatnonzero(ok)
+    x0, y0 = x0[idx], y0[idx]
+    vs = V[y0 + patch, x0 + patch] - V[y0, x0 + patch] - V[y0 + patch, x0] + V[y0, x0]
+    sel = vs / float(patch * patch) >= 0.5
+    idx, x0, y0 = idx[sel], x0[sel], y0[sel]
+    off = cell * np.arange(grid)
+    Y0 = y0[:, None, None] + off[None, :, None]
+    X0 = x0[:, None, None] + off[None, None, :]
+    Y1, X1 = Y0 + cell, X0 + cell
+    h = (S[Y1, X1] - S[Y0, X1] - S[Y1, X0] + S[Y0, X0]).reshape(len(idx), grid * grid * norient).astype(np.float32)
+    nrm = np.sqrt((h * h).sum(1))
+    good = nrm > 0
+    return idx[good], h[good] / nrm[good, None]
+
+
+def _mim_descriptors_loop(mim, valid, pts, norient, patch, grid):
+    """The original per-keypoint descriptor loop (any patch / grid)."""
+    half = patch // 2
     cell = patch / grid
     cy, cx = np.divmod(np.arange(patch * patch), patch)
     cid = (np.minimum(cy // cell, grid - 1) * grid + np.minimum(cx // cell, grid - 1)).astype(int)
