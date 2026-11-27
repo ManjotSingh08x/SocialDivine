@@ -71,7 +71,16 @@ NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many
 # CAEVL + centring, top 128, 320 test frames: funnel R@16 0.734 -> 0.888 (numpy on CPU; not yet timed on the Orin).
 RERANK = "handcrafted"               # "none" | "handcrafted"
 RERANK_N = 128
-RERANK_SIGNALS = ("cos", "cfog", "rift")
+# Signals: pipe = -log(rank in the pool), cos = retrieval cosine (a DSMAC peak takes its nearest tile's), cfog = CFOG
+# peak, rift = RIFT inliers; weighted sum of per-frame z-scores. pipe/cfog/rift 0.1/0.8/0.1 = fusion_sweep row I
+# (Manjot; chosen on the 180 tune frames, test 320: R@16 0.934, R@32 0.947). Before DSMAC: cos/cfog/rift, 1/1/1.
+RERANK_SIGNALS = ("pipe", "cfog", "rift")
+RERANK_WEIGHTS = (0.1, 0.8, 0.1)
+# DSMAC (sd/dsmac.py): gradient-orientation correlation over the whole search disc; its first DSMAC_INTERLEAVE peaks
+# are interleaved with the retrieval list before the rerank (0 = off). Paired on the 320 test frames (row H vs E):
+# R@16 +0.066, 24 frames gained / 3 lost.
+DSMAC_INTERLEAVE = 16
+DSMAC_MIN_GSD = 1.6                  # correlate at max(level, this) m/px
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine

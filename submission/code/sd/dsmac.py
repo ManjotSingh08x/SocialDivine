@@ -1,0 +1,181 @@
+"""DSMAC: correlate the north-up thermal frame against the map over the whole search disc (coarse stage).
+
+Port of coarse-retrieval-explore/cre/dsmac.py (Manjot), "orient" variant only: gradient-orientation correlation
+(doubled-angle complex gradients, normalised by the local map gradient energy under the template), computed with
+FFTs in torch. Its peaks (NMS at half a tile) are interleaved with the retrieval list before the rerank
+(Localiser.candidates, DSMAC_INTERLEAVE):
+
+    il_k   retrieval #1, DSMAC #1, retrieval #2, DSMAC #2, ... for the first k of each, then the rest of the retrieval
+           list; NMS at half a tile.
+
+fusion_sweep row I (CAEVL -> DSMAC il_16 -> z(pipe, CFOG, RIFT) weights 0.1/0.8/0.1 over the top 128), chosen on the
+180 tune frames, scored once on the 320 test frames: R@16 0.934, R@32 0.947, against 0.875 / 0.897 without DSMAC
+(row E); DSMAC on/off paired: 24 frames gained, 3 lost at R@16 (p = 5e-5). RESULTS_fusion_sweep.md.
+
+Differences from cre: the template is the native-aspect north-up frame (q["image"], GSD q["info"]["gsd"]) resampled to
+the correlation GSD, rather than cre's cached native@cover preview; same disc radius, minimum GSD, validity threshold
+and peak NMS.
+"""
+import math
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import geo, settings
+
+MIN_VALID = 0.6      # usable position: >= 60 % valid map under the template (cre)
+
+
+_GAUSS = cv2.getGaussianKernel(7, 1.0)
+_GAUSS = (_GAUSS @ _GAUSS.T).astype(np.float32)
+
+
+def _grad(img):
+    x = img[None, None]
+    g = torch.from_numpy(_GAUSS).to(img)[None, None]
+    x = F.conv2d(F.pad(x, (3, 3, 3, 3), mode="replicate"), g)
+    sx = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=img.dtype, device=img.device)[None, None] / 8
+    gx = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), sx)[0, 0]
+    gy = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), sx.transpose(-1, -2))[0, 0]
+    return gx, gy
+
+
+def _rcorr(A, Kf, shape):
+    """Real circular correlation of A (padded to `shape`) with a kernel already in rfft2 form (conjugated)."""
+    return torch.fft.irfft2(torch.fft.rfft2(A, s=shape) * Kf, s=shape)
+
+
+def orient_scores(I, Vi, T, Vt):
+    """I, Vi: map (H, W) float / valid (float); T, Vt: template (h, w). -> (score, valid fraction), both
+    (H-h+1, W-w+1), indexed by the template's top-left position. cre/dsmac.score_maps, variant "orient".
+
+    Memory-lean: the FFT size is padded to a 5-smooth length (zero map / zero validity in the pad, cropped away), the
+    two real-valued correlations use rfft2, and intermediates are freed as they go. A 7.4k px disc (290-400 m frames
+    at 1.6 m/px) needs ~1.3 GB here; the straight port OOMed on a shared 16 GB GPU and fell back to the CPU (60 s)."""
+    from .handcrafted import next_fast_len
+    H, W = I.shape
+    h, w = T.shape
+    shape = (next_fast_len(H), next_fast_len(W))
+    oh, ow = H - h + 1, W - w + 1
+    M = Vt.float()
+    n = M.sum().clamp_min(1)
+    Mf = torch.conj(torch.fft.rfft2(M, s=shape))
+    valid_frac = (_rcorr(Vi, Mf, shape)[:oh, :ow] / n).contiguous()
+    gx, gy = _grad(I)
+    mag = torch.sqrt(gx * gx + gy * gy) * Vi
+    ang2 = 2 * torch.atan2(gy, gx)
+    del gx, gy
+    e_i = _rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+    del Mf
+    Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
+    Gi[:H, :W] = torch.polar(mag, ang2)
+    del mag, ang2
+    tx, ty = _grad(T)
+    tmag = torch.sqrt(tx * tx + ty * ty) * M
+    Gt = torch.zeros(shape, dtype=torch.complex64, device=I.device)
+    Gt[:h, :w] = torch.polar(tmag, 2 * torch.atan2(ty, tx))
+    e_t = (tmag * tmag).sum().clamp_min(1e-8)
+    Gi = torch.fft.fft2(Gi)
+    Gi *= torch.conj(torch.fft.fft2(Gt))
+    del Gt
+    num = torch.fft.ifft2(Gi).real[:oh, :ow]
+    del Gi
+    return num / torch.sqrt(e_i * e_t), valid_frac
+
+
+def peaks(S, ok, nms_px, k):
+    """Greedy NMS over local maxima -> [(y, x)] top-left positions, best first (cre/dsmac.peaks)."""
+    S = torch.where(ok, S, torch.full_like(S, -1e9))
+    r = max(1, int(nms_px))
+    mx = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
+    cand = torch.nonzero((S == mx) & ok)
+    if cand.numel() == 0:
+        return []
+    vals = S[cand[:, 0], cand[:, 1]]
+    cand = cand[torch.argsort(vals, descending=True)][:20 * k].cpu().numpy()
+    kept = []
+    for y, x in cand:
+        if all((y - a) ** 2 + (x - b) ** 2 > nms_px * nms_px for a, b in kept):
+            kept.append((int(y), int(x)))
+            if len(kept) >= k:
+                break
+    return kept
+
+
+def template(q, gsd_c):
+    """North-up frame resampled to gsd_c: (T float32 0..1, valid bool)."""
+    img, val, g = q["image"], q["valid"], float(q["info"]["gsd"])
+    s = g / gsd_c
+    th, tw = max(8, int(round(img.shape[0] * s))), max(8, int(round(img.shape[1] * s)))
+    interp = cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR
+    T = cv2.resize(np.asarray(img, np.float32), (tw, th), interpolation=interp)
+    Vt = cv2.resize(val.astype(np.uint8), (tw, th), interpolation=cv2.INTER_NEAREST) > 0
+    return T * Vt, Vt
+
+
+class DSMAC:
+    def __init__(self, maps, device="auto"):
+        from .models import pick_device
+        self.maps = maps
+        self.device = pick_device(device) if isinstance(device, str) else device
+
+    def __call__(self, q, g, lat_sc, lon_sc, k):
+        """Top k DSMAC peaks over the search disc at level g: ([(lat, lon, score)] best first, info)."""
+        gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD))
+        T, Vt = template(q, gsd_c)
+        th, tw = T.shape
+        tile_m = settings.TILE_PX * float(g)
+        ce, cn = q["centre_offset_m"]
+        R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
+        S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
+        img, val = self.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+        if not val.any() or not Vt.any():
+            return [], {"dsmac_peaks": 0}
+
+        def run(dev):
+            t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)  # noqa: E731
+            return orient_scores(t(img), t(val), t(T), t(Vt))
+
+        try:
+            S, vfrac = run(self.device)
+        except torch.OutOfMemoryError:   # very large discs at fine levels: CPU rather than failing the frame
+            torch.cuda.empty_cache()
+            S, vfrac = run(torch.device("cpu"))
+        hh, ww = vfrac.shape
+        yy = torch.arange(hh, device=S.device, dtype=torch.float32)[:, None]
+        xx = torch.arange(ww, device=S.device, dtype=torch.float32)[None, :]
+        east = (xx + tw / 2 - S_px / 2) * gsd_c          # footprint-centre offset from the prior, m
+        north = (S_px / 2 - (yy + th / 2)) * gsd_c
+        ok = (vfrac >= MIN_VALID) & (east * east + north * north <= R * R)
+        pk = peaks(S, ok, 0.5 * tile_m / gsd_c, k)
+        e = np.array([float(east[0, x]) for _, x in pk])
+        n = np.array([float(north[y, 0]) for y, _ in pk])
+        lat, lon = geo.local_to_latlon(e, n, lat_sc, lon_sc)
+        out = [(float(a), float(b), float(S[y, x])) for (y, x), a, b in zip(pk, np.atleast_1d(lat), np.atleast_1d(lon))]
+        return out, {"dsmac_peaks": len(out), "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
+
+
+def interleave(base, extra, k, tile_m, lat0, lon0):
+    """il_k: base[0], extra[0], base[1], extra[1], ... for the first k of extra, then the rest of base; greedy NMS at
+    NMS_RADIUS_TILES. Entries are (lat, lon, score); returns the kept entries and, for each, its source ("r" / "d")."""
+    seq = []
+    for i in range(max(len(base), k)):
+        if i < len(base):
+            seq.append((base[i], "r"))
+        if i < min(k, len(extra)):
+            seq.append((extra[i], "d"))
+    if not seq:
+        return [], []
+    e, n = geo.approx_offsets_m(np.array([c[0] for c, _ in seq]), np.array([c[1] for c, _ in seq]), lat0, lon0)
+    r2 = (settings.NMS_RADIUS_TILES * tile_m) ** 2
+    kept = []
+    for i in range(len(seq)):
+        if all((e[i] - e[j]) ** 2 + (n[i] - n[j]) ** 2 > r2 for j in kept):
+            kept.append(i)
+    return [seq[i][0] for i in kept], [seq[i][1] for i in kept]
+
+
+def make_dsmac(maps, device="auto"):
+    return DSMAC(maps, device) if settings.DSMAC_INTERLEAVE > 0 else None

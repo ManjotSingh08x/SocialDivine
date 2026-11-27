@@ -9,8 +9,9 @@ Per frame, as fine_tuning/caevl/rerank_handcrafted.py (ref2 defaults, nothing tu
   tile   the TILE_PX x TILE_PX map render at that level, exactly as build.py embeds it (uint8 / 255)
   CFOG   9 orientation channels; masked NCC over all integer shifts by FFT (Padfield 2012), peak of the NCC
   RIFT   phase-congruency keypoints, MIM descriptors, mutual NN + translation consensus: inlier count
-  fuse   sum of per-frame z-scores of the RERANK_SIGNALS (cosine, CFOG peak, RIFT inliers), equal weights;
-         a missing CFOG peak (no valid overlap) counts as the pool's lowest; ties keep the cosine order
+  fuse   RERANK_WEIGHTS-weighted sum of per-frame z-scores of the RERANK_SIGNALS (pipe = -log pool rank, cosine,
+         CFOG peak, RIFT inliers); a missing CFOG peak (no valid overlap) counts as the pool's lowest; ties keep the
+         pool order. The pool may hold DSMAC peaks interleaved with the retrieval list (sd/dsmac.py).
 
 fine_tuning/caevl README (CAEVL + centring, top 128, test 320 frames): funnel R@16 0.734 -> 0.888, R@32 0.822 ->
 0.909 with z(cosine, CFOG, RIFT). That run was numpy on CPU; here the FFT-heavy parts (CFOG NCC, RIFT phase
@@ -156,15 +157,16 @@ def zscores(v):
     return (v - v.mean()) / sd if sd > 0 else np.zeros_like(v)
 
 
-def fuse(signals):
-    """Order (indices into the pool) by the sum of per-frame z-scores; NaN -> the signal's lowest value in the
-    pool; ties keep the pool (cosine) order."""
+def fuse(signals, weights=None):
+    """Order (indices into the pool) by the weighted sum of per-frame z-scores (equal weights by default); NaN ->
+    the signal's lowest value in the pool; ties keep the pool order."""
+    weights = [1.0] * len(signals) if weights is None else list(weights)
     total = None
-    for v in signals:
+    for v, w in zip(signals, weights):
         v = np.asarray(v, np.float64)
         fin = np.isfinite(v)
         v = np.where(fin, v, v[fin].min() if fin.any() else 0.0)
-        z = zscores(v)
+        z = w * zscores(v)
         total = z if total is None else total + z
     return sorted(range(len(total)), key=lambda i: (-total[i], i)), total
 
@@ -175,9 +177,12 @@ class HandcraftedReranker:
         self.maps = maps
         self.device = pick_device(device) if isinstance(device, str) else device
         self.signals = tuple(settings.RERANK_SIGNALS)
-        bad = set(self.signals) - {"cos", "cfog", "rift"}
+        bad = set(self.signals) - {"pipe", "cos", "cfog", "rift"}
         if bad:
             raise ValueError(f"RERANK_SIGNALS: unknown {sorted(bad)}")
+        self.weights = tuple(float(w) for w in settings.RERANK_WEIGHTS)
+        if len(self.weights) != len(self.signals):
+            raise ValueError(f"RERANK_WEIGHTS {self.weights} does not match RERANK_SIGNALS {self.signals}")
         self.pool = ThreadPoolExecutor(max(1, int(settings.RERANK_WORKERS)))
 
     def _pc(self, grays, valids):
@@ -241,8 +246,9 @@ class HandcraftedReranker:
                     res = ncc.peaks(np.stack([feats[i][0] for i in idx]), np.stack([feats[i][1] for i in idx]))
                     for i, (pk, z) in zip(idx, res):
                         cfog[i], cfog_z[i] = pk, z
-        sig = {"cos": np.array([c[2] for c in cands], np.float64), "cfog": cfog, "rift": rift}
-        order, total = fuse([sig[s] for s in self.signals])
+        sig = {"pipe": -np.log(np.arange(1, n + 1, dtype=np.float64)),
+               "cos": np.array([c[2] for c in cands], np.float64), "cfog": cfog, "rift": rift}
+        order, total = fuse([sig[s] for s in self.signals], self.weights)
         info = {"rerank_n": n, "rerank_s": round(time.time() - t0, 3),
                 "rerank_scored": int(np.isfinite(cfog).sum() if use_cfog else np.isfinite(rift).sum()),
                 "rerank_from": [int(i) for i in order[:settings.TOP_K]]}
