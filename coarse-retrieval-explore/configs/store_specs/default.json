@@ -1,0 +1,10 @@
+[
+  {"kind": "cls", "layer": 24},
+  {"kind": "cls", "layer": 20},
+  {"kind": "cls", "layer": 16},
+  {"kind": "gem", "layer": 24},
+  {"kind": "vlad", "layer": 20, "clusters": 32},
+  {"kind": "vlad", "layer": 24, "clusters": 32},
+  {"kind": "patch", "layer": 24, "k": 64, "pool": 1},
+  {"kind": "patch", "layer": 24, "k": 128, "pool": 2}
+]

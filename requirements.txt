@@ -4,3 +4,5 @@
 -r random-input-profile/analysis/requirements.txt
 -r tile-compression/analysis/requirements.txt
 pytest
+# CFOG / RIFT reference matchers (coarse-retrieval-explore/fusion_sweep/handcrafted_ref.py)
+scipy

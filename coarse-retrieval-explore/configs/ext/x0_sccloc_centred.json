@@ -1,0 +1,16 @@
+{
+ "id": "x0_sccloc_centred",
+ "aspect": "squash",
+ "scorer": {
+  "type": "ext",
+  "name": "sccloc",
+  "centre": true
+ },
+ "reranker": null,
+ "shortlist_n": 100,
+ "shortlist_nms": false,
+ "fuse_alpha": 1.0,
+ "top_k": 16,
+ "nms_tiles": 0.5,
+ "notes": "SCC-Loc descriptors + our centring (per-level tile mean, tune thermal mean)"
+}
