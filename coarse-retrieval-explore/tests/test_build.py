@@ -223,7 +223,7 @@ def test_non_finite_output_raises(tiny_model, tmp_path):
                           patch_size=16, num_register_tokens=4)
     model = DINOv3ViTModel(cfg).eval()
     with torch.no_grad():
-        model.layer[0].attention.q_proj.weight.fill_(float("nan"))
+        (model.layer if hasattr(model, "layer") else model.model.layer)[0].attention.q_proj.weight.fill_(float("nan"))
     ex = DinoExtractor(model_dir=str(tmp_path), device="cpu", model=model)
     with pytest.raises(FloatingPointError):
         ex(_images(), layers=[2])

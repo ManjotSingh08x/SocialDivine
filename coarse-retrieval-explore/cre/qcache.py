@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
 import tempfile
@@ -110,8 +111,24 @@ def _read_csv(path: str) -> List[Dict[str, str]]:
         return list(csv.DictReader(f))
 
 
+def _split_dirs(devset: str) -> Dict[str, str]:
+    """{"tune": "tune<N>", "test": "test<M>"} from devset/manifest.json (folder names carry the split sizes)."""
+    man = os.path.join(devset, "manifest.json")
+    if os.path.exists(man):
+        with open(man) as f:
+            m = json.load(f)
+        return {"tune": f"tune{m['n_tune']}", "test": f"test{m['n_test']}"}
+    out = {}
+    for split in ("tune", "test"):  # no manifest (synthetic test data): the single <split><N> folder
+        subs = [d for d in os.listdir(devset) if re.fullmatch(split + r"\d+", d)]
+        if len(subs) != 1:
+            raise FileNotFoundError(f"{devset}: expected one {split}<N> folder, found {subs}")
+        out[split] = subs[0]
+    return out
+
+
 def load_frames(processed_dir: str) -> List[Frame]:
-    """devset/frames.csv joined with the metadata.csv of its split (tune100 / test400), sorted by frame_id.
+    """devset/frames.csv joined with the metadata.csv of its split (tune<N> / test<M>, sizes from manifest.json), sorted by frame_id.
     Columns containing 'gtruth' are dropped from meta."""
     devset = os.path.join(processed_dir, "devset")
     rows = _read_csv(os.path.join(devset, "frames.csv"))
@@ -119,7 +136,7 @@ def load_frames(processed_dir: str) -> List[Frame]:
     frames: List[Frame] = []
     for r in rows:
         split = r["split"]
-        sub = "tune100" if split == "tune" else "test400"
+        sub = _split_dirs(devset)[split]
         if sub not in meta_by_split:
             meta_rows = _read_csv(os.path.join(devset, sub, "metadata.csv"))
             meta_by_split[sub] = {m["filename"]: m for m in meta_rows}

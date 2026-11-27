@@ -174,9 +174,10 @@ def build_queries(net, processed_dir: str, name: str, aspect: str, batch: int, w
                 previews.append(query["preview"])
         shapes = {pv.shape for pv in previews}
         if len(shapes) == 1:
-            desc.append(net.encode_u8(np.stack(previews)))
-        else:  # pad / native previews differ in size: one at a time (the encoder resizes to its input size)
-            desc.append(np.concatenate([net.encode_u8(pv[None]) for pv in previews]))
+            desc.append(net.encode_u8(np.stack(previews), valid=np.stack(valids), query=True))
+        else:  # pad / native previews differ in size: one at a time
+            desc.append(np.concatenate([net.encode_u8(pv[None], valid=v[None], query=True)
+                                        for pv, v in zip(previews, valids)]))
         ids += [os.path.splitext(os.path.basename(p))[0] for p in chunk]
     out = ext_query_path(processed_dir, name, aspect)
     save_npz_atomic(out, frame_ids=np.array(ids), desc=np.concatenate(desc).astype(np.float16))

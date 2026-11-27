@@ -1,0 +1,25 @@
+{
+ "row": "A",
+ "W": "heldout",
+ "pool": "c2_heldout:base",
+ "members": [],
+ "cfog_form": null,
+ "kind": "none",
+ "N": 0,
+ "weights": null,
+ "variant": "pool order",
+ "tune": {
+  "R@1": 0.17222222222222222,
+  "R@2": 0.2722222222222222,
+  "R@4": 0.43333333333333335,
+  "R@8": 0.5833333333333334,
+  "R@16": 0.7277777777777777,
+  "R@32": 0.8055555555555556,
+  "R@64": 0.85,
+  "R@128": 0.9166666666666666,
+  "median_rank": 6.5
+ },
+ "n_tune_frames": 180,
+ "upper_bound_tune": 0.9166666666666666,
+ "name": "A_heldout: CAEVL+CNN-VLAD (held-out weights)"
+}

@@ -1,0 +1,25 @@
+{
+ "row": "B",
+ "W": "all",
+ "pool": "c2_all:dsmac",
+ "members": [],
+ "cfog_form": null,
+ "kind": "none",
+ "N": 0,
+ "weights": null,
+ "variant": "pool order",
+ "tune": {
+  "R@1": 0.2,
+  "R@2": 0.4666666666666667,
+  "R@4": 0.5888888888888889,
+  "R@8": 0.7444444444444445,
+  "R@16": 0.8666666666666667,
+  "R@32": 0.9,
+  "R@64": 0.9333333333333333,
+  "R@128": 0.9722222222222222,
+  "median_rank": 3.0
+ },
+ "n_tune_frames": 180,
+ "upper_bound_tune": 0.9722222222222222,
+ "name": "B_all: CAEVL+CNN-VLAD (all-scenes weights) -> DSMAC interleave"
+}

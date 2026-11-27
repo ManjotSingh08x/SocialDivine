@@ -63,6 +63,12 @@ class DinoExtractor:
         if self.patch != config.DINO_PATCH:
             raise ValueError(f"patch size {self.patch} != config.DINO_PATCH {config.DINO_PATCH}")
 
+    def _blocks(self):
+        """Transformer blocks: model.layer (transformers 4.x) or model.model.layer (5.x, DINOv3ViTEncoder)."""
+        if hasattr(self.model, "layer"):
+            return self.model.layer
+        return self.model.model.layer
+
     # ------------------------------------------------------------------ forward
     @torch.inference_mode()
     def __call__(self, images_u8, layers: Iterable[int]) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
@@ -90,7 +96,7 @@ class DinoExtractor:
             for l in layers:
                 def hook(_mod, _inp, out, l=l):
                     captured[l] = out[0] if isinstance(out, tuple) else out
-                handles.append(self.model.layer[l - 1].register_forward_hook(hook))
+                handles.append(self._blocks()[l - 1].register_forward_hook(hook))
             self.model(pixel_values=x)
         finally:
             for hd in handles:

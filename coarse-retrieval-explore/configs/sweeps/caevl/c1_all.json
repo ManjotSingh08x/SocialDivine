@@ -1,0 +1,57 @@
+{
+ "name": "c1_all",
+ "base": {
+  "reranker": null,
+  "shortlist_n": 100,
+  "shortlist_nms": false,
+  "fuse_alpha": 1.0,
+  "top_k": 16,
+  "nms_tiles": 0.5,
+  "aspect": "squash",
+  "level_policy": "nearest",
+  "scorer": {
+   "type": "ext",
+   "name": "cvlad_all_conv4_c16",
+   "centre": true
+  }
+ },
+ "grid": {
+  "scorer": [
+   {
+    "type": "ext",
+    "name": "cvlad_all_conv4_c16",
+    "centre": true
+   },
+   {
+    "type": "ext",
+    "name": "cvlad_all_conv4_c32",
+    "centre": true
+   },
+   {
+    "type": "ext",
+    "name": "cvlad_all_conv4_c64",
+    "centre": true
+   },
+   {
+    "type": "ext",
+    "name": "cvlad_all_conv3_c32",
+    "centre": true
+   },
+   {
+    "type": "ext",
+    "name": "cvlad_all_conv3_c64",
+    "centre": true
+   }
+  ],
+  "aspect+level_policy": [
+   [
+    "squash",
+    "nearest"
+   ],
+   [
+    "native",
+    "cover"
+   ]
+  ]
+ }
+}
