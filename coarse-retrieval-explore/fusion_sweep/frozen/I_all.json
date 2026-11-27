@@ -1,0 +1,33 @@
+{
+ "row": "I",
+ "W": "all",
+ "pool": "c0_all:dsmac",
+ "members": [
+  "pipe",
+  "cfog",
+  "rift"
+ ],
+ "cfog_form": "peak",
+ "kind": "zw",
+ "N": 128,
+ "weights": [
+  0.1,
+  0.8,
+  0.1
+ ],
+ "variant": "zw(pipe+cfog+rift)@N128 w=0.1/0.8/0.1",
+ "tune": {
+  "R@1": 0.6777777777777778,
+  "R@2": 0.7611111111111111,
+  "R@4": 0.8444444444444444,
+  "R@8": 0.9055555555555556,
+  "R@16": 0.95,
+  "R@32": 0.95,
+  "R@64": 0.95,
+  "R@128": 0.95,
+  "median_rank": 1.0
+ },
+ "n_tune_frames": 180,
+ "upper_bound_tune": 0.95,
+ "name": "I_all: CAEVL (all-scenes weights) -> DSMAC interleave -> pipeline+CFOG+RIFT zw-fusion (top 128)"
+}

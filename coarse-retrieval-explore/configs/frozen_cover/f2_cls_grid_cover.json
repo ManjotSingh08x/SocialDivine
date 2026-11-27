@@ -1,0 +1,21 @@
+{
+ "id": "f2_cls_grid_cover",
+ "aspect": "native",
+ "scorer": {
+  "type": "cls",
+  "layer": 24,
+  "centre": true
+ },
+ "reranker": {
+  "type": "grid",
+  "store": "patch_L24_pca64_g16",
+  "params": {
+   "psr": true
+  }
+ },
+ "shortlist_n": 200,
+ "shortlist_nms": false,
+ "fuse_alpha": 0.5,
+ "notes": "frozen 23 Nov from sweeps/grid_native (tune100, best of 96): hit@16 0.73, median calls 7.5 | same settings, cover level rule",
+ "level_policy": "cover"
+}
