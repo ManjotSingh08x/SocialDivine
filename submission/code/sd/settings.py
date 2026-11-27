@@ -69,6 +69,8 @@ NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many
 # Handcrafted rerank of the coarse pool (sd/rerank.py): retrieval keeps its top RERANK_N after NMS, CFOG + RIFT
 # reorder them by z(cosine, CFOG peak, RIFT inliers), the first TOP_K go to fine matching. fine_tuning/caevl README,
 # CAEVL + centring, top 128, 320 test frames: funnel R@16 0.734 -> 0.888 (numpy on CPU; not yet timed on the Orin).
+TOKENS_DTYPE = "float16"             # tile descriptors in memory after centring (float32 doubles 1.4 GB on the full map)
+
 RERANK = "handcrafted"               # "none" | "handcrafted"
 RERANK_N = 128
 # Signals: pipe = -log(rank in the pool), cos = retrieval cosine (a DSMAC peak takes its nearest tile's), cfog = CFOG
