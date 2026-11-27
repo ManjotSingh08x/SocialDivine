@@ -154,3 +154,14 @@ def test_dsmac_peak_near_truth(monkeypatch):
     assert info["dsmac_peaks"] >= 1
     tl, tn = geo.local_to_latlon(true_e, true_n, lat0, lon0)
     assert geo.haversine_m(pk[0][0], pk[0][1], tl, tn) <= 0.5 * settings.TILE_PX * 2.0
+
+
+@pytest.mark.parametrize("r", [1, 7, 40])
+def test_separable_peak_filter_matches_square(r):
+    """dsmac.peaks' two 1-D max pools equal one (2r+1)^2 max pool (what cre used)."""
+    import torch.nn.functional as F
+    S = torch.from_numpy(np.random.default_rng(r).random((203, 157), dtype=np.float32))
+    sq = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
+    sep = F.max_pool2d(F.max_pool2d(S[None, None], (1, 2 * r + 1), stride=1, padding=(0, r)),
+                       (2 * r + 1, 1), stride=1, padding=(r, 0))[0, 0]
+    assert torch.equal(sq, sep)

@@ -89,7 +89,10 @@ def peaks(S, ok, nms_px, k):
     """Greedy NMS over local maxima -> [(y, x)] top-left positions, best first (cre/dsmac.peaks)."""
     S = torch.where(ok, S, torch.full_like(S, -1e9))
     r = max(1, int(nms_px))
-    mx = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
+    # separable (2r+1)^2 max filter: rows then columns, identical to one square max_pool2d at O(r) instead of O(r^2)
+    # per pixel (r = half a tile = 128 px when the disc is at the level GSD: 60 s -> < 1 s on the Orin)
+    mx = F.max_pool2d(S[None, None], (1, 2 * r + 1), stride=1, padding=(0, r))
+    mx = F.max_pool2d(mx, (2 * r + 1, 1), stride=1, padding=(r, 0))[0, 0]
     cand = torch.nonzero((S == mx) & ok)
     if cand.numel() == 0:
         return []
@@ -116,10 +119,11 @@ def template(q, gsd_c):
 
 
 class DSMAC:
-    def __init__(self, maps, device="auto"):
+    def __init__(self, maps, device="auto", cancel=None):
         from .models import pick_device
         self.maps = maps
         self.device = pick_device(device) if isinstance(device, str) else device
+        self.cancel = cancel          # threading.Event from Localiser (code/run's hard deadline)
 
     def __call__(self, q, g, lat_sc, lon_sc, k):
         """Top k DSMAC peaks over the search disc at level g: ([(lat, lon, score)] best first, info)."""
@@ -131,7 +135,7 @@ class DSMAC:
         R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
         S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
         img, val = self.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-        if not val.any() or not Vt.any():
+        if not val.any() or not Vt.any() or (self.cancel is not None and self.cancel.is_set()):
             return [], {"dsmac_peaks": 0}
 
         def run(dev):
@@ -177,5 +181,5 @@ def interleave(base, extra, k, tile_m, lat0, lon0):
     return [seq[i][0] for i in kept], [seq[i][1] for i in kept]
 
 
-def make_dsmac(maps, device="auto"):
-    return DSMAC(maps, device) if settings.DSMAC_INTERLEAVE > 0 else None
+def make_dsmac(maps, device="auto", cancel=None):
+    return DSMAC(maps, device, cancel) if settings.DSMAC_INTERLEAVE > 0 else None
