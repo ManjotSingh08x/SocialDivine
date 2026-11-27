@@ -78,11 +78,13 @@ RERANK_N = 128
 RERANK_SIGNALS = ("cos", "cfog", "rift")
 RERANK_WEIGHTS = (1.0, 1.0, 1.0)
 # DSMAC (sd/dsmac.py): gradient-orientation correlation over the whole search disc; its first DSMAC_INTERLEAVE peaks
-# are interleaved with the retrieval list before the rerank (0 = off). OFF: on our 400 real test frames, with the
-# equal-weight rerank, DSMAC pool vs cosine pool: R@1 0.73 vs 0.75, R@16 0.90 vs 0.90, R@32 0.92 vs 0.91 (16 frames
-# gained, 15 lost at 32), no altitude band clearly better, and it costs 1.1 s median / 7.4 s p90 per frame on the
-# Orin. (Manjot's +0.066 R@16 was on the 180/320 split with near-duplicate tune/test frames.) 16 = his il_16.
-DSMAC_INTERLEAVE = 0
+# are interleaved with the retrieval list before the rerank (0 = off; 16 = Manjot's il_16). ON: on the Orin the rerank
+# scores only the first ~53 of its pool within RERANK_BUDGET_S, and DSMAC puts the right tile among them. Same 236
+# real test frames, equal-weight rerank, Orin 15 W: DSMAC on (TOP_K 16) 1098 points vs off (TOP_K 32) 1047, 0 wrong
+# either way; 13 frames lost without it, all matched on the first candidate with it. (Offline, with every pool entry
+# scored, the two pools tied: R@32 0.92 vs 0.91.) Costs 1.1 s median / 7.4 s p90 per frame on the Orin. sd/dsmac.py
+# gives the same peaks as cre/dsmac.py on 16 real frames (100-2000 m), scores within 1e-6.
+DSMAC_INTERLEAVE = 16
 DSMAC_MIN_GSD = 1.6                  # correlate at max(level, this) m/px
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
