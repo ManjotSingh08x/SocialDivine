@@ -35,7 +35,7 @@ PY=../../../.venv/bin/python ./sweep.sh ../../../refdata/devset_offset ../../../
 ## Jetson (15 W, no jetson_clocks, nothing else on the GPU)
 
 ```bash
-./jetson_sync.sh push          # workstation: submission/ + pipemon/ -> box@white:~/socialdivine_manjot/ (+ builds pipemon)
+./jetson_sync.sh push          # workstation: submission/ + pipemon/ -> box@white:~/socialdivine_mirror/ (+ builds pipemon)
 ssh box@white.goose-salary.ts.net
 cd <mirror>/submission/scripts/jetson_ablations/jetson_ablations
 sudo ./4-2_figure_2_k_sweep.sh 20        # base sweep -> submission/runs/profiling/ (log: runs/profiling.log)

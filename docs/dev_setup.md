@@ -18,7 +18,7 @@ How we develop and test on our own hardware. For the organizers' evaluation envi
    source .venv/bin/activate
    ```
    When a tool's `analysis/requirements.txt` changes, re-run the `uv pip install` line. `.venv/` is git-ignored.
-2. Push to the private GitHub repo `ManjotSingh08x/SocialDivine`.
+2. Push to the private GitHub repo `<owner>/SocialDivine`.
 3. On the Jetson, run `git pull`. The clone uses a read-only SSH deploy key, so no token prompts.
 4. Run the tool on the Jetson. Its `run.sh` / `run_eval.sh` can run in the background, and `--attach` reconnects after an SSH drop.
 5. Copy results to the laptop with the tool's `analysis/pull_results.sh box@white.goose-salary.ts.net`, then analyse there.

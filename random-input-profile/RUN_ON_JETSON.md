@@ -54,18 +54,18 @@ The repository is private, so the Jetson needs read access to it. Your GitHub pa
 3. Clone only this branch. Type `yes` at the host-fingerprint prompt the first time.
    ```bash
    cd ~
-   git clone --branch drone-encoder-profiling --single-branch git@github.com:ManjotSingh08x/SocialDivine.git
+   git clone --branch drone-encoder-profiling --single-branch git@github.com:<owner>/SocialDivine.git
    cd ~/SocialDivine/random-input-profile
    ```
 
 **Alternative: HTTPS with a fine-grained personal access token.** Create it at GitHub → Settings → Developer settings → Fine-grained tokens, with these settings:
-- Resource owner: `ManjotSingh08x`
+- Resource owner: the repo owner
 - Repository access: *Only select repositories* → `SocialDivine`
 - Repository permissions → **Contents: Read-only**
 
 Then clone, entering your username and pasting the token as the password:
 ```bash
-git clone --branch drone-encoder-profiling --single-branch https://github.com/ManjotSingh08x/SocialDivine.git
+git clone --branch drone-encoder-profiling --single-branch https://github.com/<owner>/SocialDivine.git
 ```
 If this gives `403 … Write access to repository not granted`, the token was accepted but can't read this repo. Recreate it with the settings above.
 
@@ -85,8 +85,8 @@ Later, to pick up new changes: `cd ~/SocialDivine && git pull && cd random-input
 
 ```bash
 cd ~/SocialDivine
-git remote set-url origin git@github.com:ManjotSingh08x/SocialDivine.git
-ssh -T git@github.com        # expect "Hi ManjotSingh08x/SocialDivine! You've successfully authenticated"
+git remote set-url origin git@github.com:<owner>/SocialDivine.git
+ssh -T git@github.com        # expect "Hi <owner>/SocialDivine! You've successfully authenticated"
 git pull                     # no prompt from now on
 ```
 

@@ -2,16 +2,16 @@
 # Mirror this repo's submission/ (code + scripts) and pipemon/ to the Jetson, or pull run outputs back.
 # Run on the workstation.
 #
-#   ./jetson_sync.sh push [HOST]   -> HOST:~/socialdivine_manjot/{submission,pipemon}  (same layout as the repo)
-#   ./jetson_sync.sh pull [HOST]   <- HOST:~/socialdivine_manjot/submission/runs/*     into refdata/profiling/
+#   ./jetson_sync.sh push [HOST]   -> HOST:~/socialdivine_mirror/{submission,pipemon}  (same layout as the repo)
+#   ./jetson_sync.sh pull [HOST]   <- HOST:~/socialdivine_mirror/submission/runs/*     into refdata/profiling/
 #
 # On the Jetson the mirror links models/ and preprocess/ to ~/sd_submission/ (weights and the preprocess output
-# made by the same code), and gets pipemon built for arm64. Nothing outside ~/socialdivine_manjot is changed.
+# made by the same code), and gets pipemon built for arm64. Nothing outside ~/socialdivine_mirror is changed.
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd -- "$here/../../.." && pwd)"
 host="${2:-box@white.goose-salary.ts.net}"
-remote="${REMOTE_DIR:-socialdivine_manjot}"  # REMOTE_DIR: a second mirror for queued work (never touch a running one)
+remote="${REMOTE_DIR:-socialdivine_mirror}"  # REMOTE_DIR: a second mirror for queued work (never touch a running one)
 case "${1:-}" in
   push)
     # tracked code + scripts (+ the git-ignored code/XoFTR and trt_models/xoftr_static.onnx); no weights, no outputs

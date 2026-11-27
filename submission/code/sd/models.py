@@ -3,10 +3,13 @@
 Both load once from /data/models with no network access.
 """
 import json
+import hashlib
 import os
 import sys
+import tempfile
 import time
 
+import cv2
 import numpy as np
 import torch
 
@@ -68,6 +71,14 @@ class DinoEncoder:
             cfg = json.load(f)
         self.mean = torch.tensor(cfg["image_mean"], device=self.device).view(1, 3, 1, 1)
         self.std = torch.tensor(cfg["image_std"], device=self.device).view(1, 3, 1, 1)
+        # Fine-tuned encoder (fine_tuning/: shared LoRA merged into the weights). Present only if
+        # <model_dir>/finetune.json exists: then inputs are resized to its image_size, and queries get the
+        # thermal normalisation the model was trained with. Without the file nothing below changes.
+        self.ft = None
+        ft_path = os.path.join(model_dir, "finetune.json")
+        if os.path.isfile(ft_path):
+            with open(ft_path) as f:
+                self.ft = json.load(f)
         self.model = AutoModel.from_pretrained(model_dir, local_files_only=True)
         if self.model.config.model_type != "dinov3_vit":
             raise ValueError(f"{model_dir} is not a DINOv3 ViT checkpoint")
@@ -87,17 +98,68 @@ class DinoEncoder:
                 print(f"DINOv3 torch.compile unavailable, eager: {e!r}"[:300], file=sys.stderr, flush=True)
 
     @torch.inference_mode()
-    def __call__(self, tiles_u8):
+    def __call__(self, tiles_u8, valid=None, query=False):  # valid: CaevlEncoder's contract, unused here
         x = torch.from_numpy(np.ascontiguousarray(tiles_u8)).to(self.device)
         if x.ndim == 2:
             x = x[None]
-        x = x.float().div_(255).unsqueeze(1).expand(-1, 3, -1, -1)
-        x = ((x - self.mean) / self.std).to(self.dtype)
+        if self.ft is None:
+            x = x.float().div_(255).unsqueeze(1).expand(-1, 3, -1, -1)
+            x = ((x - self.mean) / self.std).to(self.dtype)
+        else:
+            x = self._prep_finetuned(x.float(), query)
         cls = self.model(pixel_values=x).last_hidden_state[:, 0].float()
         if not torch.isfinite(cls).all():
             raise FloatingPointError("DINOv3 produced non-finite tokens")
         cls = torch.nn.functional.normalize(cls, dim=1)
         return cls.cpu().numpy()
+
+    def _prep_finetuned(self, x, query):
+        """As fine_tuning/ trained it. Tiles (rgb modality): [0, 1], resize, ImageNet mean/std. Queries (thermal
+        modality): per-image p_low-p_high percentile stretch, resize, (x - mean) / std. Grey -> 3 channels."""
+        size = int(self.ft["image_size"])
+        if query:
+            th = self.ft["thermal"]
+            flat = x.flatten(1)
+            lo = torch.quantile(flat, th["p_low"] / 100.0, dim=1).view(-1, 1, 1)
+            hi = torch.quantile(flat, th["p_high"] / 100.0, dim=1).view(-1, 1, 1)
+            x = ((x - lo) / (hi - lo).clamp_min(1e-6)).clamp_(0, 1)
+        if query:
+            x = torch.nn.functional.interpolate(x.unsqueeze(1), size=(size, size), mode="bilinear",
+                                                align_corners=False, antialias=True)
+        else:  # training resized the uint8 tile with PIL (bilinear): do exactly that (tiles: preprocess only)
+            from PIL import Image
+            u8 = x.round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+            x = torch.from_numpy(np.stack([np.asarray(Image.fromarray(t).resize((size, size), Image.BILINEAR))
+                                           for t in u8])).to(self.device).float().unsqueeze(1) / 255.0
+        if query:
+            x = ((x - th["mean"]) / th["std"]).expand(-1, 3, -1, -1)
+        else:
+            x = (x.expand(-1, 3, -1, -1) - self.mean) / self.std
+        return x.to(self.dtype)
+
+
+class DinoCannyEncoder(DinoEncoder):
+    """Ablation: DINOv3 on the CAEVL edge maps (edges = 255, rest 0) instead of the grey image."""
+
+    def __call__(self, tiles_u8, valid=None, query=False):
+        from .caevl import edges
+
+        tiles_u8 = np.asarray(tiles_u8)
+        if tiles_u8.ndim == 2:
+            tiles_u8, valid = tiles_u8[None], None if valid is None else np.asarray(valid)[None]
+        thr = settings.CAEVL_CANNY_QUERY if query else settings.CAEVL_CANNY_TILE
+        blur = settings.CAEVL_QUERY_BLUR if query else 0.0
+        e = [edges(t, None if valid is None else valid[i], thr, blur) for i, t in enumerate(tiles_u8)]
+        return super().__call__((np.stack(e) * 255).astype(np.uint8))
+
+
+def make_encoder(kind=None, device="auto", **kw):
+    """Retrieval encoder named by settings.RETRIEVAL_ENCODER (or `kind`)."""
+    kind = kind or settings.RETRIEVAL_ENCODER
+    if kind == "caevl":
+        from .caevl import CaevlEncoder
+        return CaevlEncoder(device=device, **kw)
+    return {"dinov3": DinoEncoder, "dinov3_canny": DinoCannyEncoder}[kind](device=device, **kw)
 
 
 def _lower_config(c):
@@ -129,9 +191,15 @@ class XoFTRMatcher:
         model = XoFTR(config=cfg)
         # official checkpoint (trusted file); Lightning extras need weights_only=False
         ckpt = checkpoint or settings.XOFTR_CKPT
-        state = torch.load(ckpt, map_location="cpu", weights_only=False)
+        try:  # tensors only (no pickled code); older Lightning checkpoints with extras need the full loader
+            state = torch.load(ckpt, map_location="cpu", weights_only=True)
+        except Exception:
+            state = torch.load(ckpt, map_location="cpu", weights_only=False)
         drop_page_cache(ckpt)
-        model.load_state_dict(state["state_dict"] if "state_dict" in state else state, strict=True)
+        state = state["state_dict"] if "state_dict" in state else state
+        # Lightning-trained checkpoints (MINIMA's) prefix the model's keys with "matcher."
+        state = {k[len("matcher."):] if k.startswith("matcher.") else k: v for k, v in state.items()}
+        model.load_state_dict(state, strict=True)
         self.device = pick_device(device)
         self.model = model.eval().to(self.device)
         self.forward, self.backend, self.backend_info = self.model, "torch", {}
@@ -320,3 +388,91 @@ def warmup(encoder, matcher, log=print):
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     log(f"warm-up {time.time() - t:.1f} s")
+
+
+class MinimaMatcher:
+    """MINIMA matchers through MINIMA's own loader (load_model.py), path based as in its demo.py."""
+    CKPT = {"xoftr": "minima_xoftr.ckpt", "loftr": "minima_loftr.ckpt",
+            "sp_lg": "minima_lightglue.pth", "roma": "minima_roma.pth"}
+
+    def __init__(self, method, device="auto"):
+        method = method.replace("minima_", "")
+        import argparse
+        repo = os.path.abspath(settings.MINIMA_REPO)
+        # XoFTR's repo is also imported as the package "src": park its modules while MINIMA's own "src" loads
+        # (all MINIMA imports happen inside load_model), then put XoFTR's back
+        parked = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "src" or k.startswith("src.")}
+        if repo in sys.path:
+            sys.path.remove(repo)
+        sys.path.insert(0, repo)
+        # offline: RoMa's DINOv2 and SuperPoint weights come from models/minima, never from the network
+        os.environ.setdefault("SD_DINOV2_VITL14", os.path.join(settings.MINIMA_WEIGHTS, "dinov2_vitl14_pretrain.pth"))
+        os.environ.setdefault("SD_SUPERPOINT", os.path.join(settings.MINIMA_WEIGHTS, "superpoint_v1.pth"))
+        a = argparse.Namespace(match_threshold=settings.XOFTR_COARSE_THR, fine_threshold=settings.XOFTR_FINE_THR,
+                               thr=0.2, ckpt=os.path.join(settings.MINIMA_WEIGHTS, self.CKPT[method]), ckpt2="large")
+        cwd = os.getcwd()
+        os.chdir(repo)  # MINIMA uses relative third_party paths
+        try:
+            from load_model import load_model
+            self.m = load_model(method, a)  # path-based matcher, as in demo.py
+            w = self.m.__self__          # load_model returns the bound method from_paths
+            w.img0_size = None
+            w.img1_size = None
+            w.padding = False
+            self._rbd = None
+            if method == "sp_lg":  # in-memory path with the query's SuperPoint features cached (same maths)
+                from third_party.LightGlue.lightglue.utils import rbd
+                self._rbd, self.w = rbd, w
+        finally:
+            os.chdir(cwd)
+            sys.path.remove(repo)
+            for k in [k for k in sys.modules if k == "src" or k.startswith("src.")]:
+                del sys.modules[k]
+            sys.modules.update(parked)
+        self.tmp = tempfile.mkdtemp()
+        self.backend, self.backend_info, self.nonfinite = method, {}, 0
+        self._q = None
+
+    @staticmethod
+    def _u8(img, mask):
+        im = np.array(img, np.float32)
+        ok = mask & np.isfinite(im)
+        im[~ok] = im[ok].mean()
+        return (im.clip(0, 1) * 255).astype(np.uint8)
+
+    def _save(self, img, mask, name):
+        p = os.path.join(self.tmp, name)
+        cv2.imwrite(p, self._u8(img, mask))
+        return p
+
+    def _sp_lg(self, img0, mask0, img1, mask1):
+        """= from_paths on the PNGs (lossless), without the disk round trip; the query's SuperPoint features are
+        computed once per query image (the same for every candidate) instead of once per pair."""
+        w, m = self.w, self.w.model
+        a, b = self._u8(img0, mask0), self._u8(img1, mask1)
+        key = (a.shape, hashlib.blake2b(a.tobytes(), digest_size=16).digest())
+        t0, s0, _, _, _ = w.preprocess_image(a, w.device, resize=w.img0_size, df=w.df, padding=w.padding)
+        t1, s1, _, _, _ = w.preprocess_image(b, w.device, resize=w.img1_size, df=w.df, padding=w.padding)
+        with torch.no_grad():
+            if self._q is None or self._q[0] != key:
+                self._q = (key, m.extractor.extract(t0))
+            f0, f1 = self._q[1], m.extractor.extract(t1)
+            mt = m.matcher({"image0": f0, "image1": f1})
+            f0, f1, mt = [self._rbd(x) for x in (f0, f1, mt)]
+            idx = mt["matches"]
+            p0 = f0["keypoints"][idx[..., 0]].cpu().numpy() * s0
+            p1 = f1["keypoints"][idx[..., 1]].cpu().numpy() * s1
+            conf = mt["matching_scores0"][idx[..., 0]].cpu().numpy()
+        return (np.asarray(p0, np.float64).reshape(-1, 2), np.asarray(p1, np.float64).reshape(-1, 2),
+                np.asarray(conf).reshape(-1))
+
+    def __call__(self, img0, mask0, img1, mask1):
+        if self._rbd is not None and settings.SP_LG_FAST:
+            return self._sp_lg(img0, mask0, img1, mask1)
+        r = self.m(self._save(img0, mask0, "a.png"), self._save(img1, mask1, "b.png"))
+        return (np.asarray(r["mkpts0"], np.float64).reshape(-1, 2),
+                np.asarray(r["mkpts1"], np.float64).reshape(-1, 2),
+                np.asarray(r["mconf"]).reshape(-1))
+
+    def match_batch(self, img0, mask0, imgs1, masks1):
+        return [self(img0, mask0, i, m) for i, m in zip(imgs1, masks1)]

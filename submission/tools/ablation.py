@@ -99,7 +99,7 @@ def main():
     ap.add_argument("metadata")
     ap.add_argument("--score-py", required=True)
     ap.add_argument("--out", default="ablation_study.csv")
-    ap.add_argument("--min-inliers", type=int, default=40, help="MIN_INLIERS of the full run")
+    ap.add_argument("--min-inliers", type=int, default=40, help="MIN_INLIERS for the one-change variants (top1/top3/without_*): the shipped value")
     ap.add_argument("--extra", action="append", default=[], help="NAME=RUN_DIR of a separately run variant")
     a = ap.parse_args()
     global DEFAULT_MIN
@@ -128,12 +128,12 @@ def main():
     variant("no_reject", reject=False)
     variant("top1", ranks=1)
     variant("top3", ranks=3)
-    for t in (10, 15, 25, 40, 60, 100):
+    for t in (10, 15, 20, 24, 25, 28, 30, 35, 40, 60, 100):
         variant(f"inliers>={t}", min_inliers=t)
     variant(f"inliers_only>={a.min_inliers}", only_inliers=True, min_inliers=a.min_inliers)
     for check in ("ratio", "scale", "rot", "inside", "prior"):
         variant(f"without_{check}_check", ignore=(check,))
-    for t in (25, 40, 60):
+    for t in (25, 30, 40, 60):
         variant(f"without_ratio,inliers>={t}", ignore=("ratio",), min_inliers=t)
     for spec in a.extra:
         name, run = spec.split("=", 1)

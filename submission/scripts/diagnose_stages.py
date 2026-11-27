@@ -120,12 +120,20 @@ def rank_stats(name, ranks, ks):
             f"best {min(found)}, worst {max(found)} | recall {rec}")
 
 
+def accepted(pair):
+    """match_candidate gives (MATCHER result, MATCHER2 result): the MATCHER2 one when it accepted, else MATCHER's."""
+    r, r2 = pair
+    return r2 if r2 is not None and r2["ok"] else r
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dataset")
     ap.add_argument("out")
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--viz", type=int, default=8)
+    ap.add_argument("--skip-fine", action="store_true", help="skip matching every top-K candidate (no budget)")
+    ap.add_argument("--skip-oracle", action="store_true", help="skip the crop at the true footprint centre")
     a = ap.parse_args()
     meta_path = os.path.join(a.dataset, "metadata.csv")
     if not os.path.isfile(meta_path):
@@ -157,7 +165,7 @@ def main():
         e, n = geo.approx_offsets_m(lats, lons, lat_sc, lon_sc)
         radius = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
         near = np.flatnonzero(e * e + n * n <= radius * radius)
-        qt = loc.query_descriptor(q["preview"])  # centred as in serve when settings.CENTRE_DESCRIPTORS
+        qt = loc.query_descriptor(q["preview"], q["preview_valid"])  # centred as in serve when settings.CENTRE_DESCRIPTORS
         scores = toks[near] @ qt
         fe, fn = geo.approx_offsets_m(lats[near], lons[near], fc_lat, fc_lon)
         d = np.hypot(fe, fn)
@@ -176,8 +184,8 @@ def main():
         # ---- fine: every top-K candidate (no time budget, no early stop: the full picture) ----
         qimg, qmask, quav, g_m, wc, hc = match_prep(q, g)
         fine = []
-        for k, (la, lo, sc) in enumerate(cands):
-            res = loc.match_candidate(qimg, qmask, quav, g_m, la, lo, wc, hc, lat_sc, lon_sc)
+        for k, (la, lo, sc) in enumerate([] if a.skip_fine else cands):
+            res = accepted(loc.match_candidate(qimg, qmask, quav, g_m, la, lo, wc, hc, lat_sc, lon_sc))
             err = float(geo.haversine_m(res["lat"], res["lon"], lat_gt, lon_gt)) if res and "lat" in res else None
             fine.append((k + 1, res, err))
         good = [k for k, res, err in fine if err is not None and err <= 4 * sig]
@@ -192,7 +200,8 @@ def main():
                        for k, res, err in fine))
 
         # ---- oracle: crop centred on the true footprint centre ----
-        o = loc.match_candidate(qimg, qmask, quav, g_m, fc_lat, fc_lon, wc, hc, lat_sc, lon_sc)
+        o = None if a.skip_oracle else accepted(loc.match_candidate(qimg, qmask, quav, g_m, fc_lat, fc_lon, wc, hc,
+                                                                    lat_sc, lon_sc))
         o_err = float(geo.haversine_m(o["lat"], o["lon"], lat_gt, lon_gt)) if o and "lat" in o else None
         rec.update(oracle_inliers=o["inliers"] if o else None, oracle_ok=bool(o and o["ok"]),
                    oracle_err_sigma=round(o_err / sig, 2) if o_err is not None else None,
@@ -206,7 +215,8 @@ def main():
                    final_err_sigma=round(f_err / sig, 2) if f_err is not None else None,
                    points=points(f_err, sig) if status == "match" else 0,
                    points_if_answered=points(f_err, sig), conf=round(conf or 0, 3),
-                   serve_seconds=round(time.time() - t1, 2), tried=len(info.get("tried", [])))
+                   serve_seconds=round(time.time() - t1, 2), tried=len(info.get("tried", [])),
+                   rerank_s=info.get("rerank_s"), by=info.get("by", settings.MATCHER if status == "match" else ""))
         recs.append(rec)
 
         if i < a.viz:
@@ -248,7 +258,9 @@ def main():
     lines = [
         f"{a.dataset} | {n} frames | TOP_K {settings.TOP_K} | MIN_INLIERS {settings.MIN_INLIERS} | "
         f"MIN_INLIER_RATIO {settings.MIN_INLIER_RATIO} | XoFTR {settings.XOFTR_BACKEND} | "
-        f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} | prior offset median "
+        f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} | encoder {settings.RETRIEVAL_ENCODER} | "
+        f"rerank {settings.RERANK} (top {settings.RERANK_N}) | matcher {settings.MATCHER} + {settings.MATCHER2 or '-'} | "
+        f"deadline {settings.DEADLINE_S} s | prior offset median "
         f"{statistics.median(x['prior_offset_m'] for x in recs):.0f} m",
         rank_stats("COARSE rank of the right tile among all tiles in the disc", [x["coarse_rank_all"] for x in recs],
                    (1, 3, 8, 20, 32, 100)),

@@ -13,6 +13,7 @@ Examples:
   python prepare_reference.py scene.tif out/ --gsd 0.3 0.6 1.2 1.5 --min-valid 0.95
   python prepare_reference.py scene.tif out/                         # native GSD only
   python prepare_reference.py scene.tif out/ --bands 3 2 1 --gsd 0.6
+  python prepare_reference.py scene.tif out/ --levels levels.json   # sqrt(2) ladder from gsd_ladder.py
 """
 import argparse
 import csv
@@ -202,6 +203,8 @@ def main():
     ap.add_argument("--gsd", type=float, nargs="+", default=None,
                     help="one or more target GSDs in CRS units/pixel (metres for UTM), e.g. --gsd 0.3 0.6 1.2 1.5. "
                          "Default: native resolution only")
+    ap.add_argument("--levels", default=None,
+                    help="levels.json from gsd_ladder.py (sqrt(2) ladder); its gsd_m list replaces --gsd")
     ap.add_argument("--stretch", choices=["percentile", "minmax", "none"], default=None,
                     help="8-bit scaling. Default: none for uint8 input, percentile otherwise")
     ap.add_argument("--pmin", type=float, default=2.0)
@@ -212,6 +215,12 @@ def main():
     ap.add_argument("--prefix", default="tile")
     a = ap.parse_args()
 
+    if a.levels:
+        if a.gsd:
+            sys.exit("Pass either --gsd or --levels, not both.")
+        with open(a.levels) as f:
+            a.gsd = sorted(float(g) for g in json.load(f)["gsd_m"])
+        print(f"Levels from {a.levels}: {', '.join(f'{g:g}' for g in a.gsd)}")
     if os.path.isdir(a.input):
         sys.exit(f"{a.input} is a folder. Pass the path of the .tif file itself.")
     if a.overlap >= a.tile:

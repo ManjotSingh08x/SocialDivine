@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the mid-term evidence of team 0000 on a Jetson Orin NX 16 GB in 15 W mode.
+# Reproduce the mid-term evidence of team 4389 on a Jetson Orin NX 16 GB in 15 W mode.
 #
 #   KIT=<team_kit> SUB=<team folder holding frozen/> MAP=<dev map dir> DEV=<dev set dir> ./reproduce.sh
 #
