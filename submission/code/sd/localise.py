@@ -7,6 +7,7 @@ images except loaded data.
 import math
 import os
 import sys
+import threading
 import time
 
 import cv2
@@ -98,7 +99,8 @@ class Localiser:
             self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
         else:
             self.matcher = MinimaMatcher(settings.MATCHER, device)
-        self.reranker = make_reranker(self.maps, device)
+        self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
+        self.reranker = make_reranker(self.maps, device, self.cancel)
         self.dsmac = make_dsmac(self.maps, device)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
@@ -154,7 +156,7 @@ class Localiser:
         return g, cands[:settings.TOP_K]
 
     # -- fine ---------------------------------------------------------------------
-    def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
+    def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, t0=None):
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
         if smask.mean() < 0.2:
             return None, None
@@ -164,6 +166,9 @@ class Localiser:
             r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
                                        min_inliers=settings.MIN_INLIERS2)
             if r2["ok"]:
+                return None, r2
+            # the MATCHER pass of this candidate would start past the deadline: skip it (the SP+LG result stands)
+            if self.cancel.is_set() or (t0 is not None and time.time() - t0 > settings.DEADLINE_S):
                 return None, r2
         p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
         return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
@@ -242,13 +247,13 @@ class Localiser:
         B = max(1, int(settings.XOFTR_BATCH))
         if B == 1:  # one candidate at a time (the validated path)
             for k, (lat_t, lon_t, score) in enumerate(cands):
-                if time.time() - t0 + slowest > settings.DEADLINE_S:
+                if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
                     info["stopped_at"] = k
                     break
                 t = time.time()
                 # crop centred on the candidate footprint centre; quav is relative to the query image,
                 # whose centre is the footprint centre (extent symmetric about it)
-                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc, t0)
                 slowest = max(slowest, time.time() - t)
                 if r2 is not None:
                     tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
@@ -262,7 +267,7 @@ class Localiser:
                     break
         else:  # XOFTR_BATCH candidates per XoFTR call: all crops of one image have the same size (wc x hc)
             for k0 in range(0, len(cands), B):
-                if time.time() - t0 + slowest > settings.DEADLINE_S:  # slowest = slowest chunk so far
+                if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():  # slowest = chunk so far
                     info["stopped_at"] = k0
                     break
                 t = time.time()
