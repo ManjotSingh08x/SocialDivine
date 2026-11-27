@@ -141,9 +141,7 @@ STRONG_INLIERS = 120                 # stop trying candidates after a match this
 
 # ---- time budget -----------------------------------------------------------
 DEADLINE_S = 29.0                    # start a candidate only if elapsed + the slowest so far fits by this: use the whole 30 s
-                                     # (24 -> 27 s took final-improve's 440 held-out frames 1722 -> 1902 points)
-HARD_DEADLINE_S bounds an overrun. final-improve: 24 -> 27 s
-                                     # (with TOP_K 32) took the 440 held-out frames 1722 -> 1902 points, max 26.8 s
+                                     # (24 -> 27 s with TOP_K 32 took final-improve's 440 held-out frames 1722 -> 1902)
 HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if nothing accepted) whatever localise is
                                      # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
                                      # frames. Orin syn400 had 4 late answers (33-38 s) without it
