@@ -172,9 +172,10 @@ def fuse(signals, weights=None):
 
 
 class HandcraftedReranker:
-    def __init__(self, maps, device="auto"):
+    def __init__(self, maps, device="auto", cancel=None):
         from .models import pick_device
         self.maps = maps
+        self.cancel = cancel          # threading.Event from Localiser: code/run's hard deadline passed, stop scoring
         self.device = pick_device(device) if isinstance(device, str) else device
         self.signals = tuple(settings.RERANK_SIGNALS)
         bad = set(self.signals) - {"pipe", "cos", "cfog", "rift"}
@@ -212,8 +213,10 @@ class HandcraftedReranker:
         B = max(1, int(settings.RERANK_BATCH))
         feats, rift = [None] * n, np.full(n, math.nan)
 
+        stop = lambda: time.time() > t_end or (self.cancel is not None and self.cancel.is_set())  # noqa: E731
+
         def work(i, pc):
-            if time.time() > t_end:
+            if stop():
                 return i, None, math.nan
             tg, tv = tiles[i]
             feat = hc.cfog_features(tg, tv, P["cfog_orients"], P["cfog_sigma"]) if use_cfog else None
@@ -225,7 +228,7 @@ class HandcraftedReranker:
 
         futs = []
         for b in range(0, n, B):   # phase congruency of a batch on the GPU while the CPU threads work on the last
-            if time.time() > t_end:
+            if stop():
                 break
             idx = list(range(b, min(b + B, n)))
             pcs = self._pc(np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])) \
@@ -255,9 +258,9 @@ class HandcraftedReranker:
         return [cands[i] for i in order], info
 
 
-def make_reranker(maps, device="auto"):
+def make_reranker(maps, device="auto", cancel=None):
     if settings.RERANK == "none":
         return None
     if settings.RERANK == "handcrafted":
-        return HandcraftedReranker(maps, device)
+        return HandcraftedReranker(maps, device, cancel)
     raise ValueError(f"RERANK = {settings.RERANK!r}: expected 'none' or 'handcrafted'")

@@ -19,10 +19,13 @@ os.environ.setdefault("GDAL_CACHEMAX", "512")
 def main():
     if sys.argv[1:] != ["serve"]:
         sys.exit("usage: run serve")
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
     from sd import settings
     from sd.localise import Localiser, log
 
     loc = Localiser()
+    worker = ThreadPoolExecutor(1)   # localise runs here so the answer can go out at HARD_DEADLINE_S whatever it is doing
+    prev = None
     print("READY", flush=True)
     header = next(csv.reader([sys.stdin.readline()]))
     for line in iter(sys.stdin.readline, ""):
@@ -31,11 +34,26 @@ def main():
             continue
         meta = dict(zip(header, next(csv.reader([line]))))
         name = meta["filename"]
+        if prev is not None and not prev.done():   # a cancelled image still finishing its current step: never overlap
+            try:
+                prev.result()
+            except Exception:
+                pass
+        loc.cancel.clear()
+
+        def job(path=os.path.join(settings.IMAGES_DIR, name), meta=meta, t0=t0):
+            try:
+                return loc.localise(path, meta, t0)
+            except Exception as e:  # one bad image must not end the run
+                log(f"{name}: {e!r}")
+                return "no_match", None, None, None, {}
+
+        prev = worker.submit(job)
         try:
-            status, lat, lon, conf, info = loc.localise(os.path.join(settings.IMAGES_DIR, name), meta, t0)
-        except Exception as e:  # one bad image must not end the run
-            log(f"{name}: {e!r}")
-            status, lat, lon, conf, info = "no_match", None, None, None, {}
+            status, lat, lon, conf, info = prev.result(timeout=max(0.0, settings.HARD_DEADLINE_S - (time.time() - t0)))
+        except FutureTimeout:
+            loc.cancel.set()                         # rerank / fine loops stop at their next check
+            status, lat, lon, conf, info = "no_match", None, None, None, {"hard_deadline": True}
         if lat is None:
             print(f"RESULT,{name},no_match,,,", flush=True)
         else:
