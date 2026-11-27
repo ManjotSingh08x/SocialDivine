@@ -140,8 +140,9 @@ STRONG_INLIERS = 120                 # stop trying candidates after a match this
 
 # ---- time budget -----------------------------------------------------------
 DEADLINE_S = 24.0                    # SPEC limit 30 s from the row; final-improve used 27 s (440 held-out max 26.8 s)
-HARD_DEADLINE_S = 28.0               # code/run answers by this (no_match if nothing accepted) whatever localise
-                                     # is doing; Orin syn400 had 4 late answers (33-38 s) without it
+HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if nothing accepted) whatever localise is
+                                     # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
+                                     # frames. Orin syn400 had 4 late answers (33-38 s) without it
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
