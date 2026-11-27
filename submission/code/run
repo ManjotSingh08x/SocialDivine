@@ -54,6 +54,7 @@ def main():
         except FutureTimeout:
             loc.cancel.set()                         # rerank / fine loops stop at their next check
             status, lat, lon, conf, info = "no_match", None, None, None, {"hard_deadline": True}
+            info["answered_at_s"] = round(time.time() - t0, 3)   # how close to HARD_DEADLINE_S the answer left
         if lat is None:
             print(f"RESULT,{name},no_match,,,", flush=True)
         else:
