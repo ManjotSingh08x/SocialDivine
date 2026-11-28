@@ -37,6 +37,42 @@ The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `M
 | CAEVL, other checkpoints | `caevl/` (stage-1 AE, held-out model; Chayan's 180-frame query means, reference only, no `encoder` key) | see `caevl/MANIFEST.json` | same | |
 | SP+LG fine-tuned | — | — | none yet; zero-shot SP+LG ships until one exists | |
 
+## Final numbers for this branch (`xeon-integrate`, 28 Nov)
+
+| Where | Frames | Points | Accuracy | Answered | Wrong | Time per frame | Memory peak |
+|---|---|---|---|---|---|---|---|
+| **Orin NX 15 W, team harness** | 400 real test | **1965** | **0.491** | 248 | **0** | mean 18.0 s, max 28.7 s | 12.7 GB |
+| Orin NX 15 W, team harness | 800 synthetic (test only) | see the PR | | | | | |
+| **kratos, `scripts/diagnose_stages.py`** | 400 test | **2066** | **0.516** | 260 | **0** | mean 6.6 s, max 14.8 s | – |
+| kratos, same script, `xeon-optimize` today | 400 test | 1877 | 0.469 | 234 | 0 | mean 5.0 s, max 10.1 s | – |
+
+Orin by altitude:
+
+| Band | Answered | Points | Accuracy |
+|---|---|---|---|
+| 0–300 m | 65% | 476 | 0.541 |
+| 300–1000 m | 80% | 1054 | 0.659 |
+| 1000–2000 m | 44% | 397 | 0.315 |
+| ≥ 2000 m | 27% | 38 | 0.146 |
+
+Run-to-run noise on the Orin is about ±20 points: this configuration scored 1974, 1955 and 1965.
+
+Coarse retrieval (kratos, test400, right tile within half a tile, current coarse stage):
+
+| Stage | R@1 | R@4 | R@16 | R@32 | R@64 | R@128 |
+|---|---|---|---|---|---|---|
+| CAEVL cosine | 0.168 | 0.375 | 0.730 | 0.812 | 0.873 | 0.922 |
+| + DSMAC il_16 (≥ 3.2 m/px) | 0.168 | 0.512 | 0.828 | 0.902 | 0.938 | 0.963 |
+| **+ CFOG/RIFT rerank (all 128 scored)** | **0.780** | **0.870** | **0.935** | **0.950** | **0.963** | **0.963** |
+
+R@1 by band: 0–300 m 0.818, 300–1000 m 0.900, 1000–2000 m 0.698, ≥ 2000 m 0.308.
+- **0–300 m:** 12 of 88 frames never have the right tile in the pool.
+- **Above 1000 m:** the tile is in the pool (98–100%) but often not first.
+
+MixVPR (`mixvpr_all_scenes_vicregl.pt`, Akul) in the same coarse stage, query edges chosen on tune100: test400 R@1 0.772,
+R@16 0.922, R@32 0.938, R@128 0.955. Against CAEVL, paired at R@1 it gained 17 frames and lost 20. That is level or
+slightly below, so CAEVL stays (PR #8 comment).
+
 ## Latest results: Orin NX, 15 W, the harness, the 400 real test frames (27–28 Nov)
 
 All runs: `team_kit/harness/evaluate.py`, full Cartosat-3 map (711,775 tiles), 0 wrong answers, 0 restarts. Each row
