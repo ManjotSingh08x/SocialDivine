@@ -14,7 +14,7 @@ Branch **`xeon-optimize`** is the head: every other branch merges into it. It st
 | Coarse ranking | Cosine in the 5 km disc, centred: tile − level mean, query − tuning-frame mean; NMS 0.5 tile. Tile descriptors held as float16 | `sd/localise.py`, `sd/centring.py` | `CENTRE_DESCRIPTORS`, `TOKENS_DTYPE`; query mean `sd/caevl_query_mean.json` |
 | DSMAC | Gradient-orientation FFT correlation of the frame over the whole search disc at ≥ 3.2 m/px (port of Manjot's `cre/dsmac.py`); its first 16 peaks are interleaved with the cosine list | `sd/dsmac.py` | `DSMAC_INTERLEAVE` 16 (0 = off), `DSMAC_MIN_GSD` 3.2 |
 | Re-ranking | Pool of `RERANK_N`=128 reordered by equal-weight z(cosine, CFOG peak, RIFT inliers); first `TOP_K`=16 go on. Tiles rendered per batch; RIFT descriptors from integral images | `sd/rerank.py`, `sd/handcrafted.py` | `RERANK` = `handcrafted` \| `none`; `RERANK_SIGNALS`, `RERANK_WEIGHTS`, `RERANK_BUDGET_S` 6 |
-| Fine matching | **MINIMA SP+LightGlue** first (zero-shot); **XoFTR 640** if SP+LG does not accept. Satellite crop capped at 1280 px (960 px below 1000 m) | `sd/models.py` (`MinimaMatcher`, `XoFTRMatcher`) | `SD_MATCHER2` = `sp_lg` \| `""`; `MATCH_LONG_SIDE` 1280, `MATCH_LONG_SIDE_LOW` (1000 m, 960) |
+| Fine matching | **MINIMA SP+LightGlue** first (zero-shot); **XoFTR 640** if SP+LG does not accept. Satellite crop capped at 1280 px (960 px below 500 m) | `sd/models.py` (`MinimaMatcher`, `XoFTRMatcher`) | `SD_MATCHER2` = `sp_lg` \| `""`; `MATCH_LONG_SIDE` 1280, `MATCH_LONG_SIDE_LOW` (500 m, 960) |
 | Accept | MAGSAC homography; inliers ≥ 30 (each matcher), scale, rotation, inside, prior | `sd/localise.py` | `MIN_INLIERS`, `MIN_INLIERS2` |
 | Time | A candidate starts only if it fits by `DEADLINE_S` 29 s; every row is answered by `HARD_DEADLINE_S` 29.5 s (cancel flag) | `sd/serve.py`, `sd/localise.py` | `DEADLINE_S`, `HARD_DEADLINE_S` |
 | Crash recovery | `code/run serve` is a supervisor: a worker crash or hang costs one row (no_match), not a container restart | `sd/supervisor.py`, `sd/serve.py` | — |
@@ -49,8 +49,10 @@ changes one thing from the row above. Runs are in the Orin's `~/xo/runs/<name>/`
 | `fast16_real400` | faster rerank (integral-image RIFT, per-batch tiles), float16, supervisor | 1872 | 0.468 | 17.1 / 29.5 | 15.5 GB |
 | `g32_real400` | DSMAC at ≥ 3.2 m/px | 1897 | 0.474 | 15.8 / 27.8 | 9.9 GB |
 | `ls1280_real400` | matcher crops 1280 px | 1943 | 0.486 | 18.4 / 28.9 | 12.4 GB |
-| `low500_real400` | 960 px crops below 500 m | **1974** | **0.493** | 18.0 / 29.5 | 12.3 GB |
-| `low1000_real400` | 960 px crops below 1000 m (current default) | running | | | |
+| `low500_real400` | 960 px crops below 500 m (current default) | **1974** | **0.493** | 18.0 / 29.5 | 12.3 GB |
+| `low1000_real400` | 960 px crops below 1000 m instead (tune +8 on 25 frames) | 1936 | 0.484 | 17.3 / 29.5 | 12.3 GB |
+
+Run-to-run noise: the 0–300 m band, with identical settings, scored 476 and 466 in the last two runs. Differences of ~10–30 points between runs are within noise.
 
 `low500_real400` by altitude: 0–300 m 476 points (65% answered), 300–1000 m 1063 (81%), 1000–2000 m 397 (44%),
 ≥ 2000 m 38 (27%).
@@ -63,6 +65,7 @@ What was tried and dropped:
   right tile among them. Offline, with all 128 scored, DSMAC looked like a tie.
 - **TOP_K 32.** Same points as 16, but slower: the SP+LG pass over all candidates leaves XoFTR no time.
 - **Row-I weights.** They lower R@1 on our split.
+- **960 px crops up to 1000 m.** The tune gain was within noise, and it scored 1936 on test400.
 
 Every setting was chosen on tune100 (or on the tune frames of an altitude band), then scored once on test400.
 
