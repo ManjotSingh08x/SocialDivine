@@ -1,0 +1,40 @@
+# Automatic reference preprocessing
+
+One command turns the released raw reference region into the artefacts folder that both containers load:
+```
+./run_preprocessing.sh <raw_reference_dir> <artefacts_dir>
+```
+The command:
+1. builds the image from this folder, unless it exists. It is the same image as `container_gpu/`: x86_64, NVIDIA GPU.
+2. runs `code/preprocess /raw /art` in it with `--network none`.
+
+It is fully automatic: no prompts, annotation or manual steps. Every model, weight and dependency is in the image.
+
+## What it does (code/sd/build.py)
+1. **Map copy:** finds every georeferenced raster under `<raw_reference_dir>` (`.tif`, `.jp2`, `.vrt`, recursively)
+   and writes a lossless copy into `<artefacts_dir>/map/`. The copy is DEFLATE with a horizontal predictor and 256 px
+   tiles, with the same pixels, georeferencing and nodata.
+2. **Pyramid:** a per-map grey stretch, then a uint8 pyramid (`pyramid/`).
+3. **Tiles:** a fixed tile grid at 11 ground-resolution levels (0.57 to 18 m/px; `tiles.npy`).
+4. **Descriptors:**
+   - the CAEVL descriptor of every tile (`tokens.npy`, float16);
+   - per-level descriptor means for centring (`sat_means.npz`);
+   - `index.json`.
+5. **Logs:** `preprocess.log`, timed steps written by the pipeline, and `run_preprocessing.log`, the start, end and
+   total wall-clock time.
+
+Nothing is fitted to the released region beyond this. The CAEVL weights and the query-centring constant were fixed on
+the development region before release.
+
+## Expected runtime and resources
+Measured on the development region (7 Cartosat-3 PAN scenes, about 25 GB of rasters, 711,775 tiles) — see the table.
+
+| | |
+|---|---|
+| GPU | any CUDA GPU with ≥ 8 GB memory (CAEVL is a small CNN) |
+| CPU / RAM | ≥ 8 cores, ≥ 32 GB RAM |
+| Disk | artefacts ≈ size of the raw rasters (lossless copy) + ≈ 2 GB per 700k tiles |
+| Wall-clock | FILLED_AFTER_MEASUREMENT |
+
+The artefacts are plain files (GeoTIFF, `.npy`, `.npz`, JSON). Both containers load them as they are; neither needs a
+platform-specific file such as a TensorRT engine.
