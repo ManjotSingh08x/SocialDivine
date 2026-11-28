@@ -55,8 +55,10 @@ SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of
 SEARCH_MARGIN_M = 500.0
 # Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:
 # 868 -> 1020 points from K = 8 to 16, 0 wrong; worst image 23.6 s. Fits the 24 s deadline only with fp16 XoFTR.
-TOP_K = 16                           # final-improve used 32 with a 27 s deadline (440 held-out: 1722 -> 1902 points);
-                                     # re-tune with the rerank on (it spends part of the budget, changes the order)
+TOP_K = 16                           # candidates offered to fine matching. Orin, 400 real frames: 16 and 32 both 1872 points, 0 wrong; 16 averages 17.1 s/frame vs 20.0 s
+                                     # Orin, 400 real frames, TOP_K 16: unanswered frames tried all 16 and stopped at
+                                     # a median 19.6 s of the 30 s. DSMAC pool R@16 0.915 -> R@32 0.955 (test400).
+                                     # final-improve: 16 -> 32 with 27 s took the 440 held-out 1722 -> 1902, 0 wrong.
 # Centred descriptors (sd/centring.py): query - thermal mean of the 60 tuning frames, tile - its level's mean,
 # then L2-normalise. 440 held-out frames: right tile in the top 8 27.3 % -> 33.6 %, +220 points, no extra time.
 CENTRE_DESCRIPTORS = True
