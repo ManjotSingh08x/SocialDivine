@@ -38,18 +38,25 @@ def grey_bands(ds):
     return [1, 2, 3]
 
 
-def _interp_grid(g, h, w):
-    """Bilinear upsampling of a (CTRL, CTRL) grid sampled at linspace(0, w-1) x linspace(0, h-1)."""
-    xs = np.linspace(0, CTRL - 1, w)
-    ys = np.linspace(0, CTRL - 1, h)
+def _interp_weights(n, lo=0, hi=None):
+    """(hi-lo, CTRL) linear-interpolation weights of output samples lo..hi-1 of linspace(0, CTRL-1, n)."""
+    hi = n if hi is None else hi
+    xs = np.linspace(0, CTRL - 1, n)[lo:hi]
     x0 = np.minimum(xs.astype(int), CTRL - 2)
-    y0 = np.minimum(ys.astype(int), CTRL - 2)
-    fx, fy = (xs - x0)[None, :], (ys - y0)[:, None]
-    a = g[y0][:, x0]
-    b = g[y0][:, x0 + 1]
-    c = g[y0 + 1][:, x0]
-    d = g[y0 + 1][:, x0 + 1]
-    return ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy).astype(np.float32)
+    fx = xs - x0
+    A = np.zeros((len(xs), CTRL))
+    A[np.arange(len(xs)), x0] = 1 - fx
+    A[np.arange(len(xs)), x0 + 1] = fx
+    return A
+
+
+def _interp_grid(g, h, w, rows=(0, None), cols=(0, None)):
+    """Bilinear upsampling of a (CTRL, CTRL) grid sampled at linspace(0, w-1) x linspace(0, h-1); optionally only
+    the output window rows[0]:rows[1] x cols[0]:cols[1]. Separable: Ay @ g @ Ax.T (float64, as the direct form)."""
+    return (_interp_weights(h, *rows) @ np.asarray(g, np.float64) @ _interp_weights(w, *cols).T).astype(np.float32)
+
+
+_U8_LUT = np.concatenate([[0.0], (np.arange(1, 256) - 1) / 254]).astype(np.float32)   # pyramid uint8 -> [0, 1]
 
 
 class MapSource:
@@ -109,7 +116,7 @@ class MapSource:
             pc0, pr0 = c0 // f, r0 // f
             pc1, pr1 = min(p.shape[1], -(-c1 // f)), min(p.shape[0], -(-r1 // f))
             block = np.asarray(p[pr0:pr1, pc0:pc1])
-            src = np.where(block > 0, (block.astype(np.float32) - 1) / 254, 0).astype(np.float32)
+            src = _U8_LUT[block]
             valid = block > 0
             mx = (col / f - pc0 - 0.5)
             my = (row / f - pr0 - 0.5)
@@ -118,11 +125,32 @@ class MapSource:
             src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
             mx = (col - c0) / sx - 0.5
             my = (row - r0) / sy - 0.5
-        map_x, map_y = _interp_grid(mx, h, w), _interp_grid(my, h, w)
-        img = cv2.remap(src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        # only the output window this file can cover: control points that land inside the source block, plus one
+        # control cell around them (the mapping is smooth between control points); the rest stays 0 / invalid.
+        # A control point counts as inside when it is within one control cell (in source pixels) of the block, so
+        # every output pixel that samples the block lies in a cell with an inside corner.
+        sh, sw = src.shape
+        cell = 2 + max(float(np.abs(np.diff(mx, axis=1)).max()), float(np.abs(np.diff(my, axis=0)).max()),
+                       float(np.abs(np.diff(mx, axis=0)).max()), float(np.abs(np.diff(my, axis=1)).max()))
+        inside = (mx > -cell) & (mx < sw + cell) & (my > -cell) & (my < sh + cell)
+        img = np.zeros((h, w), np.float32)
+        cov_ok = np.zeros((h, w), bool)
+        if not inside.any():
+            return img, cov_ok
+        ii, jj = np.nonzero(inside)
+        cu, cv_ = np.linspace(0, w - 1, CTRL), np.linspace(0, h - 1, CTRL)
+        u0 = int(math.floor(cu[max(jj.min() - 1, 0)]))
+        u1 = int(math.ceil(cu[min(jj.max() + 1, CTRL - 1)])) + 1
+        v0 = int(math.floor(cv_[max(ii.min() - 1, 0)]))
+        v1 = int(math.ceil(cv_[min(ii.max() + 1, CTRL - 1)])) + 1
+        map_x = _interp_grid(mx, h, w, (v0, v1), (u0, u1))
+        map_y = _interp_grid(my, h, w, (v0, v1), (u0, u1))
+        img[v0:v1, u0:u1] = cv2.remap(src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                                      borderValue=0)
         cov = cv2.remap(valid.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR,
                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        return img, cov >= 0.999
+        cov_ok[v0:v1, u0:u1] = cov >= 0.999
+        return img, cov_ok
 
 
 class MapSet:
