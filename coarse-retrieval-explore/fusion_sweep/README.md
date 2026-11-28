@@ -8,7 +8,7 @@ Names and splits: see [../EXPERIMENTS.md](../EXPERIMENTS.md). Run from `coarse-r
 2. `python fusion_sweep/match.py --split tune|test --backend gpu --workers 20` writes `results/<split>/candidates.csv`, `frames_meta.csv`, `match_resources.json`, `gpu_util.csv`, caches `match/`, logs.
 3. `python fusion_sweep/ensemble.py --split tune --select` scores every variant on tune only and freezes one per row and W.
 4. `python fusion_sweep/ensemble.py --split test --frozen` applies the frozen choices to test, once.
-5. `python fusion_sweep/report.py` writes `results/RESULTS_fusion_sweep.md`.
+5. `python fusion_sweep/report.py` writes `RESULTS.md` in this folder (the tracked write-up; raw CSVs under `results/` are git-ignored).
 
 Tests: `python -m pytest fusion_sweep/tests -q`.
 
