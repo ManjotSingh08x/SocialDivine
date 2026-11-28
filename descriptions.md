@@ -42,7 +42,7 @@ The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `M
 | Where | Frames | Points | Accuracy | Answered | Wrong | Time per frame | Memory peak |
 |---|---|---|---|---|---|---|---|
 | **Orin NX 15 W, team harness** | 400 real test | **1965** | **0.491** | 248 | **0** | mean 18.0 s, max 28.7 s | 12.7 GB |
-| Orin NX 15 W, team harness | 800 synthetic (test only) | see the PR | | | | | |
+| Orin NX 15 W, team harness | 800 synthetic (test only) | 6548 | 0.819 | 660 | **1** | max 29.5 s | 12.9 GB |
 | **kratos, `scripts/diagnose_stages.py`** | 400 test | **2066** | **0.516** | 260 | **0** | mean 6.6 s, max 14.8 s | – |
 | kratos, same script, `xeon-optimize` today | 400 test | 1877 | 0.469 | 234 | 0 | mean 5.0 s, max 10.1 s | – |
 
@@ -56,6 +56,15 @@ Orin by altitude:
 | ≥ 2000 m | 27% | 38 | 0.146 |
 
 Run-to-run noise on the Orin is about ±20 points: this configuration scored 1974, 1955 and 1965.
+
+**Synthetic frames.**
+- **Results:** 6548 points, 1 wrong. The older `fast16` configuration (DSMAC 1.6 m/px, 960 px crops) scored 6743, 0 wrong.
+- **The wrong answer:** `syn_000308`, 1463 m, 61σ off. XoFTR accepted 35 inliers out of 1324 matches after SP+LG found nothing.
+- **Tune100 does not support a stricter threshold.** Across all 1600 candidate fits (`diagnose_stages`, no early stop), no wrong
+  fit passed. Wrong fits rejected for inliers had at most 20; correct accepts went down to 31–34.
+- **The loss is mostly below 1000 m** (−150 of −195), so DSMAC at 3.2 m/px is the main suspect. On real frames it was chosen on
+  tune and confirmed on test.
+- The synthetic set is test-only, so nothing was tuned on it.
 
 Coarse retrieval (kratos, test400, right tile within half a tile, current coarse stage):
 
