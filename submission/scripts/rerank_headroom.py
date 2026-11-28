@@ -129,7 +129,7 @@ def main():
             continue
         qt = loc.query_descriptor(q["preview"])
         qdesc[name] = qt.astype(np.float32)
-        scores = toks[near] @ qt
+        scores = toks[near].astype(np.float32) @ qt
         order = near[np.argsort(-scores)]
         picked = nms_order(order, e, n, settings.NMS_RADIUS_TILES * tile_m, a.max_n)
 
