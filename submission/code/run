@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Entry point: /data/code/run serve  (interface/SPEC.md section 3).
+"""Entry points:
+
+  run <preprocessed_reference_dir> <input_dir> <output_path>   end-term (sd/endterm.py): reads the images listed in the
+                                                                input folder's CSV, writes one CSV row per image
+  run serve                                                     mid-term harness protocol (interface/SPEC.md section 3)
 
 `run serve` is a small supervisor (sd/supervisor.py): it starts the solution as a worker subprocess
 (`run serve-worker`, sd/serve.py), relays rows and RESULT lines, and starts a fresh worker when one crashes or hangs,
@@ -25,8 +29,11 @@ def main():
     elif mode == ["serve-worker"]:
         from sd.serve import worker_main
         worker_main()
+    elif len(mode) == 3:
+        from sd.endterm import main as endterm
+        endterm(mode)
     else:
-        sys.exit("usage: run serve")
+        sys.exit("usage: run <preprocessed_reference_dir> <input_dir> <output_path>   |   run serve")
 
 
 if __name__ == "__main__":
