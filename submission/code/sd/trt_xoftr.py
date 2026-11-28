@@ -22,9 +22,10 @@ from . import settings
 
 OUTPUTS = ["feat_c0", "feat_c1", "c0_pre", "c1_pre", "m0", "m1", "f0", "f1"]
 # (min, opt, max) input shapes; inputs are padded to multiples of 8 (models.XoFTRMatcher._tensor).
-# query at camera GSD / MATCH_UPSAMPLE (<= ~700 px), crop <= MATCH_LONG_SIDE (960) -> margins to 704 / 1024.
+# query at camera GSD / MATCH_UPSAMPLE (<= ~700 px), crop <= MATCH_LONG_SIDE -> max = the cap + 64, multiple of 8.
+_CROP_MAX = (max(settings.MATCH_LONG_SIDE, settings.MATCH_LONG_SIDE_LOW[1]) + 64 + 7) // 8 * 8
 PROFILE = {"image0": ((1, 1, 64, 64), (1, 1, 448, 464), (1, 1, 704, 704)),
-           "image1": ((1, 1, 128, 128), (1, 1, 928, 928), (1, 1, 1024, 1024))}
+           "image1": ((1, 1, 128, 128), (1, 1, 928, 928), (1, 1, _CROP_MAX, _CROP_MAX))}
 SYSTEM_TRT = "/usr/lib/python3.10/dist-packages"  # JetPack's bindings (a venv may not see them)
 
 
