@@ -174,7 +174,7 @@ for s in $STEPS; do
       step fine_tune_select "$PY" fine_sweep/score.py --split tune --select-unc
       tail -5 "$LOGS/fine_tune_select.log" ;;
     fine_test)
-      for m in ${FINE_MATCHERS:-splg2048 splg4096 minimalg2048 minimalg4096 sthn uasthn xoftr}; do
+      for m in ${FINE_MATCHERS:-splg2048 splg4096 minimalg2048 minimalg4096 xoftr}; do
         [ -f "fine_sweep/results/test/logs/run_$m.done" ] && { echo "fine $m done"; continue; }
         step "fine_test_$m" "$PY" fine_sweep/run.py --split test --fine "$m" $(render_args)
         tail -2 "$LOGS/fine_test_$m.log"
@@ -182,7 +182,7 @@ for s in $STEPS; do
     fine_timing)
       step fine_timing "$PY" fine_sweep/run.py --split test --timing-sample 20 --render-threads 0 \
            --render-impl "${RENDER_IMPL:-s4_512}" \
-           --fine "${FINE_MATCHERS_ALL:-xoftr,splg2048,splg4096,minimalg2048,minimalg4096,sthn,uasthn}" \
+           --fine "${FINE_MATCHERS_ALL:-xoftr,splg2048,splg4096,minimalg2048,minimalg4096}" \
            --out fine_sweep/results_timing ;;
     fine_score)
       step fine_score "$PY" fine_sweep/score.py --split test

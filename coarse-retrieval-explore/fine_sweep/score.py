@@ -390,15 +390,17 @@ def run(root, split="test", matchers=None, timing_root=None, do_select_unc=False
                             timing[m][fn[:-4]] = {"t_render_ms": z["t_render_ms"]}
     if do_select_unc:
         select_unc(frame_rows, root, split)
-        return []
+        return [], None
     if split == "test" and any("unc_m_mean" in next(iter(c.values())) for c in caches.values() if c) \
             and thresholds is None:
         print(f"warning: {FROZEN_REL} not found: *_reject rules skipped", file=sys.stderr)
     res = aggregate(frame_rows, lists, caches, machine, timing)
+    out_path = None
     if res:
         out = "fine_results.csv" if split == "test" else f"fine_results_{split}.csv"
-        write_csv(os.path.join(root, "results", out), res)
-    return res
+        out_path = os.path.join(root, "results", out)
+        write_csv(out_path, res)
+    return res, out_path
 
 
 def main():
@@ -412,8 +414,13 @@ def main():
                     help="tune only: pick the uasthn reject thresholds, write frozen/uasthn_unc.json + unc_curve.csv")
     ap.add_argument("--matchers", default=None, help="comma separated; default all found")
     a = ap.parse_args()
-    res = run(a.root, a.split, a.matchers.split(",") if a.matchers else None, a.timing_root, a.select_unc)
-    print(f"wrote {len(res)} rows to {os.path.join(a.root, 'results', 'fine_results.csv')}")
+    res, out_path = run(a.root, a.split, a.matchers.split(",") if a.matchers else None, a.timing_root, a.select_unc)
+    if a.select_unc:
+        print(f"wrote {os.path.join(a.root, 'results', a.split, 'unc_curve.csv')} and {os.path.join(a.root, FROZEN_REL)}")
+    elif out_path:
+        print(f"wrote {len(res)} rows to {out_path}")
+    else:
+        print("no rows written")
 
 
 if __name__ == "__main__":

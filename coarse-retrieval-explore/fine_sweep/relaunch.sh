@@ -11,7 +11,9 @@ CRE=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(dirname "$CRE")
 R="$CRE/fine_sweep/results"
 
-for s in fine_watch fine fine_ua fine_lg fine_mlg; do
+# single source of truth: the SESSION map in watchdog.sh
+JOB_SESSIONS=$(grep -m1 '^declare -A SESSION=' "$CRE/fine_sweep/watchdog.sh" | grep -o 'fine_[a-z_]*' | tr '\n' ' ')
+for s in fine_watch $JOB_SESSIONS; do
   tmux kill-session -t "$s" 2>/dev/null && echo "stopped session $s"
 done
 sleep 2
@@ -32,4 +34,4 @@ echo "archived old logs to $A"
 
 tmux new-session -d -s fine_watch \
   "bash -lc 'cd $ROOT && PERIOD=${PERIOD:-300} MIN_FREE_GB=${MIN_FREE_GB:-2} bash $CRE/fine_sweep/watchdog.sh; exec bash'"
-echo "watchdog started $(date '+%F %T'); it launches the jobs (sessions fine, fine_ua, fine_lg, fine_mlg)"
+echo "watchdog started $(date '+%F %T'); it launches the jobs (sessions $JOB_SESSIONS)"

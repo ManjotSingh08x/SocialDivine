@@ -245,6 +245,24 @@ def test_sthn_adapter_random_inputs():
     assert H.shape == (3, 3) and np.isfinite(H).all()
 
 
+@pytest.mark.skipif(not _STHN_OK, reason="STHN weights/code missing")
+def test_sthn_adapter_leaves_no_trace():
+    import sys
+    import torch
+    path = list(sys.path)
+    net = sthn.STHN(torch.device("cpu"))
+    rng = np.random.default_rng(0)
+    q = rng.random((300, 300)).astype(np.float32)
+    prep = sthn.prepare_query(q, np.ones_like(q, bool), 1.0, (149.5, 149.5))
+    sat = rng.random((sthn.DB, sthn.DB)).astype(np.float32)
+    net.predict(net.thermal_tensor(prep), sat, np.ones_like(sat, bool))
+    assert sys.path == path
+    tp = os.path.join(sthn.REPO, "refdata", "third_party") + os.sep
+    bad = [k for k, m in list(sys.modules.items())
+           if (getattr(m, "__file__", None) or "").startswith(tp)]
+    assert not bad, bad
+
+
 _UA_OK = os.path.exists(os.path.join(sthn.default_weights(), "UASTHN", "model.safetensors")) and \
     os.path.exists(os.path.join(sthn.default_repo("uasthn"), "UASTHN_demo.py"))
 
