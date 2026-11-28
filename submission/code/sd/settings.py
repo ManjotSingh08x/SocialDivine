@@ -101,7 +101,8 @@ MATCH_UPSAMPLE = 1.5                 # match at camera GSD / 1.5 (oracle sweep: 
 MATCH_LONG_SIDE = 1280               # cap on the long side of the satellite crop given to the matchers. 960 -> 1280, chosen on tune100
                                      # >= 1000 m (39 frames): 82 -> 131 points, 0 wrong; test400 >= 1000 m (152): 361 -> 479, 0 wrong;
                                      # tune100 < 1000 m (61): 358 -> 381, 0 wrong (kratos, diagnose_stages final stage)
-MATCH_LONG_SIDE_LOW = (0.0, 960)     # (altitude m, cap): frames below that altitude use this cap instead (0 = off)
+MATCH_LONG_SIDE_LOW = (500.0, 960)   # (altitude m, cap): frames below that altitude use this cap instead (0 = off). Chosen on
+                                     # tune100 < 500 m (36 frames, Orin 15 W): off 203 points, 300 m 211, 500 m 227; 0 wrong in all
 CROP_MARGIN_TILES = 0.5              # satellite crop = query extent + this many tile sizes per side
 XOFTR_COARSE_THR = 0.3
 XOFTR_FINE_THR = 0.1
