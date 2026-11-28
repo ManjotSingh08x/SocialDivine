@@ -10,8 +10,9 @@ nothing was accepted); a cancel event stops the coarse and fine loops at their n
 a cancelled one only until its own HARD_DEADLINE_S, so two rows never share the GPU.
 
 After an error that leaves CUDA unusable (an illegal access, a failed NvMap / driver allocation, an assert inside the
-caching allocator) the worker answers no_match and exits with RESTART_EXIT, so the supervisor starts a fresh process
-for the next row instead of failing every row after it.
+caching allocator), or when a cancelled row's job is still running a whole row later, the worker answers no_match and
+exits with RESTART_EXIT, so the supervisor starts a fresh process for the next row instead of failing every row after
+it. The worker exits right after writing that answer, without reading another line.
 """
 import csv
 import os
@@ -43,8 +44,9 @@ def split_elapsed(line):
     return 0.0, line
 
 
-def serve(loc, stdin, stdout, log):
+def serve(loc, stdin, stdout, log, exit_fn=None):
     from . import settings
+    exit_fn = exit_fn or os._exit             # tests pass a stand-in
     worker = ThreadPoolExecutor(1)
     prev = None
     header = next(csv.reader([stdin.readline()]))
@@ -60,17 +62,18 @@ def serve(loc, stdin, stdout, log):
         if prev is not None and not prev.done():   # a cancelled row still finishing its current step: never overlap,
             try:                                   # but never wait past this row's own deadline either
                 prev.result(timeout=left())
-            except FutureTimeout:
-                stdout.write(f"RESULT,{name},no_match,,,\n")
-                stdout.flush()
+            except FutureTimeout:                  # the previous row's job ignored its cancel for a whole row: it
+                stdout.write(f"RESULT,{name},no_match,,,\n")   # may never end (a CUDA hang), so answer this row
+                stdout.flush()                                  # and exit for a fresh worker (supervisor restarts it)
                 log(f"{name}: no_match {time.time() - t0:.2f}s {{'hard_deadline': True, 'blocked_by_previous': True}}")
-                continue
+                log(f"{name}: the previous row's job is still running: exiting for a fresh worker")
+                return exit_fn(RESTART_EXIT)
             except Exception:
                 pass
         loc.cancel.clear()
         fatal = []
 
-        def job(path=os.path.join(settings.IMAGES_DIR, name), meta=meta, t0=t0):
+        def job(path=os.path.join(settings.IMAGES_DIR, name), meta=meta, t0=t0, name=name):
             try:
                 return loc.localise(path, meta, t0)
             except Exception as e:  # one bad image must not end the run
@@ -95,7 +98,7 @@ def serve(loc, stdin, stdout, log):
         if fatal:
             log(f"{name}: CUDA state is not trustworthy after {fatal[0]!r}: exiting for a fresh worker")
             stdout.flush()
-            os._exit(RESTART_EXIT)
+            return exit_fn(RESTART_EXIT)
 
 
 def worker_main():

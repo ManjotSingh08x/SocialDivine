@@ -30,8 +30,8 @@ from .serve import RESTART_EXIT
 
 BACKSTOP_S = 29.8      # the supervisor's own answer time for a row the worker has not answered (SPEC limit 30 s)
 MIN_LEFT_S = 2.0       # send a row to a worker that just became ready only if this much of HARD_DEADLINE_S remains
-RESEND_S = 0.5         # a worker that exits by itself (RESTART_EXIT, decided on the previous row) this soon after
-                       # receiving a row never looked at it: resend the row once. A crash on the row is not resent.
+# A worker that exits by itself with RESTART_EXIT does so right after answering a row, before reading the next one: a
+# row sent to it in that moment is resent once, to the replacement. A crash on the row itself is not resent.
 RUN = os.path.join(settings.CODE_DIR, "run")
 
 
@@ -130,7 +130,7 @@ class Supervisor:
 
     def answer(self, name, line, t0):
         """One row -> the RESULT line to print. A row that reached a worker already on its way out (it exited by itself
-        with RESTART_EXIT within RESEND_S of receiving the row) is sent once more, to the replacement."""
+        with RESTART_EXIT, which it does right after answering the previous row) is sent once more, to the replacement."""
         nomatch = f"RESULT,{name},no_match,,,"
         for attempt in range(2):
             w = self.wait_ready(t0 + settings.HARD_DEADLINE_S - MIN_LEFT_S)
@@ -155,7 +155,8 @@ class Supervisor:
                     return nomatch
                 if got is None:
                     w.retired.set()
-                    if attempt == 0 and w.code == RESTART_EXIT and time.time() - t_sent < RESEND_S:
+                    if attempt == 0 and w.code == RESTART_EXIT:   # it exits right after answering the
+                                                                    # previous row, so it never read this one
                         log(f"{name}: worker {w.proc.pid} exited right after receiving it: resending")
                         break
                     log(f"{name}: no_match, worker {w.proc.pid} exited during this row")
