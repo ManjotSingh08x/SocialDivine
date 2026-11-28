@@ -169,30 +169,47 @@ class STHN:
                 break
         else:
             raise FileNotFoundError(f"{demo}.py not found under {repo} (run setup_weights.sh)")
-        # STHN and UASTHN both ship local_pipeline/{utils,corr,...}: never reuse the other repo's modules
+        # STHN and UASTHN both ship local_pipeline/{utils,corr,...}: never reuse the other repo's modules, and never
+        # leave them (or their sys.path entries) behind: scripts/evaluate.py etc. share those generic names.
+        tp = os.path.join(REPO, "refdata", "third_party")
+        orig_path = list(sys.path)
+        before = set(sys.modules)
+
+        def _third_party(mod):
+            f = getattr(mod, "__file__", None)
+            return bool(f) and os.path.abspath(f).startswith(tp + os.sep)
+
         for m in _LOCAL_MODULES:
-            sys.modules.pop(m, None)
-        for q in list(sys.path):
-            if q.startswith(os.path.join(REPO, "refdata", "third_party")):
-                sys.path.remove(q)
-        sys.path.insert(0, p)
-        if repo != p:
-            sys.path.insert(0, repo)
-        sys.path.insert(0, p)
-        tv_stubs = _stub_training_only_imports()
+            if m in sys.modules and _third_party(sys.modules[m]):
+                sys.modules.pop(m, None)
+        before = set(sys.modules)
         try:
-            Net = getattr(__import__(demo), cls)
-        finally:  # e.g. transformers probes sys.modules for torchvision: never leave the placeholder registered
-            for name in tv_stubs:
-                sys.modules.pop(name, None)
-        wpath = os.path.join(weights, wdir)
-        with open(os.path.join(wpath, "config.json")) as f:
-            cfg = json.load(f)["model_config"]
-        assert (cfg["database_size"], cfg["resize_width"]) == (DB, RW), cfg
-        self.torch, self.device = torch, device
-        self.net = Net(model_config=cfg)
-        load_model(self.net, os.path.join(wpath, "model.safetensors"), strict=True)
-        self.net = self.net.to(device).eval()
+            for q in list(sys.path):
+                if q.startswith(tp):
+                    sys.path.remove(q)
+            sys.path.insert(0, p)
+            if repo != p:
+                sys.path.insert(0, repo)
+            sys.path.insert(0, p)
+            tv_stubs = _stub_training_only_imports()
+            try:
+                Net = getattr(__import__(demo), cls)
+            finally:  # e.g. transformers probes sys.modules for torchvision: never leave the placeholder registered
+                for tvn in tv_stubs:
+                    sys.modules.pop(tvn, None)
+            wpath = os.path.join(weights, wdir)
+            with open(os.path.join(wpath, "config.json")) as f:
+                cfg = json.load(f)["model_config"]
+            assert (cfg["database_size"], cfg["resize_width"]) == (DB, RW), cfg
+            self.torch, self.device = torch, device
+            self.net = Net(model_config=cfg)
+            load_model(self.net, os.path.join(wpath, "model.safetensors"), strict=True)
+            self.net = self.net.to(device).eval()
+        finally:  # the model keeps its own references; drop the repo's modules and path entries
+            sys.path[:] = orig_path
+            for m in set(sys.modules) - before:
+                if _third_party(sys.modules.get(m)):
+                    sys.modules.pop(m, None)
 
     def thermal_tensor(self, prep):
         th = self.torch.from_numpy(cv2.resize(prep["crop"], (RW, RW), interpolation=cv2.INTER_AREA))[None, None]

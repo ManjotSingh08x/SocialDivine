@@ -236,7 +236,8 @@ def test_select_unc_tune_and_apply_on_test(tmp_path):
         make_unc_frame(root, "tune", f"1000000{i}" + "d" * 24, [u, 5, 5], [1, 0, 0], 0.5)
     for i, u in enumerate([8.0, 9.0, 10.0]):
         make_unc_frame(root, "tune", f"2000000{i}" + "d" * 24, [u, 5, 5], [1, 0, 0], 30.0)
-    chosen = S.run(root, "tune", do_select_unc=True)
+    chosen, outp = S.run(root, "tune", do_select_unc=True)
+    assert chosen == [] and outp is None
     with open(os.path.join(root, "frozen", "uasthn_unc.json")) as f:
         js = json.load(f)
     sc = float(js["first_accepted"]["H_heldout"]["16"])
@@ -268,3 +269,17 @@ def test_select_unc_tune_and_apply_on_test(tmp_path):
 def test_select_unc_refuses_test(tmp_path):
     with pytest.raises(SystemExit):
         S.run(str(tmp_path), "test", do_select_unc=True)
+
+
+def test_tune_runs_leave_test_results_untouched(tmp_path):
+    root = str(tmp_path)
+    for i, u in enumerate([1.0, 2.0, 3.0]):
+        make_unc_frame(root, "tune", f"1000000{i}" + "d" * 24, [u, 5, 5], [1, 0, 0], 0.5)
+    os.makedirs(os.path.join(root, "results"), exist_ok=True)
+    p = os.path.join(root, "results", "fine_results.csv")
+    with open(p, "w") as f:
+        f.write("sentinel\n")
+    _, out = S.run(root, "tune")
+    assert out == os.path.join(root, "results", "fine_results_tune.csv")
+    S.run(root, "tune", do_select_unc=True)
+    assert open(p).read() == "sentinel\n"
