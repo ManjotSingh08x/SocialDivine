@@ -50,6 +50,13 @@ def homography(p0, p1):
     return H / H[2, 2], m.ravel().astype(bool)
 
 
+def match_long_side(agl):
+    """Cap on the matcher crop's long side for a frame at altitude agl (m): MATCH_LONG_SIDE, or MATCH_LONG_SIDE_LOW's
+    cap below its altitude."""
+    alt_m, low = settings.MATCH_LONG_SIDE_LOW
+    return low if alt_m > 0 and agl < alt_m else settings.MATCH_LONG_SIDE
+
+
 def nms_topk(scores, e, n, tile_m, k):
     """Indices into scores of the top k by score, greedily skipping any closer than NMS_RADIUS_TILES tiles
     (e, n in metres) to one already picked: the coarse funnel that feeds fine matching."""
@@ -229,7 +236,7 @@ class Localiser:
         ho, wo = qi["shape"]
         margin_m = settings.CROP_MARGIN_TILES * settings.TILE_PX * g
         wc_m, hc_m = wo * qi["gsd"] + 2 * margin_m, ho * qi["gsd"] + 2 * margin_m
-        g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / settings.MATCH_LONG_SIDE)
+        g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / match_long_side(q["agl"]))
         wc, hc = int(round(wc_m / g_m)), int(round(hc_m / g_m))
         rw, rh = max(16, int(round(wo * qi["gsd"] / g_m))), max(16, int(round(ho * qi["gsd"] / g_m)))
         qimg = cv2.resize(q["image"], (rw, rh), interpolation=cv2.INTER_AREA if rw <= wo else cv2.INTER_LINEAR)
