@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "code"))
 
@@ -56,11 +58,12 @@ class Out(io.StringIO):
         return super().write(s)
 
 
-def run(rows, monkeypatch, hard=0.5):
+def run(rows, monkeypatch, hard=0.5, exits=None):
     monkeypatch.setattr(settings, "HARD_DEADLINE_S", hard)
     fake, out = FakeLocaliser(), Out()
     t = time.time()
-    serve.serve(fake, io.StringIO(rows), out, lambda *a: None)
+    serve.serve(fake, io.StringIO(rows), out, lambda *a: None,
+                exit_fn=(exits.append if exits is not None else lambda code: pytest.fail(f"exit {code}")))
     return fake, out.stamps, t
 
 
@@ -76,11 +79,14 @@ def test_hard_deadline(monkeypatch):
 
 
 def test_next_row_not_blocked_past_its_deadline(monkeypatch):
+    """A row blocked by a job that ignored its cancel is answered at its own deadline, then the worker exits with
+    RESTART_EXIT (the supervisor restarts it and resends the next row) instead of losing every later row."""
     rows = "filename,lat_sc,lon_sc\nstuck1.png,27,71\nfast1.png,27,71\nfast2.png,27,71\n"
-    fake, stamps, t = run(rows, monkeypatch)
+    exits = []
+    fake, stamps, t = run(rows, monkeypatch, exits=exits)
     res = [s for _, s in stamps]
-    assert res[:2] == ["RESULT,stuck1.png,no_match,,,", "RESULT,fast1.png,no_match,,,"]
-    assert res[2].startswith("RESULT,fast2.png,match,")
+    assert res == ["RESULT,stuck1.png,no_match,,,", "RESULT,fast1.png,no_match,,,"]   # fast2 never read
+    assert exits == [serve.RESTART_EXIT]
     assert stamps[1][0] - stamps[0][0] < 0.8             # fast1 answered at its own deadline, not after stuck1
     assert not fake.overlap
 
