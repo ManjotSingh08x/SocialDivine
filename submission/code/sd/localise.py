@@ -92,8 +92,11 @@ class Localiser:
             sel = np.flatnonzero(np.isclose(tiles[:, 0], g))
             toks = np.asarray(tokens[sel], dtype=np.float32)
             if sat_means is not None:
-                toks = centring.unit(toks - sat_means[g]).astype(np.float32)
-            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks)
+                toks = centring.unit(toks - sat_means[g])
+            # kept as TOKENS_DTYPE (float16: 711k x 1024 = 1.4 GB instead of 2.7); a disc's few thousand rows are
+            # turned back into float32 for the cosine in candidates()
+            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks.astype(settings.TOKENS_DTYPE))
+            del toks
         log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
             f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
         built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
@@ -137,7 +140,7 @@ class Localiser:
         if near.size == 0:
             return g, []
         qt = self.query_descriptor(q["preview"], q["preview_valid"])
-        scores = toks[near] @ qt
+        scores = toks[near].astype(np.float32) @ qt
         pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
         picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
