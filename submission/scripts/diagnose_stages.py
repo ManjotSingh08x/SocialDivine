@@ -30,7 +30,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "code"))
 from sd import geo, settings  # noqa: E402
-from sd.localise import Localiser, homography, valid_points  # noqa: E402
+from sd.localise import Localiser, homography, match_long_side, valid_points  # noqa: E402
 from sd.query import prepare  # noqa: E402
 
 BINS = [(1, 10), (2, 6), (4, 3), (8, 0)]
@@ -66,7 +66,7 @@ def match_prep(q, g):
     ho, wo = qi["shape"]
     margin_m = settings.CROP_MARGIN_TILES * settings.TILE_PX * g
     wc_m, hc_m = wo * qi["gsd"] + 2 * margin_m, ho * qi["gsd"] + 2 * margin_m
-    g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / settings.MATCH_LONG_SIDE)
+    g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / match_long_side(q["agl"]))
     wc, hc = int(round(wc_m / g_m)), int(round(hc_m / g_m))
     rw, rh = max(16, int(round(wo * qi["gsd"] / g_m))), max(16, int(round(ho * qi["gsd"] / g_m)))
     qimg = cv2.resize(q["image"], (rw, rh), interpolation=cv2.INTER_AREA if rw <= wo else cv2.INTER_LINEAR)
