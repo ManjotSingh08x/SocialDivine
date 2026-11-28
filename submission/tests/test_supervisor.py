@@ -32,6 +32,9 @@ for line in iter(sys.stdin.readline, ""):
     print(f"RESULT,{name},match,27.10000000,71.50000000,0.900", flush=True)
     if name.startswith("fatal"):
         os._exit(75)                              # answered, then exits for a fresh CUDA context
+    if name.startswith("slowexit"):
+        time.sleep(0.8)                           # answered, exiting, but the teardown (freeing GPU memory) is slow:
+        os._exit(75)                              # the next row reaches this worker and is never read
 '''
 
 
@@ -105,3 +108,11 @@ def test_every_row_answered_once_and_in_time(monkeypatch, tmp_path):
     assert [r.split(",")[1] for r in res] == [f"{n}{i}.png" for i, n in enumerate(["ok", "crash", "crash", "hang",
                                                                                      "ok", "fatal", "ok"])]
     assert "RESULT,ok6.png,match,27.10000000,71.50000000,0.900" in res
+
+
+def test_slow_teardown_after_restart_exit_resends_next_row(monkeypatch, tmp_path):
+    """The row sent while a RESTART_EXIT worker is still tearing down (> 0.5 s) is resent, not lost."""
+    rows = "filename,a\nslowexit1.png,1\nok1.png,1\nok2.png,1\n"
+    sup, stamps = run(rows, monkeypatch, tmp_path)
+    assert [s.split(",")[2] for s in results(stamps)] == ["match"] * 3
+    assert sup.restarts == 1
