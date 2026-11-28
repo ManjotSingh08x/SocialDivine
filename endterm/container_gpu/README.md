@@ -2,8 +2,8 @@
 
 The same pipeline as `container_jetson/`. The code, models, weights, thresholds and decision logic are identical (the
 `code/` and `models/` folders are byte-identical copies; see `../MANIFEST.sha256`), and so are the entry point and
-I/O. Only the platform layer differs: a standard CUDA base image (`nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04`) and
-the x86_64 builds of the same pinned packages (torch 2.8.0, torchvision 0.23.0, numpy 1.26.4, OpenCV 4.10.0.84,
+I/O. Only the platform layer differs: a standard CUDA base image (`nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04`) and
+the x86_64 CUDA 12.8 builds of the same pinned packages (torch 2.8.0, torchvision 0.23.0, numpy 1.26.4, OpenCV 4.10.0.84,
 `requirements.txt`). No TensorRT engines are used.
 
 Results may differ slightly from the Jetson run in two ways:
@@ -15,8 +15,9 @@ Results may differ slightly from the Jetson run in two ways:
 ```
 docker build -t team4389:endterm-gpu .     # needs BuildKit; network only during the build
 ```
-ideaForge shares the exact server specification on 4 Dec 2026. If it needs another CUDA version, change `CUDA_BASE`
-and the two `cu126` wheel URLs in the Dockerfile. Nothing else changes.
+The default flavour is CUDA 12.8. It runs on Volta to Blackwell GPUs (sm_70 to sm_120) and needs an NVIDIA driver ≥ 570.
+ideaForge shares the exact server specification on 4 Dec 2026. For a driver below 570, the Dockerfile header gives the
+one-command CUDA 12.6 build: `CUDA_BASE` and the two wheel URLs change, nothing else.
 
 ## Run
 ```

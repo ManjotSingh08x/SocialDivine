@@ -43,6 +43,7 @@ COPY code /opt/sd/code
 ENV SD_MODELS=/opt/sd/models HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/tmp/hf TORCH_HOME=/tmp/torch \
     PYTHONDONTWRITEBYTECODE=1
 RUN python3 -c "import sys; sys.path.insert(0, '/opt/sd/code'); import torch, cv2, rasterio, kornia; \
-from sd import settings; print('image OK | torch', torch.__version__, '| models', settings.MODELS_DIR)"
+from sd import settings; import os; assert os.path.isdir(os.path.join(settings.XOFTR_REPO, 'src')), settings.XOFTR_REPO; \
+print('image OK | torch', torch.__version__, '| models', settings.MODELS_DIR)"
 WORKDIR /opt/sd
 ENTRYPOINT ["/opt/sd/code/run"]

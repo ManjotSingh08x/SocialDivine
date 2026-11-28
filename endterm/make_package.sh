@@ -18,12 +18,14 @@ for f in $MODEL_FILES; do [ -f "$models/$f" ] || { echo "missing model $models/$
 mkdir -p "$out"
 for d in container_jetson container_gpu preprocessing; do
   t="$out/$d"; rm -rf "$t"; mkdir -p "$t/models"
-  rsync -a --exclude __pycache__ --exclude '*.pyc' --exclude overrides.json "$sub/code/" "$t/code/"
+  rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude overrides.json "$sub/code/" "$t/code/"   # -L: vendored dirs may be symlinks
   for f in $MODEL_FILES; do mkdir -p "$t/models/$(dirname "$f")"; cp -p "$models/$f" "$t/models/$f"; done
   for l in "$models"/minima/LICENSE* "$models"/xoftr/LICENSE* "$models"/caevl/LICENSE*; do [ -f "$l" ] && cp -p "$l" "$t/models/$(basename "$(dirname "$l")")/"; done
   cp -p "$sub/requirements.txt" "$t/"
   cp -p "$sub/DECLARATIONS.md" "$t/"
 done
+bad=$(find "$out" -type l | head -5); [ -z "$bad" ] || { echo "symlinks left in the package: $bad" >&2; exit 1; }
+[ -d "$out/container_jetson/code/XoFTR/src" ] || { echo "XoFTR sources missing in the package" >&2; exit 1; }
 cp -p "$here/container_jetson/Dockerfile" "$here/container_jetson/README.md" "$out/container_jetson/"
 cp -p "$here/container_gpu/Dockerfile" "$here/container_gpu/README.md" "$out/container_gpu/"
 cp -p "$here/container_gpu/Dockerfile" "$out/preprocessing/Dockerfile"
