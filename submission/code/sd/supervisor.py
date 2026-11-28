@@ -32,6 +32,10 @@ BACKSTOP_S = 29.8      # the supervisor's own answer time for a row the worker h
 MIN_LEFT_S = 2.0       # send a row to a worker that just became ready only if this much of HARD_DEADLINE_S remains
 # A worker that exits by itself with RESTART_EXIT does so right after answering a row, before reading the next one: a
 # row sent to it in that moment is resent once, to the replacement. A crash on the row itself is not resent.
+MAX_EARLY_DEATHS = 5    # a worker that dies before READY this many times in a row cannot start (e.g. a missing file):
+                        # stop restarting; every row is then answered no_match at once, so the output stays complete
+STARTUP_S = 900.0       # longest wait for the first READY
+BACKOFF_S = 2.0         # pause before restarting a worker that died before READY (times the number of such deaths)
 RUN = os.path.join(settings.CODE_DIR, "run")
 
 
@@ -95,6 +99,7 @@ class Supervisor:
         self.stopping = False
         self.restarts = 0
         self.early_deaths = 0
+        self.broken = False
         self.w = None
         self._start()
 
@@ -110,16 +115,21 @@ class Supervisor:
             self.restarts += 1
             died_before_ready = not w.ready.is_set()
             self.early_deaths = self.early_deaths + 1 if died_before_ready else 0
+        if self.early_deaths >= MAX_EARLY_DEATHS:
+            self.broken = True
+            log(f"worker {w.proc.pid} exited with {code} before READY, {self.early_deaths} times in a row: "
+                f"not restarting; every remaining row is answered no_match")
+            return
         log(f"worker {w.proc.pid} exited with {code}{' before READY' if died_before_ready else ''}; "
             f"restart #{self.restarts}")
         if self.early_deaths:                      # a worker that cannot start: do not spin
-            time.sleep(min(30.0, 2.0 * self.early_deaths))
+            time.sleep(min(30.0, BACKOFF_S * self.early_deaths))
         if not self.stopping:
             self._start()
 
     def wait_ready(self, until):
         """The current worker once it is ready and alive (a dead one keeps its READY flag until it is replaced)."""
-        while time.time() < until:
+        while time.time() < until and not self.broken:
             w = self.w
             if w.exited.is_set() or w.retired.is_set():
                 time.sleep(0.01)                   # its reader thread is installing the replacement
@@ -167,10 +177,12 @@ class Supervisor:
         return nomatch
 
     def run(self, stdin, stdout):
-        while True:
-            w = self.wait_ready(time.time() + 600)
-            if w is not None:
+        t_start = time.time()
+        while not self.broken and time.time() - t_start < STARTUP_S:
+            if self.wait_ready(time.time() + 600) is not None:
                 break
+        if self.broken or self.w.ready.is_set() is False:
+            log("no worker became ready: answering every row no_match")
         print("READY", file=stdout, flush=True)
         self.header = stdin.readline()
         for line in iter(stdin.readline, ""):

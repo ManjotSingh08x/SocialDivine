@@ -11,13 +11,19 @@
 #   docker run --rm --gpus all --network none -v <raw_ref>:/raw:ro -v <artefacts>:/art \
 #       --entrypoint /opt/sd/code/preprocess team4389:endterm-gpu /raw /art
 #
-# CUDA 12.6 matches the Jetson stack (kit base/versions.env). ideaForge shares the exact server specification on
-# 4 Dec 2026; if it needs another CUDA version, change CUDA_BASE and the two cu126 wheel URLs, nothing else.
-ARG CUDA_BASE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
+# Default: CUDA 12.8 builds of the same torch 2.8.0 / torchvision 0.23.0. They carry kernels for sm_70 .. sm_120
+# (Volta to Blackwell) and need an NVIDIA driver >= 570. The CUDA 12.6 builds that match the Jetson stack have no
+# Blackwell (sm_120) kernels. ideaForge shares the exact server specification on 4 Dec 2026. For an older driver
+# (>= 560, no Blackwell GPU), build the cu126 flavour; only the platform layer changes:
+#   docker build -t team4389:endterm-gpu \
+#     --build-arg CUDA_BASE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04 \
+#     --build-arg TORCH_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torch-2.8.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=6bf3c0085af4176137f216c39995dede9beda9af1307fd1dee2305f4f351eb42" \
+#     --build-arg TORCHVISION_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torchvision-0.23.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=29750c7b2236e1714823b3441a64c498d84366672c9f09a87d72bd2be8867080" .
+ARG CUDA_BASE=nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
 FROM ${CUDA_BASE}
 
-ARG TORCH_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torch-2.8.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=6bf3c0085af4176137f216c39995dede9beda9af1307fd1dee2305f4f351eb42"
-ARG TORCHVISION_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torchvision-0.23.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=29750c7b2236e1714823b3441a64c498d84366672c9f09a87d72bd2be8867080"
+ARG TORCH_WHL_X86="https://download-r2.pytorch.org/whl/cu128/torch-2.8.0%2Bcu128-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=0c96999d15cf1f13dd7c913e0b21a9a355538e6cfc10861a17158320292f5954"
+ARG TORCHVISION_WHL_X86="https://download-r2.pytorch.org/whl/cu128/torchvision-0.23.0%2Bcu128-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=460bc8d70f63bdb433a7351decc2c1ae1903f7f378e4a7614fc8e8c97a5c36aa"
 ARG NUMPY_VERSION="1.26.4"
 ARG OPENCV_VERSION="4.10.0.84"
 ENV DEBIAN_FRONTEND=noninteractive PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONUNBUFFERED=1
@@ -40,6 +46,7 @@ COPY code /opt/sd/code
 ENV SD_MODELS=/opt/sd/models HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/tmp/hf TORCH_HOME=/tmp/torch \
     PYTHONDONTWRITEBYTECODE=1
 RUN python3 -c "import sys; sys.path.insert(0, '/opt/sd/code'); import torch, cv2, rasterio, kornia; \
-from sd import settings; print('image OK | torch', torch.__version__, '| models', settings.MODELS_DIR)"
+from sd import settings; import os; assert os.path.isdir(os.path.join(settings.XOFTR_REPO, 'src')), settings.XOFTR_REPO; \
+print('image OK | torch', torch.__version__, torch.cuda.get_arch_list() if hasattr(torch.cuda, 'get_arch_list') else '', '| models', settings.MODELS_DIR)"
 WORKDIR /opt/sd
 ENTRYPOINT ["/opt/sd/code/run"]
