@@ -50,9 +50,15 @@ changes one thing from the row above. Runs are in the Orin's `~/xo/runs/<name>/`
 | `g32_real400` | DSMAC at ≥ 3.2 m/px | 1897 | 0.474 | 15.8 / 27.8 | 9.9 GB |
 | `ls1280_real400` | matcher crops 1280 px | 1943 | 0.486 | 18.4 / 28.9 | 12.4 GB |
 | `low500_real400` | 960 px crops below 500 m (current default) | **1974** | **0.493** | 18.0 / 29.5 | 12.3 GB |
+| `rep_low500_real400` | the same configuration again (noise check) | **1955** | **0.489** | 18.0 / 28.9 | 12.6 GB |
 | `low1000_real400` | 960 px crops below 1000 m instead (tune +8 on 25 frames) | 1936 | 0.484 | 17.3 / 29.5 | 12.3 GB |
 
-Run-to-run noise: the 0–300 m band, with identical settings, scored 476 and 466 in the last two runs. Differences of ~10–30 points between runs are within noise.
+Run-to-run noise: the default scored 1974 and then 1955 with nothing changed (3 frames answered differently, all below
+1000 m; above 1000 m the two runs are identical). So a single run is good to about ±20 points, and the default sits at
+about 1965. Against that:
+- 1280 px crops (+46 over `g32`) and DSMAC at 3.2 m/px plus 1280 px crops together (+68 over `fast16`) are clearly real.
+- Single steps of 20–30 points (fast rerank, DSMAC at 3.2 m/px alone, the 500 m cut-off) are at the edge of the noise.
+  Each was chosen on tune data first.
 
 `low500_real400` by altitude: 0–300 m 476 points (65% answered), 300–1000 m 1063 (81%), 1000–2000 m 397 (44%),
 ≥ 2000 m 38 (27%).
