@@ -1,0 +1,10 @@
+{
+ "id": "x3_caevl_mixvpr_all",
+ "aspect": "squash",
+ "scorer": {
+  "type": "ext",
+  "name": "caevl_mixvpr_all",
+  "centre": true
+ },
+ "notes": "CAEVL MixVPR VICRegL trained on all seven Cartosat scenes"
+}

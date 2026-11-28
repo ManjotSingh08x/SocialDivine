@@ -388,6 +388,7 @@ def one_line(summary: dict) -> str:
     fmt = lambda x: "na" if x is None else f"{x:.3f}"  # noqa: E731
     return (f"{summary['pipeline']['id']} [{summary['split']}] n={summary['n_frames']} "
             f"hit@1={fmt(h['1'])} hit@4={fmt(h['4'])} hit@8={fmt(h['8'])} hit@16={fmt(h['16'])} "
+            f"hit@32={fmt(h['32'])} "
             f"shortlist_recall@100={fmt(sr)} loss: {lc}")
 
 
