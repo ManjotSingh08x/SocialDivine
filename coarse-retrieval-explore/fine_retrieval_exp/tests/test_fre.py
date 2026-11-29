@@ -120,7 +120,8 @@ def test_dataset_never_renders_a_query_footprint(tmp_path, fm):
 
 
 def test_split_is_stratified(monkeypatch, tmp_path):
-    fr = [({"frame_id": f"{i:04d}"}, {"band": i % 4}) for i in range(500)]
+    labels = ["lt300", "300_800", "800_1200", "ge1200"]
+    fr = [({"frame_id": f"{i:04d}"}, {"band": labels[i % 4]}) for i in range(500)]
     monkeypatch.setattr(sites, "all_frames", lambda: fr)
     monkeypatch.setattr(sites, "SPLITS_DIR", str(tmp_path))
     val, test = sites.make_splits(seed=0)

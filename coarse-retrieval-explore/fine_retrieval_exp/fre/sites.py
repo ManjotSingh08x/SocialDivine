@@ -51,7 +51,7 @@ def make_splits(seed=0, n_val=N_VAL, force=False, log=print):
         return read_split("val"), read_split("test")
     fr = all_frames()
     ids = np.array([c["frame_id"] for c, _ in fr])
-    band = np.array([int(L["band"]) for _, L in fr])
+    band = np.array([str(L["band"]) for _, L in fr])    # altitude-band label, e.g. "ge1200"
     rng = np.random.default_rng(seed)
     n = len(ids)
     val = []
