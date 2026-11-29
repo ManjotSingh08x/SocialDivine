@@ -68,24 +68,25 @@ def _init_loader_worker(map_index: dict, sat_dir: str, processed_dir: str):
 
 def _load_tiles_chunk(task):
     """Load/render a chunk of candidates.
-    mode == 'precomputed': evaluate_combinations.py path (tiles_u8.npy if valid_frac == 1, else maps.render).
-    mode == 'live_crop':   fusion_sweep/match.py path (always maps.render).
-    Returns (gray [k,256,256] f32, valid [k,256,256] bool, t_ms [k] f64, used_pre [k] bool).
+    mode == 'precomputed':         evaluate_combinations.py path (tiles_u8.npy if valid_frac == 1, else maps.render).
+    mode == 'live_crop':           fusion_sweep/match.py path (always maps.render at discrete level gsd, 256x256).
+    mode == 'live_crop_exact_gsd': always maps.render at query's exact continuous gsd (no query resizing).
+    Returns (gray [k,px,px] f32, valid [k,px,px] bool, t_ms [k] f64, used_pre [k] bool).
     """
-    mode, gsd, rows = task
+    mode, gsd, tile_px, rows = task
     k = len(rows)
-    gray = np.empty((k, TILE, TILE), dtype=np.float32)
-    valid = np.empty((k, TILE, TILE), dtype=bool)
+    gray = np.empty((k, tile_px, tile_px), dtype=np.float32)
+    valid = np.empty((k, tile_px, tile_px), dtype=bool)
     t_ms = np.empty(k, dtype=np.float64)
     used_pre = np.zeros(k, dtype=bool)
     for i, (_, tile_idx, lat, lon) in enumerate(rows):
         t0 = time.perf_counter()
-        if mode == "precomputed" and tile_idx >= 0 and _W["rows"][tile_idx, 3] == 1:
+        if mode == "precomputed" and tile_px == TILE and tile_idx >= 0 and _W["rows"][tile_idx, 3] == 1:
             g = _W["images"][tile_idx].astype(np.float32) / 255.0
-            v = np.ones((TILE, TILE), dtype=bool)
+            v = np.ones((tile_px, tile_px), dtype=bool)
             used_pre[i] = True
         else:
-            img, v = _W["maps"].render(lat, lon, gsd, TILE, TILE)
+            img, v = _W["maps"].render(lat, lon, gsd, tile_px, tile_px)
             g = np.round(np.clip(img, 0, 1) * 255.0).astype(np.float32) / 255.0
         v = hc.clean_mask(v, 7, 3)
         t_ms[i] = (time.perf_counter() - t0) * 1e3
@@ -176,6 +177,18 @@ def _sync_cuda(enabled: bool):
         torch.cuda.synchronize()
 
 
+def _run_with_oom_backoff(gm, fn, *args, **kwargs):
+    while True:
+        try:
+            return fn(*args, **kwargs)
+        except torch.OutOfMemoryError:
+            if gm.device.type != "cuda" or gm.chunk <= 1:
+                raise
+            gm.chunk = max(1, gm.chunk // 2)
+            torch.cuda.empty_cache()
+            print(f"[warn] CUDA OOM -> reducing GpuMatcher chunk to {gm.chunk}", flush=True)
+
+
 def _match_candidates_gpu(gm, qg, qv, tg, tv, batch: int, match_pool):
     from fusion_sweep.rift_cpu import rift_from_pc
     n = len(tg)
@@ -183,7 +196,7 @@ def _match_candidates_gpu(gm, qg, qv, tg, tv, batch: int, match_pool):
 
     t0 = time.perf_counter()
     q = gm.prep_query(qg, qv)
-    Mq, mq, mimq = gm.pc_batch(qg[None], qv[None])
+    Mq, mq, mimq = _run_with_oom_backoff(gm, gm.pc_batch, qg[None], qv[None])
     _sync_cuda(is_cuda)
     pq, dq = rift_from_pc(qg, qv, Mq[0], mq[0], mimq[0])
     t_qfeat_ms = (time.perf_counter() - t0) * 1e3
@@ -200,13 +213,13 @@ def _match_candidates_gpu(gm, qg, qv, tg, tv, batch: int, match_pool):
         bs = sl.stop - sl.start
 
         t1 = time.perf_counter()
-        peak, _, _ = gm.cfog_batch(q, tg[sl], tv[sl], MIN_OVERLAP)
+        peak, _, _ = _run_with_oom_backoff(gm, gm.cfog_batch, q, tg[sl], tv[sl], MIN_OVERLAP)
         _sync_cuda(is_cuda)
         t_cfog[sl] = (time.perf_counter() - t1) * 1e3 / bs
         cfog[sl] = peak
 
         t2 = time.perf_counter()
-        M, m, mim = gm.pc_batch(tg[sl], tv[sl])
+        M, m, mim = _run_with_oom_backoff(gm, gm.pc_batch, tg[sl], tv[sl])
         _sync_cuda(is_cuda)
         t_rift_gpu[sl] = (time.perf_counter() - t2) * 1e3 / bs
 
@@ -224,6 +237,11 @@ def _match_candidates_gpu(gm, qg, qv, tg, tv, batch: int, match_pool):
         inl, t_cpu = fut.result()
         rift[r_global] = inl
         t_rift_cpu[r_global] = t_cpu
+
+    q["qcache"].clear()
+    gm._banks.clear()  # prevent caching a separate log-Gabor bank per unique exact-GSD crop size
+    if is_cuda:
+        torch.cuda.empty_cache()
 
     return cfog, rift, t_qfeat_ms, t_cfog, t_rift_gpu + t_rift_cpu
 
@@ -281,20 +299,30 @@ def run(args):
     gm = None
     if use_gpu:
         from fusion_sweep.handcrafted_gpu import GpuMatcher
-        gm = GpuMatcher("cuda" if torch.cuda.is_available() else "cpu")
+        gm = GpuMatcher("cuda" if torch.cuda.is_available() else "cpu", chunk=args.batch)
         # Warm up GPU kernels so query #1 timing is clean
         dummy = np.zeros((2, TILE, TILE), dtype=np.float32)
         dmask = np.ones((2, TILE, TILE), dtype=bool)
         dq = gm.prep_query(dummy[0], dmask[0])
-        gm.cfog_batch(dq, dummy, dmask, MIN_OVERLAP)
-        gm.pc_batch(dummy, dmask)
+        _run_with_oom_backoff(gm, gm.cfog_batch, dq, dummy, dmask, MIN_OVERLAP)
+        _run_with_oom_backoff(gm, gm.pc_batch, dummy, dmask)
+        dq["qcache"].clear()
         _sync_cuda(gm.device.type == "cuda")
+        if gm.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    modes = tuple(m.strip() for m in args.modes.split(",") if m.strip())
+    valid_modes = {"precomputed", "live_crop", "live_crop_exact_gsd"}
+    bad = [m for m in modes if m not in valid_modes]
+    if bad:
+        raise SystemExit(f"Unknown mode(s): {bad}. Choose from {sorted(valid_modes)}")
 
     print(f"model={model_name} split={args.split} frames={len(frames)} pool_size={args.pool_size} "
-          f"backend={args.backend} (device={gm.device if gm else 'cpu'}) workers={args.workers}", flush=True)
+          f"modes={list(modes)} backend={args.backend} (device={gm.device if gm else 'cpu'}) workers={args.workers}",
+          flush=True)
 
     ctx = get_context("spawn")
-    mode_results = {"precomputed": [], "live_crop": []}
+    mode_results = {m: [] for m in modes}
 
     with ProcessPoolExecutor(
         args.workers, mp_context=ctx, initializer=_init_loader_worker,
@@ -319,21 +347,33 @@ def run(args):
             hit = geo.haversine_m(cand_lat, cand_lon, *footprint(frame)) <= tile_m / 2.0
 
             h, w = prepared["info"]["shape"]
-            g_q = prepared["info"]["gsd"]
-            qg, qv = hc.resample_query(prepared["image"], prepared["valid"], (w * g_q, h * g_q), query.level)
-            qv = hc.clean_mask(qv, 7, 3)
+            g_q = float(prepared["info"]["gsd"])
+            # Discrete-ladder query (resized to query.level)
+            qg_lvl, qv_lvl = hc.resample_query(prepared["image"], prepared["valid"], (w * g_q, h * g_q), query.level)
+            qv_lvl = hc.clean_mask(qv_lvl, 7, 3)
+            # Exact-GSD query (no resizing at all)
+            qg_exact = np.asarray(prepared["image"], dtype=np.float32)
+            qv_exact = hc.clean_mask(np.asarray(prepared["valid"], dtype=bool), 7, 3)
+            tile_px_exact = max(64, int(round(tile_m / g_q)))
 
             rows_arg = [(i, int(tile_ids[i]), float(cand_lat[i]), float(cand_lon[i]))
                         for i in range(len(tile_ids))]
             step = max(1, math.ceil(len(rows_arg) / args.workers))
 
-            for mode in ("precomputed", "live_crop"):
+            for mode in modes:
+                if mode == "live_crop_exact_gsd":
+                    crop_gsd, crop_px = g_q, tile_px_exact
+                    qg, qv = qg_exact, qv_exact
+                else:
+                    crop_gsd, crop_px = float(query.level), TILE
+                    qg, qv = qg_lvl, qv_lvl
+
                 t_wall0 = time.perf_counter()
-                load_tasks = [(mode, float(query.level), rows_arg[i:i + step])
+                load_tasks = [(mode, crop_gsd, crop_px, rows_arg[i:i + step])
                               for i in range(0, len(rows_arg), step)]
                 parts = list(load_pool.map(_load_tiles_chunk, load_tasks))
-                tg = np.concatenate([p[0] for p in parts]) if parts else np.zeros((0, TILE, TILE), np.float32)
-                tv = np.concatenate([p[1] for p in parts]) if parts else np.zeros((0, TILE, TILE), bool)
+                tg = np.concatenate([p[0] for p in parts]) if parts else np.zeros((0, crop_px, crop_px), np.float32)
+                tv = np.concatenate([p[1] for p in parts]) if parts else np.zeros((0, crop_px, crop_px), bool)
                 t_load = np.concatenate([p[2] for p in parts]) if parts else np.zeros(0)
                 used_pre = np.concatenate([p[3] for p in parts]) if parts else np.zeros(0, dtype=bool)
                 t_load_wall_ms = (time.perf_counter() - t_wall0) * 1e3
@@ -355,6 +395,8 @@ def run(args):
                     "band": frame.band,
                     "alt": float(frame.alt),
                     "level": float(query.level),
+                    "crop_gsd": float(crop_gsd),
+                    "crop_px": int(crop_px),
                     "n_cand": len(rows_arg),
                     "n_precomputed": int(used_pre.sum()),
                     "hit_in_pool": bool(hit.any()),
@@ -372,12 +414,14 @@ def run(args):
                 })
 
             if fi % 5 == 0 or fi == len(frames):
-                p_row = mode_results["precomputed"][-1]
-                l_row = mode_results["live_crop"][-1]
-                print(f"[{fi}/{len(frames)}] {frame.frame_id} lvl={query.level:.2f} n={len(rows_arg)} "
-                      f"load(1c): pre={p_row['t_load_sum_ms']:.1f}ms vs live={l_row['t_load_sum_ms']:.1f}ms | "
-                      f"rank z3: pre={p_row['ranks']['z(mixvpr+cfog+rift)']} "
-                      f"live={l_row['ranks']['z(mixvpr+cfog+rift)']}", flush=True)
+                parts_log = [
+                    f"{m}: load={mode_results[m][-1]['t_load_sum_ms']:.0f}ms "
+                    f"px={mode_results[m][-1]['crop_px']} "
+                    f"r={mode_results[m][-1]['ranks']['z(mixvpr+cfog+rift)']}"
+                    for m in modes
+                ]
+                print(f"[{fi}/{len(frames)}] {frame.frame_id} lvl={query.level:.2f} q_gsd={g_q:.2f} n={len(rows_arg)} | "
+                      + " | ".join(parts_log), flush=True)
 
     _report(mode_results, model_name, args, out_dir)
 
@@ -394,9 +438,10 @@ def _report(mode_results: dict, model_name: str, args, out_dir: Path):
         "modes": {},
     }
 
+    first_mode = next(iter(mode_results))
     print("\n" + "=" * 100)
     print(f"MIXVPR + CFOG + RIFT: PRECOMPUTED TILES vs LIVE MAP CROPPING "
-          f"(model={model_name}, split={args.split}, N={len(mode_results['precomputed'])}, pool={args.pool_size}, backend={args.backend})")
+          f"(model={model_name}, split={args.split}, N={len(mode_results[first_mode])}, pool={args.pool_size}, backend={args.backend})")
     print("=" * 100)
 
     csv_rows = []
@@ -415,7 +460,8 @@ def _report(mode_results: dict, model_name: str, args, out_dir: Path):
         def p90(k, sub=rows):
             return float(np.percentile([r[k] for r in sub], 90)) if sub else float("nan")
 
-        print(f"\n--- {mode.upper()} (avg_cands={avg('n_cand'):.1f}, precomputed_used={avg('n_precomputed'):.1f}, upper_bound={hit_pool:.3f}) ---")
+        print(f"\n--- {mode.upper()} (avg_cands={avg('n_cand'):.1f}, avg_crop_px={avg('crop_px'):.1f}, "
+              f"precomputed_used={avg('n_precomputed'):.1f}, upper_bound={hit_pool:.3f}) ---")
         print(f"  Avg query time (1-core sum):   {avg('t_total_1core_ms'):8.1f} ms  (p50={p50('t_total_1core_ms'):.1f}, p90={p90('t_total_1core_ms'):.1f})")
         print(f"  Avg query time (wall {args.workers}w):     {avg('t_total_wall_ms'):8.1f} ms  (p50={p50('t_total_wall_ms'):.1f}, p90={p90('t_total_wall_ms'):.1f})")
         print(f"    MixVPR retrieval:            {avg('t_ret_ms'):8.1f} ms")
@@ -440,6 +486,7 @@ def _report(mode_results: dict, model_name: str, args, out_dir: Path):
         summary["modes"][mode] = {
             "n_queries": n,
             "avg_candidates": avg("n_cand"),
+            "avg_crop_px": avg("crop_px"),
             "avg_precomputed_used": avg("n_precomputed"),
             "upper_bound": hit_pool,
             "timing_ms": {
@@ -495,7 +542,9 @@ def parse_args(argv=None):
     ap.add_argument("--pool-size", type=int, default=128)
     ap.add_argument("--backend", choices=("gpu", "cpu"), default="gpu",
                     help="gpu = fusion_sweep GpuMatcher (CFOG+PC on GPU, RIFT match on CPU); cpu = handcrafted ref")
-    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--modes", default="precomputed,live_crop,live_crop_exact_gsd",
+                    help="Comma-separated modes: precomputed, live_crop, live_crop_exact_gsd")
+    ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--processed-dir", default=config.PROCESSED_DIR)
     ap.add_argument("--sat-dir", default=config.SAT_DIR)
