@@ -159,6 +159,10 @@ def make_encoder(kind=None, device="auto", **kw):
     if kind == "caevl":
         from .caevl import CaevlEncoder
         return CaevlEncoder(device=device, **kw)
+    if kind == "mixvpr":   # the CAEVL-MixVPR checkpoint through the same edge-map encoder wrapper
+        from .caevl import CaevlEncoder
+        kw.setdefault("weights", settings.MIXVPR_WEIGHTS)
+        return CaevlEncoder(device=device, **kw)
     return {"dinov3": DinoEncoder, "dinov3_canny": DinoCannyEncoder}[kind](device=device, **kw)
 
 

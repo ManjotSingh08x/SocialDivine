@@ -36,8 +36,13 @@ MAX_NATIVE_DECIMATION = 3            # coarser than this -> read the pyramid ins
 # Tile/query descriptor: "dinov3" (validated) | "caevl" (sd/caevl.py, Canny edges -> CNN, trained on the map's
 # tiles only: fine_tuning/caevl/) | "dinov3_canny" (DINOv3 on the same edge maps; ablation). preprocess/tokens.npy
 # must come from the same encoder: Localiser checks index.json.
-RETRIEVAL_ENCODER = "caevl"               # xeon-optimize default; needs models/caevl/caevl.pt + sd/caevl_query_mean.json
+RETRIEVAL_ENCODER = "caevl"               # default; needs models/caevl/caevl.pt + sd/caevl_query_mean.json. "mixvpr": needs
+                                         # models/mixvpr/mixvpr_all_scenes_vicregl.pt + sd/mixvpr_query_mean.json (re-run preprocess)
 CAEVL_WEIGHTS = os.path.join(MODELS_DIR, "caevl", "caevl.pt")
+# RETRIEVAL_ENCODER = "mixvpr": CAEVL-MixVPR (Akul; sd/mixvpr.py: Canny edges -> ImageNet ResNet-50 to layer3 + MixVPR
+# head -> 1024-d), trained with the CAEVL recipe on Cartosat-3 tiles only. Same query edge settings as CAEVL (chosen on
+# tune100 for MixVPR too). Coarse recall, test400, current coarse stage: R@1 0.772 / R@16 0.922 vs CAEVL 0.780 / 0.935.
+MIXVPR_WEIGHTS = os.path.join(MODELS_DIR, "mixvpr", "mixvpr_all_scenes_vicregl.pt")
 CAEVL_CANNY_TILE = (70, 200)         # paper's thresholds (uint8); the encoder is trained on these tile edges
 # query side, picked on the pokhran tuning split (180 frames) from a 14-point grid; LWIR edges are weaker and noisier:
 # test split R@16 0.397 vs 0.331 for (70, 200) without blur, sign test p = 0.0016
@@ -67,6 +72,7 @@ THERMAL_MEAN = os.path.join(CODE_DIR, "sd", "thermal_mean.json")
 # mean; both encoders give 1024-d descriptors, so each mean file names its encoder and centring.load_thermal_mean
 # refuses a mismatch. Written by tools/query_mean.py from the tuning frames only.
 CAEVL_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "caevl_query_mean.json")
+MIXVPR_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "mixvpr_query_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
 # Handcrafted rerank of the coarse pool (sd/rerank.py): retrieval keeps its top RERANK_N after NMS, CFOG + RIFT
 # reorder them by z(cosine, CFOG peak, RIFT inliers), the first TOP_K go to fine matching. fine_tuning/caevl README,

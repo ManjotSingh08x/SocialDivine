@@ -41,7 +41,7 @@ def main():
     a = ap.parse_args()
     kind = a.encoder or settings.RETRIEVAL_ENCODER
     seed_all(settings.SEED)
-    enc = make_encoder(kind, weights=a.weights) if (kind == "caevl" and a.weights) else make_encoder(kind)
+    enc = make_encoder(kind, weights=a.weights) if (kind in ("caevl", "mixvpr") and a.weights) else make_encoder(kind)
     want = read_frames(a.frames)
     rows = [r for r in csv.DictReader(open(os.path.join(a.dataset, "metadata.csv"), newline=""))
             if os.path.splitext(r["filename"])[0] in want]
@@ -59,7 +59,7 @@ def main():
                 f"the {len(toks)} tuning frames listed in {os.path.basename(a.frames)}; subtracted from every query "
                 "descriptor before the cosine (sd/centring.py)",
         "encoder": kind, "frames": len(toks), "frames_file": os.path.basename(a.frames),
-        "weights": a.weights or (settings.CAEVL_WEIGHTS if kind == "caevl" else settings.DINOV3_DIR),
+        "weights": a.weights or {"caevl": settings.CAEVL_WEIGHTS, "mixvpr": settings.MIXVPR_WEIGHTS}.get(kind, settings.DINOV3_DIR),
         "computed_on": "submission/tools/query_mean.py",
         "dim": int(mu.shape[0]), "mean": [float(v) for v in mu],
     }

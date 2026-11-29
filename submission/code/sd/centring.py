@@ -59,7 +59,7 @@ def query_mean_path(encoder=None):
     """The query-mean file for the retrieval encoder (settings.RETRIEVAL_ENCODER by default)."""
     from . import settings
     encoder = encoder or settings.RETRIEVAL_ENCODER
-    return settings.CAEVL_QUERY_MEAN if encoder == "caevl" else settings.THERMAL_MEAN
+    return {"caevl": settings.CAEVL_QUERY_MEAN, "mixvpr": settings.MIXVPR_QUERY_MEAN}.get(encoder, settings.THERMAL_MEAN)
 
 
 def load_thermal_mean(path, dim, encoder=None):
