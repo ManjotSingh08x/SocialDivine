@@ -341,6 +341,40 @@ def sec_neighbours(root):
     return L + md_table(head, rr) + [""]
 
 
+def sec_harden(root):
+    """Hardening section from results/harden_results.csv (written by harden.py --frozen)."""
+    L = ["## Hardening (consensus / learned acceptance)", ""]
+    rows = read_csv(os.path.join(root, "results", "harden_results.csv")) if root else []
+    if not rows:
+        return L + ["(not run yet: results/harden_results.csv not present; see harden.py)", ""]
+    L += ["Rules chosen on the tune split only and frozen (`harden.py`), scored once on test, k=32. `consensus` = "
+          "cluster the estimated positions of plausible candidates (inlier gate relaxed to N_low) and answer with the "
+          "best cluster (inlier-weighted mean position); `consensus_best` = estimate of its strongest member; "
+          "`learned` = logistic acceptance of the single most probable candidate; `first_accepted` = baseline. "
+          "`>8 sigma` = answers with a true position error above 8 sigma (false positives). Params: consensus "
+          "`n_low`/`T` (summed inliers)/`r` (radius in sigma)/`c_min` (member count); learned `p_thr`.", ""]
+    order = ("first_accepted", "consensus", "consensus_best", "learned")
+    head = ["matcher", "rule", "accept", "<=1 sigma", "<=4 sigma", ">8 sigma", "mean points", "vs first_accepted",
+            "frozen params"]
+    for c in [c for c in ("I_heldout", "H_heldout") if any(r["coarse"] == c for r in rows)]:
+        sel = [r for r in rows if r["coarse"] == c and int(r["k"]) == 32]
+        rr = []
+        for m in matcher_list(sel):
+            mine = {r["rule"]: r for r in sel if r["matcher"] == m}
+            base = f(mine["first_accepted"], "mean_points") if "first_accepted" in mine else float("nan")
+            for rule in order:
+                r = mine.get(rule)
+                if not r:
+                    continue
+                d = f(r, "mean_points") - base
+                rr.append((name(m), rule, fnum(r["accept_rate"]), fnum(r["frac_le_1sigma"]), fnum(r["frac_le_4sigma"]),
+                           fnum(r.get("frac_gt_8sigma")), fnum(r["mean_points"]),
+                           "-" if rule == "first_accepted" or math.isnan(d) else f"{d:+.3f}",
+                           r.get("frozen_params", "") or "-"))
+        L += [f"### {c}, k=32", ""] + (md_table(head, rr) if rr else ["(no k=32 rows)"]) + [""]
+    return L
+
+
 def build(rows, frozen=None, curve=None, root=None):
     if not rows:
         return "(no rows in fine_results.csv)\n"
@@ -348,7 +382,7 @@ def build(rows, frozen=None, curve=None, root=None):
     rows = kept(rows)
     L = []
     for s in (sec_definitions(rows), sec_main(rows), sec_rules(rows), sec_oracle(rows), sec_bands(rows),
-              sec_latency(rows), sec_dropped(all_rows, frozen), sec_neighbours(root)):
+              sec_latency(rows), sec_dropped(all_rows, frozen), sec_neighbours(root), sec_harden(root)):
         L += s
     return "\n".join(L) + "\n"
 

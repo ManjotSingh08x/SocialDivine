@@ -173,3 +173,18 @@ def test_neighbour_analysis(tmp_path):
     assert ret == ["1", "1.000", "0.000", "1", "1.000", "0.000", "1", "0.000", "1.000"]
     assert ora == ["1", "1.000", "0.000", "1", "0.000", "0.000", "1", "0.000", "1.000"]
     assert "STHN" not in sec
+
+
+def test_harden_section_absent_and_present(tmp_path):
+    t = run(str(tmp_path))
+    sec = t[t.index("## Hardening (consensus / learned acceptance)"):]
+    assert "not run yet" in sec
+    rows = []
+    for rule, pts in (("first_accepted", 2.0), ("consensus", 3.5), ("consensus_best", 3.1), ("learned", 2.9)):
+        rows.append(mkrow("I_heldout", 32, "splg2048", rule, pts, frac_gt_8sigma="0.01",
+                          frozen_params="" if rule == "first_accepted" else "n_low=12;T=50;r=2;c_min=inf"))
+    write_csv(os.path.join(str(tmp_path), "results", "harden_results.csv"), rows, cols=COLS + ["frac_gt_8sigma", "frozen_params"])
+    t = run(str(tmp_path))
+    sec = t[t.index("## Hardening (consensus / learned acceptance)"):]
+    assert "not run yet" not in sec and "+1.500" in sec and "n_low=12;T=50;r=2;c_min=inf" in sec
+    assert t.count(rp.MARKER) == 1

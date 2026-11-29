@@ -82,6 +82,7 @@ def test_evaluate_pair_synthetic():
     smask = np.ones((HC, WC), bool)
     res, ms = FM.evaluate_pair(p0, p1, qmask, smask, QUAV, GM, WC, HC, LAT_C, LON_C, LAT_C, LON_C, 40)
     assert res["accepted"] and res["fail"] == 0 and res["inliers"] >= 190 and res["n_matches"] == 200
+    assert res["n_raw"] == 200 and res["n_kp0"] == -1 and res["n_kp1"] == -1 and res["lg_layers"] == -1
     assert res["scale"] == pytest.approx(1.0, abs=1e-6)
     elat, elon = geo.local_to_latlon((350.5 - WC / 2) * GM, (HC / 2 - 240.5) * GM, LAT_C, LON_C)
     assert (res["est_lat"], res["est_lon"]) == pytest.approx((elat, elon), abs=1e-9)
@@ -91,7 +92,26 @@ def test_evaluate_pair_synthetic():
     # matches only in invalid map pixels are dropped by valid_points
     bad = np.zeros_like(smask)
     res, _ = FM.evaluate_pair(p0, p1, qmask, bad, QUAV, GM, WC, HC, LAT_C, LON_C, LAT_C, LON_C, 40)
-    assert res["n_matches"] == 0 and res["fail"] == FM.F_NOFIT
+    assert res["n_matches"] == 0 and res["fail"] == FM.F_NOFIT and res["n_raw"] == 200   # raw = before the mask filter
+
+
+def test_feature_matcher_keypoint_fields():
+    class Inner:
+        def match_crops(self, imgs, masks):
+            rng = np.random.default_rng(1)
+            p0 = rng.uniform(20, 180, (50, 2))
+            return [{"p0": p0, "p1": p0 + 5.0, "n_kp0": 700, "n_kp1": 650, "lg_layers": 4,
+                     "parts_ms": {"feat": 1.0, "match": 2.0}}]
+
+    m = FM.FeatureFineMatcher("splg2048", Inner(), None)
+    m.geo = {"g_m": GM, "quav": QUAV}
+    m.qmask = np.ones((200, 200), bool)
+    img = np.zeros((HC, WC), np.float32)
+    crops = [FM.Crop(LAT_C, LON_C, img, np.ones((HC, WC), bool), 1.0), FM.Crop(LAT_C, LON_C, None, None, 1.0)]
+    out = m.match_candidates({"lat_sc": LAT_C, "lon_sc": LON_C}, None, crops)
+    assert (out[0]["n_kp0"], out[0]["n_kp1"], out[0]["n_raw"], out[0]["lg_layers"]) == (700, 650, 50, 4)
+    assert out[0]["n_matches"] == 50
+    assert (out[1]["n_kp0"], out[1]["n_kp1"], out[1]["n_raw"], out[1]["lg_layers"]) == (-1, -1, -1, -1)  # skipped crop
 
 
 def test_sthn_geometry():
@@ -169,10 +189,11 @@ def test_cache_format_and_resume(tmp_path, monkeypatch):
     files = sorted(os.listdir(d))
     assert files == ["f0.npz", "f1.npz", "f2.npz"]                      # no .tmp left behind
     with np.load(d / "f1.npz", allow_pickle=False) as z:
-        assert set(z.files) == {k for k, _ in R.ARRAYS} | {"t_query_ms", "matcher", "machine"}
+        assert set(z.files) == {k for k, _ in R.ARRAYS + R.KP_ARRAYS} | {"t_query_ms", "matcher", "machine"}
         U = 6
-        for k, _ in R.ARRAYS:
+        for k, _ in R.ARRAYS + R.KP_ARRAYS:
             assert z[k].shape == (U,), k
+        assert z["n_kp0"].dtype == np.int32 and list(z["n_kp0"]) == [-1] * U and list(z["lg_layers"]) == [-1] * U
         assert z["accepted"].dtype == bool and z["fail"].dtype.kind == "i"
         assert str(z["matcher"]) == "xoftr" and str(z["machine"]) == "testbox" and float(z["t_query_ms"]) == 1.5
         assert list(z["accepted"]) == [i % 2 == 0 for i in range(U)]
@@ -296,3 +317,79 @@ def test_uasthn_cache_keys(tmp_path):
         assert z["unc_m_mean"].shape == (3,)
     with np.load(tmp_path / "b.npz") as z:
         assert not ({k for k, _ in R.UNC_ARRAYS} & set(z.files))
+
+
+# ---- clustered crops -----------------------------------------------------------------------------------------------
+
+def test_cluster_grouping():
+    W = H = 100.0
+    pos = np.array([[0, 0], [20, 10], [500, 0], [510, 5], [3000, 3000]], float)
+    lab, cen, size = FM.cluster_candidates(pos, W, H)
+    assert list(lab) == [0, 0, 1, 1, 2]
+    assert cen[0] == pytest.approx([10, 5]) and size[2] == pytest.approx([W, H])
+    # cluster crop covers both members' footprints
+    assert size[0] == pytest.approx([2 * 10 + W, 2 * 5 + H])
+    # exactly at the 50 % boundary (dx = 50 m, same dy) is NOT grouped; overlap must be > 50 %
+    lab, *_ = FM.cluster_candidates(np.array([[0, 0], [50, 0]], float), W, H)
+    assert list(lab) == [0, 1]
+    lab, *_ = FM.cluster_candidates(np.array([[0, 0], [49, 0]], float), W, H)
+    assert list(lab) == [0, 0]
+
+
+def test_cluster_cap_splits_chain():
+    W = H = 100.0
+    pos = np.array([[i * 30.0, 0] for i in range(12)])          # a chain, each step overlaps the cluster centre
+    lab, cen, size = FM.cluster_candidates(pos, W, H)
+    assert lab.max() >= 1 and (size[:, 0] <= 2 * W + 1e-6).all() and (size[:, 1] <= 2 * H + 1e-6).all()
+    assert sorted(set(lab)) == list(range(lab.max() + 1)) and len(lab) == 12
+    # every member footprint lies inside its cluster crop
+    for i, k in enumerate(lab):
+        assert abs(pos[i, 0] - cen[k, 0]) + W / 2 <= size[k, 0] / 2 + 1e-6
+
+
+def test_spread_timing_shares():
+    r = FM.empty_result(FM.F_OK, 6.0)
+    r.update(t_feat_ms=3.0, t_match_ms=9.0, t_ransac_ms=12.0, t_total_ms=30.0, n_matches=50, inliers=40)
+    rows = FM.spread_cluster_result(r, 3)
+    assert len(rows) == 3
+    for k in ("t_render_ms", "t_feat_ms", "t_match_ms", "t_ransac_ms", "t_total_ms", "t_cluster_ms"):
+        assert sum(x[k] for x in rows) == pytest.approx(r["t_total_ms"] if k == "t_cluster_ms" else r[k])
+    assert all(x["n_matches"] == 50 and x["inliers"] == 40 for x in rows)
+
+
+def test_cluster_run_cache_and_propagation(tmp_path, monkeypatch):
+    frames = _setup(monkeypatch)
+    # real positions: union of 6 -> two near pairs + two singles (spec 8 px x 1 m = 8 m footprints)
+    pos = np.array([[0, 0], [2, 1], [100, 0], [101, 0], [500, 500], [0, 300]], float)
+    from cre.vendor import geo
+    lats, lons = geo.local_to_latlon(pos[:, 0], pos[:, 1], 27.0, 72.0)
+    frames = [(frames[1][0], pos, np.atleast_1d(lats), np.atleast_1d(lons))]
+    a = _args(tmp_path, render_threads=0, crops="cluster")
+    R.run_matcher("minimalg2048", frames, a, "testbox")
+    f = tmp_path / "test" / "cache" / "minimalg2048_cl" / "f1.npz"
+    assert f.exists() and (tmp_path / "test" / "logs" / "run_minimalg2048_cl.done").exists()
+    assert not (tmp_path / "test" / "cache" / "minimalg2048").exists()
+    with np.load(f, allow_pickle=False) as z:
+        assert set(z.files) == {k for k, _ in R.ARRAYS + R.KP_ARRAYS} | {"t_query_ms", "matcher", "machine", "cluster", "t_cluster_ms"}
+        assert str(z["matcher"]) == "minimalg2048_cl"
+        assert z["cluster"].dtype.kind == "i" and z["cluster"].shape == (6,) and z["t_cluster_ms"].shape == (6,)
+        lab = z["cluster"]
+        assert list(lab) == [0, 0, 1, 2, 3, 4] or lab[0] == lab[1]
+        assert lab[0] == lab[1] and lab[0] != lab[2] and lab[2] != lab[4]
+        # FakeMatcher: one result per cluster; accepted = (cluster id % 2 == 0), copied to all members
+        assert list(z["accepted"]) == [int(k) % 2 == 0 for k in lab]
+        for k in set(lab):
+            rows = lab == k
+            n = rows.sum()
+            assert z["t_cluster_ms"][rows].sum() == pytest.approx(7.0)    # FakeMatcher t_total per cluster
+            assert z["t_render_ms"][rows].sum() == pytest.approx(4.0)
+            assert len(set(z["n_matches"][rows])) == 1 and n >= 1
+    # single mode unaffected: no cluster arrays
+    R.run_matcher("minimalg2048", frames, _args(tmp_path, render_threads=0), "testbox")
+    with np.load(tmp_path / "test" / "cache" / "minimalg2048" / "f1.npz") as z:
+        assert "cluster" not in z.files
+
+
+def test_cluster_rejects_sthn(monkeypatch):
+    with pytest.raises(SystemExit):
+        R.parse_args(["--fine", "sthn", "--crops", "cluster"])

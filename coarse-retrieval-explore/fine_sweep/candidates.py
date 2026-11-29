@@ -144,9 +144,11 @@ def _spec(fusion_root, name):
         return json.load(f)
 
 
-def _fusion_list(ctx, fusion_root, name, kmax, split):
+def _fusion_list(ctx, fusion_root, name, kmax, split, spec_over=None):
+    """Top-kmax positions of a frozen fusion row; spec_over (live.py): {kind, N, weights, members} replacing the frozen
+    values (the pool's CAEVL / DINO / CFOG / RIFT scores are those of candidates.csv)."""
     from fusion_sweep import ensemble
-    spec = _spec(fusion_root, name)
+    spec = {**_spec(fusion_root, name), **(spec_over or {})}
     F = _pools(fusion_root, split).get(spec["pool"], {}).get(ctx["frame_id"])
     if F is None:
         return np.zeros(0), np.zeros(0)

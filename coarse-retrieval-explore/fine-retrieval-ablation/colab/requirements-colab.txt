@@ -1,0 +1,14 @@
+# On top of the Colab GPU image (which already has CUDA torch, numpy, pandas, scipy, matplotlib, opencv).
+# Do not add torch here: reinstalling it would replace Colab's CUDA build.
+rasterio
+pyproj
+safetensors
+kornia
+yacs
+einops
+pytest
+psutil
+nbformat
+gdown
+loguru
+lightglue @ git+https://github.com/cvg/LightGlue.git

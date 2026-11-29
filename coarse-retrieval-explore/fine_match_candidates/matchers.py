@@ -152,6 +152,7 @@ class SPLGMatcher:
         self.lg = LightGlue(features="superpoint", **conf).eval().to(self.device)
         self._q = None          # (image tensor, mask) or cached features
         self._qfeat = None
+        self.keep_debug = False  # True: match_crops also returns the crop keypoints ("kp1") and match scores ("scores")
 
     def _img(self, image, mask):
         return torch.from_numpy(fill_invalid(image, mask, 8))[None, None].to(self.device)
@@ -214,7 +215,11 @@ class SPLGMatcher:
                 p0 = q["keypoints"][0][mt[:, 0]].cpu().numpy().astype(np.float64)
                 p1 = s["keypoints"][0][mt[:, 1]].cpu().numpy().astype(np.float64)
                 sync(self.device)
-                out.append({"p0": p0, "p1": p1, "n_kp0": int(q["keypoints"].shape[1]),
-                            "n_kp1": int(s["keypoints"].shape[1]), "lg_layers": int(r["stop"]),
-                            "parts_ms": {"feat": feat_ms, "match": (time.perf_counter() - t) * 1e3}})
+                o = {"p0": p0, "p1": p1, "n_kp0": int(q["keypoints"].shape[1]),
+                     "n_kp1": int(s["keypoints"].shape[1]), "lg_layers": int(r["stop"]),
+                     "parts_ms": {"feat": feat_ms, "match": (time.perf_counter() - t) * 1e3}}
+                if self.keep_debug:  # after the timed region
+                    o["kp1"] = s["keypoints"][0].cpu().numpy().astype(np.float64)
+                    o["scores"] = r["scores"][0].float().cpu().numpy()
+                out.append(o)
         return out

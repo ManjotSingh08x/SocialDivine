@@ -1,0 +1,46 @@
+{
+ "arm": "T2b_filter",
+ "margin": "m0.50",
+ "inner": "minimalg2048",
+ "settings": [
+  {
+   "ov": {
+    "filter_threshold": 0.01
+   },
+   "kw": {},
+   "x": {}
+  }
+ ],
+ "swapped": "LG filter_threshold 0.1 -> 0.01",
+ "variants": {
+  "arm_default": {
+   "cfg": "s0_t30",
+   "setting": 0,
+   "thr": 30
+  },
+  "safe": {
+   "cfg": "s0_t8",
+   "setting": 0,
+   "thr": 8
+  },
+  "best": {
+   "cfg": "s0_t8",
+   "setting": 0,
+   "thr": 8
+  }
+ },
+ "tune_points": {
+  "s0_t60": 2.1305555555555555,
+  "s0_t40": 2.691666666666667,
+  "s0_t30": 3.0027777777777778,
+  "s0_t25": 3.0861111111111112,
+  "s0_t20": 3.186111111111111,
+  "s0_t15": 3.3361111111111112,
+  "s0_t12": 3.522222222222222,
+  "s0_t8": 3.7083333333333335
+ },
+ "tune_frames": 180,
+ "safe_tol": 0.15,
+ "objective": "mean points, first_accepted, H_heldout@32 + I_heldout@32",
+ "created": "2026-11-29 01:17:39"
+}

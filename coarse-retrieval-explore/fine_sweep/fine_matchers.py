@@ -6,7 +6,8 @@
     out = m.match_candidates(ctx, q, crops) crops: iterable of Crop (in candidate order) -> list of result dicts
 
 Result dict per candidate: n_matches, inliers, accepted, fail, scale, rot_deg, est_lat, est_lon, conf,
-t_feat_ms, t_match_ms, t_ransac_ms (and t_render_ms copied from the Crop, t_total_ms = render + processing).
+n_kp0 / n_kp1 (query / crop keypoints after the validity mask; -1 for XoFTR and STHN), n_raw (matches before the
+mask filter; -1 if no matcher ran), lg_layers (LightGlue layers run; -1 n/a), t_feat_ms, t_match_ms, t_ransac_ms (and t_render_ms copied from the Crop, t_total_ms = render + processing).
 
 Fail codes (int): 0 accepted. Negative = no verdict: -1 crop skipped (nothing rendered or < 20 % valid map),
 -2 no homography (< 8 matches after mask filtering, or MAGSAC / H degenerate), -3 matcher exception (e.g. no
@@ -76,6 +77,59 @@ class Crop:
     render_ms: float
 
 
+# ---- candidate clustering (run.py --crops cluster) -----------------------------------------------------------------
+
+def footprint_overlap(dx, dy, w_m, h_m):
+    """Fraction of one axis-aligned w_m x h_m crop footprint covered by another offset by (dx, dy) metres."""
+    return max(0.0, 1.0 - abs(dx) / w_m) * max(0.0, 1.0 - abs(dy) / h_m)
+
+
+def cluster_candidates(pos, w_m, h_m, min_overlap=0.5, cap=2.0):
+    """Greedy clustering of candidate positions (east, north in m; union order). A candidate joins the first cluster
+    whose current centre (mean of its members) has a crop footprint (w_m x h_m, the single-crop footprint) that overlaps
+    its own by > min_overlap, provided the cluster crop - centred on the new mean and covering every member's
+    footprint - stays within cap x the single crop side; otherwise it starts a new cluster.
+    -> (labels (U,) int, centres (K, 2) mean positions, sizes (K, 2) crop width/height in m)."""
+    pos = np.asarray(pos, float).reshape(-1, 2)
+    members, centres = [], []
+
+    def extent(idx, c):
+        d = np.abs(pos[idx] - c)
+        return d[:, 0].max() * 2 + w_m, d[:, 1].max() * 2 + h_m
+
+    for i, p in enumerate(pos):
+        for k, c in enumerate(centres):
+            if footprint_overlap(p[0] - c[0], p[1] - c[1], w_m, h_m) <= min_overlap:
+                continue
+            idx = members[k] + [i]
+            nc = pos[idx].mean(axis=0)
+            ew, eh = extent(idx, nc)
+            if ew <= cap * w_m + 1e-6 and eh <= cap * h_m + 1e-6:
+                members[k], centres[k] = idx, nc
+                break
+        else:
+            members.append([i])
+            centres.append(p.copy())
+    labels = np.zeros(len(pos), np.int64)
+    sizes = np.zeros((len(members), 2))
+    for k, idx in enumerate(members):
+        labels[idx] = k
+        sizes[k] = extent(idx, centres[k])
+    return labels, np.array(centres).reshape(-1, 2), sizes
+
+
+def spread_cluster_result(res, n):
+    """One cluster result -> n member copies; the t_* timings are divided by n (shares sum to the cluster time)."""
+    out = []
+    for _ in range(n):
+        r = dict(res)
+        for k in ("t_render_ms", "t_feat_ms", "t_match_ms", "t_ransac_ms", "t_total_ms"):
+            r[k] = res[k] / n
+        r["t_cluster_ms"] = res["t_total_ms"] / n
+        out.append(r)
+    return out
+
+
 # ---- shared position / acceptance ------------------------------------------------------------------------------
 
 def nadir_latlon(H, quav, g_m, wc, hc, lat_c, lon_c):
@@ -114,21 +168,27 @@ def homography_stats(H):
 
 def empty_result(fail, render_ms=0.0):
     nan = float("nan")
-    return {"n_matches": 0, "inliers": 0, "accepted": False, "fail": fail, "scale": nan, "rot_deg": nan,
+    return {"n_matches": 0, "inliers": 0, "n_kp0": -1, "n_kp1": -1, "n_raw": -1, "lg_layers": -1, "accepted": False, "fail": fail, "scale": nan, "rot_deg": nan,
             "est_lat": nan, "est_lon": nan, "conf": nan, "t_render_ms": render_ms, "t_feat_ms": 0.0,
             "t_match_ms": 0.0, "t_ransac_ms": 0.0, "t_total_ms": render_ms,
             "unc_px_mean": nan, "unc_px_max": nan, "unc_m_mean": nan, "unc_m_max": nan}
 
 
-def evaluate_pair(p0, p1, qmask, smask, quav, g_m, wc, hc, lat_c, lon_c, lat_sc, lon_sc, min_inliers):
-    """Mask filter + MAGSAC + position + acceptance for one candidate. -> (result fields, ransac_ms)."""
+def evaluate_pair(p0, p1, qmask, smask, quav, g_m, wc, hc, lat_c, lon_c, lat_sc, lon_sc, min_inliers, detail=None):
+    """Mask filter + MAGSAC + position + acceptance for one candidate. -> (result fields, ransac_ms).
+    detail (dict, optional): filled with the masked matches p0 / p1, the raw-match keep mask, the MAGSAC inlier mask and H
+    (live.py drawing); it changes nothing else."""
     from cre.vendor import geo
     t = time.perf_counter()
     keep = (geometry.valid_points(p0, qmask, S.VALID_MARGIN_PX) & geometry.valid_points(p1, smask, S.VALID_MARGIN_PX))
+    n_raw = int(len(keep))
     p0, p1 = p0[keep], p1[keep]
     H, inl = geometry.homography(p0, p1)
     ms = (time.perf_counter() - t) * 1e3
+    if detail is not None:
+        detail.update(p0=p0, p1=p1, keep=keep, inl=inl, H=H)
     res = empty_result(F_NOFIT)
+    res["n_raw"] = n_raw
     res["n_matches"], res["inliers"] = int(len(p0)), int(inl.sum())
     res["conf"] = float(res["inliers"])
     if H is None:
@@ -162,6 +222,7 @@ class FeatureFineMatcher:
         self.name, self.inner, self.device = name, inner, device
         self.min_inliers = MIN_INLIERS[name]
         self.geo = None
+        self.debug = False   # True (live.py): every result gets a "debug" dict (keypoints, matches, inlier mask, H)
 
     def prepare_query(self, ctx, q):
         t = time.perf_counter()
@@ -190,9 +251,15 @@ class FeatureFineMatcher:
                 res["error"] = repr(e)
                 out.append(res)
                 continue
-            res, ransac_ms = evaluate_pair(r["p0"], r["p1"], self.qmask, c.mask, g["quav"], g["g_m"], g["wc"],
-                                           g["hc"], c.lat, c.lon, ctx["lat_sc"], ctx["lon_sc"], self.min_inliers)
+            hc_c, wc_c = c.img.shape[:2]  # == g["hc"], g["wc"] (cluster crops use the single size too)
+            detail = {} if self.debug else None
+            res, ransac_ms = evaluate_pair(r["p0"], r["p1"], self.qmask, c.mask, g["quav"], g["g_m"], wc_c,
+                                           hc_c, c.lat, c.lon, ctx["lat_sc"], ctx["lon_sc"], self.min_inliers, detail)
+            if detail is not None:
+                detail.update(kp1=r.get("kp1"), scores=r.get("scores"))
+                res["debug"] = detail
             res["t_render_ms"] = c.render_ms
+            res["n_kp0"], res["n_kp1"], res["lg_layers"] = int(r["n_kp0"]), int(r["n_kp1"]), int(r.get("lg_layers", -1))
             res["t_feat_ms"] = float(r["parts_ms"]["feat"])
             res["t_match_ms"] = float(r["parts_ms"]["match"])
             res["t_ransac_ms"] = ransac_ms
