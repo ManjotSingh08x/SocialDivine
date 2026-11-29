@@ -202,6 +202,30 @@ class FeatNet(nn.Module):
         return drop_invalid(f, mask)
 
 
+    @torch.no_grad()
+    def extract_batch(self, imgs, masks, n=None):
+        """Many images in one dense forward (stage-2 training input) -> list of per-image feature dicts (batch 1), as
+        extract() but through dense -> detect -> describe for every mode (SIFT: per-image extract). Padding is
+        replicate to a common size (descloss.pad_batch), so features near the padded edge differ slightly from
+        extract(); evaluation always uses extract()."""
+        from matchers import fill_invalid
+        if self.feature == "sift":
+            return [self.extract(im, m, n) for im, m in zip(imgs, masks)]
+        from .descloss import pad_batch, split_dense
+        dev = self.device
+        xs = [torch.from_numpy(fill_invalid(im, m, 1)).float().to(dev)[None].repeat(3, 1, 1)
+              for im, m in zip(imgs, masks)]
+        xb, sizes = pad_batch(xs)
+        dense = split_dense(self.dense(xb), sizes)
+        out = []
+        for d, (h, w), m in zip(dense, sizes, masks):
+            kp, sc = self.detect(d, n)[0]
+            f = {"keypoints": kp[None], "keypoint_scores": sc[None], "descriptors": self.describe_at(d, kp)[None],
+                 "image_size": torch.tensor([[w, h]], device=dev, dtype=torch.float32)}
+            out.append(drop_invalid(f, m))
+        return out
+
+
 def drop_invalid(f, mask):
     kp = f["keypoints"][0]
     m = torch.from_numpy(np.ascontiguousarray(mask)).to(kp.device)

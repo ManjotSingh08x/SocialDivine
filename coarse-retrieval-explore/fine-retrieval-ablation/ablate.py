@@ -504,6 +504,24 @@ def with_threshold(Z, thr):
     return Z
 
 
+def with_gates(Z, thr, scale_range=None):
+    """Like with_threshold, and also re-applies the homography scale gate at `scale_range` (lo, hi) from the cached
+    per-candidate scale (FIXES.md 9.1 item 3: scale-gate sweep without re-matching). Rotation / inside / prior bits are
+    kept as stored. scale_range None = the production gate (= with_threshold)."""
+    if scale_range is None:
+        return with_threshold(Z, thr)
+    Z = dict(Z)
+    fail = Z["fail"].astype(np.int64)
+    fitted = fail >= 0
+    sc = Z["scale"].astype(np.float64)
+    scale_bad = ~((sc >= scale_range[0]) & (sc <= scale_range[1]))           # NaN scale counts as out of range
+    other = np.where(fitted, fail & ~(FM.B_INLIERS | FM.B_SCALE), 1)
+    other = np.where(fitted & scale_bad, other | FM.B_SCALE, other)
+    Z["accepted"] = fitted & (other == 0) & (Z["inliers"] >= thr)
+    Z["fail"] = np.where(fitted, other | np.where(Z["inliers"] < thr, FM.B_INLIERS, 0), fail).astype(np.int32)
+    return Z
+
+
 def score(split, arm, margin, settings=None, thresholds=THRESHOLDS, frames=None):
     """-> DataFrame of margin_sweep.score_frame rows with columns setting, thr (cfg = 's<setting>_t<thr>')."""
     import pandas as pd

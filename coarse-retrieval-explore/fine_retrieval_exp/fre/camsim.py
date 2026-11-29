@@ -3,8 +3,8 @@ exact ground-truth homography between them. This replaces "warp a crop and call 
 query goes through is reproduced with the production code.
 
 Per pair:
-  1. Camera: altitude (log-uniform over the validation frames' altitude range; that variation is what changes the
-     query GSD from ~0.4 to several m/px), yaw uniform, pitch / roll from the validation frames' spread, intrinsics K
+  1. Camera: altitude (log-uniform over a fixed range, default 100-2500 m, plus a share drawn from the high band;
+     that variation is what changes the query GSD from ~0.3 to ~6 m/px), yaw uniform, pitch / roll from the validation frames' spread, intrinsics K
      and distortion of a validation frame (the same camera model the metadata gives).
   2. Ideal (undistorted pinhole) sensor image rendered from the satellite map through the flat-ground camera model
      (cre.vendor.query conventions: NED, R = Rz(yaw) Ry(pitch) Rx(roll) @ R_BODY_FROM_CAM, ground at AGL), from a
@@ -122,7 +122,12 @@ def sample_camera(cam, rng, alt=None):
     """cam: fre.sites camera model (from validation metadata). -> dict of true camera parameters."""
     i = int(rng.integers(len(cam["K"])))
     lo, hi = cam["alt_range"]
-    a = alt if alt is not None else math.exp(rng.uniform(math.log(lo), math.log(hi)))
+    if alt is not None:
+        a = alt
+    elif cam.get("p_high", 0) > 0 and rng.random() < cam["p_high"]:
+        a = rng.uniform(*cam["high_range"])                       # oversampled high band (uniform in altitude)
+    else:
+        a = math.exp(rng.uniform(math.log(lo), math.log(hi)))     # log-uniform: even coverage of GSD octaves
     return dict(K=np.array(cam["K"][i], float), dist=np.array(cam["dist"][i], float), w=int(cam["wh"][0]),
                 h=int(cam["wh"][1]), alt=a, yaw=rng.uniform(0, 360),
                 pitch=float(rng.normal(0, cam["tilt_std"][0])), roll=float(rng.normal(0, cam["tilt_std"][1])))
