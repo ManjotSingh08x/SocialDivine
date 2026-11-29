@@ -514,7 +514,7 @@ Both prefer a slightly larger crop than MINIMA-LG (0.15–0.20 tiles vs 0.05). T
 
 ### 8.2 The recommended next production candidate (to freeze on tune, then test once)
 
-**DISK (≤ 2,048 kp) + official DISK-LightGlue (adaptive off) · crop m0.20_g0.50 (alternative m0.10_g0.50) · query ×1.0 · MAGSAC 3 px · inliers ≥ 30 · first_accepted, k = 32**
+**DISK (≤ 2,048 kp) + official DISK-LightGlue (adaptive off) · query ×1.0 · crop margin from the 9.1.1 sweep (expected 0.10–0.20; at ×1.5 DISK preferred m0.20_g0.50) · MAGSAC 3 px · inliers ≥ 30 · first_accepted, k = 32**
 
 - Expected around 5.5 points on test, up from 4.66 for the current choice and 2.62 for the baseline.
 - Must pass a Jetson latency check: 87 ms per candidate on the L4 vs 51 ms for MINIMA-LG.
@@ -525,9 +525,9 @@ Both prefer a slightly larger crop than MINIMA-LG (0.15–0.20 tiles vs 0.05). T
 
 ### 9.1 Do first: cheap, no training (hours each on Colab, same harness)
 
-1. **Freeze the DISK-LG production candidate.**
-   - **Run:** DISK-LG at `m0.20_g0.50` and `m0.10_g0.50`, crossed with query `×1.5 / ×1.0`, crossed with LightGlue adaptive `on / off`, crossed with max keypoints `2,048 / 4,096`, on the 180 tune frames.
-   - **Then:** select safe/best, freeze, test once.
+1. **Freeze the DISK-LG production candidate: query ×1.0, then sweep the margin.** Details in 9.1.1 below.
+   - **Run:** fix the query at ×1.0, tune DISK-LG's own settings at one margin, then sweep the crop margin with those settings, on the 180 tune frames.
+   - **Then:** pick safe/best margin per the rule below, freeze, test once, Jetson smoke test.
    - **Why:** each piece is individually positive, but the pieces interact (a sharper or bigger crop changes keypoint density), so they must be tuned together. This is the fastest route to about +0.8 over the current choice.
 
 2. **Add the cross-modal pre-trained matchers as arms:** MatchAnything-ELoFTR, MINIMA-RoMa, MINIMA-LoFTR.
@@ -535,11 +535,13 @@ Both prefer a slightly larger crop than MINIMA-LG (0.15–0.20 tiles vs 0.05). T
    - **Caveats:** RoMa is likely too slow for the Jetson. Check licences before shipping.
 
 3. **High-altitude study (≥ 1,200 m, 31% of test, 2.45 points with DISK).**
-   - **First, diagnose:** look at `g_m`, the crop size against the 960 px cap, the drone frame's native metres per pixel, keypoint counts and thermal contrast for these frames. *Hypotheses, unverified:*
-     - the footprint is so large that the crop is drawn too coarsely;
-     - thermal contrast fades with altitude;
-     - the scale gate rejects borderline fits.
-   - **Then try:** matching at the drone's native ground resolution for this band only; a higher crop pixel cap; a looser scale gate checked against the wrong-answer rate.
+   - **Already ruled out: the 960 px cap and the matching resolution.** From the MINIMA-LG margin sweep (tune, 52 frames in this band):
+     - the cap never binds at margins ≤ 0.15 in any band (it binds for 14–21% of frames at m0.20 and all frames at m0.50), so raising or removing it changes nothing at the margins we use;
+     - where it does bind, removing it draws the crop *sharper*, which is worse in every band;
+     - g_m here is already at its floor, about 5 m/px (drone native about 7.5 m/px). Coarser helps slightly (`_g0.50`: 1.35–1.68 vs 0.73–1.33 native), but going all the way to the drone's GSD (×1.0) did not (test: 1.68 vs 1.79);
+     - true-tile inliers are 0 (median) at every margin for MINIMA-LG and 6.5 for DISK. **The limit is the descriptor, not g_m.**
+   - **Still open (hypotheses, unverified):** thermal contrast fades with altitude; the scale gate rejects borderline fits.
+   - **Then try:** read the ≥ 1,200 m curve of the 9.1.1 chart; an extra coarsening factor for this band only (e.g. g_m = 1.25 × drone GSD) if that curve suggests it; a looser scale gate checked against the wrong-answer rate. The trained descriptor (9.2) is the main hope here.
    - **Why:** lifting this group from 2.5 to 6 points is worth about **+1.1 overall**, the largest single pot.
 
 4. **Refinement pass.**
@@ -550,6 +552,67 @@ Both prefer a slightly larger crop than MINIMA-LG (0.15–0.20 tiles vs 0.05). T
 5. **Fallback chain DISK → ALIKED.**
    - **Run:** only when DISK accepts nothing.
    - **Measure:** points, wrong rate and the latency budget (`DEADLINE_S = 24 s`).
+
+### 9.1.1 The DISK-LG sweep: query ×1.0, then the crop margin
+
+**Why ×1.0.** Matching ground resolution is `g_m = max(drone GSD / MATCH_UPSAMPLE, crop extent / 960)`.
+- With `MATCH_UPSAMPLE = 1.0`, both images are drawn at the drone's own metres per pixel: the drone frame is not blown up, and the satellite shows no detail the thermal frame can't. This is the "principled variant" of section 8.1 item 5.
+- The 960 px term is only a latency/memory cap, not an accuracy requirement. At margins ≤ 0.15 it never binds (measured on the MINIMA-LG sweep), so in practice `g_m = drone GSD`.
+- Use the **plain margin configs** (`m0.05`, `m0.10`, …), not the `_g0.50` ones. With ×1.0 a `_g0.50` config computes g_m from the margin-0.5 crop and can end up coarser than the drone wherever the cap binds, which is a different experiment.
+
+**What the margin trades.**
+- Crop in pixels ≈ drone frame + a ring of `2 × margin × 256 × (tile m/px ÷ drone m/px)` pixels.
+- Too small: the true position falls outside the crop when the coarse candidate is off-centre (the "nadir outside crop" rejection was 3% at m0.05).
+- Too big: more look-alike keypoints in the crop. MINIMA-LG collapses at m0.50; DISK tolerates more, which is why it preferred 0.15–0.20 at ×1.5.
+- ×1.0 puts fewer pixels (fewer keypoints) into the same ground area, so DISK's best margin may shift slightly larger than at ×1.5. That is why the margin is swept again rather than carried over.
+
+**Step 0: code (small).**
+1. New arm in `ablate.py` `ARMS` (plus its `ARM_DOCS` entry), next to `T7_disk`:
+   ```python
+   "T10_disk_up1": ("lg_disk", [St(ov={"match_upsample": 1.0}),                                   # s0 default
+                                St(ov={"match_upsample": 1.0}, kw={"max_kp": 1024}),              # s1 latency
+                                St(ov={"match_upsample": 1.0}, kw={"max_kp": 4096}),              # s2 more kp
+                                St(ov={"match_upsample": 1.0}, kw={"depth_confidence": -1,
+                                                                   "width_confidence": -1})],     # s3 adaptive off
+                    "DISK-LG at query x1.0 (g_m = drone GSD); keypoint cap / LG adaptive variants"),
+   ```
+2. `LightGlue adaptive off` for DISK needs a pass-through: `matchers_extra.LGPkg` builds `LightGlue(features=...)` with defaults. Add `depth_confidence` / `width_confidence` arguments and pass them to `LightGlue(...)`. The `adaptive` / `max_kp` *overrides* can't be used: `live.override_patches` rejects them for non-SuperPoint matchers; `max_kp` already works through `kw`.
+3. Optional: add `0.25` to `MARGINS` in `fine_sweep/margin_sweep.py` (about where a correct-tile candidate's full footprint is always inside the crop). `regrid()` loops over every config, so future regrids get slightly longer.
+
+**Step 1: DISK-LG settings at one margin (tune).**
+```bash
+python ablate.py run    --split tune --arms T10_disk_up1 --margins m0.10
+python ablate.py select --arm T10_disk_up1 --margin m0.10
+```
+- Freeze the setting (keypoint cap, adaptive) from `best`/`safe`. Prefer s1 (1,024 kp) if it is within the safe tolerance, for the Jetson.
+- About 1 h on the L4 (4 settings × 180 frames; DISK is about 92 ms per candidate at a small crop).
+
+**Step 2: margin sweep with the frozen setting (tune).** With `S` = the setting index frozen in Step 1 (`select` needs s0 at every margin, and s0 doubles as the reference, so it is always included):
+```bash
+python ablate.py run --split tune --arms T10_disk_up1 --settings 0,S --margins m0.05,m0.10,m0.15,m0.20,m0.30
+for m in m0.05 m0.15 m0.20 m0.30; do python ablate.py select --arm T10_disk_up1 --margin $m; done   # m0.10 selected in Step 1
+python ablate.py report --split tune
+python plot_margin_bands.py --arm T10_disk_up1 --split tune --setting S --thr 30 --out results/margin_bands_disk_up1_tune.png
+```
+(The m0.10 runs from Step 1 are reused from the resumable cache.)
+- About 1–1.5 h. Resumable.
+- `plot_margin_bands.py` draws mean points vs margin, one curve per altitude band plus all frames, with ±1 standard error shading, and writes the numbers to a CSV next to the PNG. The same chart for the existing MINIMA-LG ×1.5 sweep is `results/margin_bands_minimalg2048_tune.png` (made with `--csv ../fine_sweep/results/margin/tune_minimalg2048_frames.csv`); the DISK ×1.5 regrid can be drawn with `--arm T7_disk` once its caches are synced from Drive. Compare per band, especially ≥ 1,200 m.
+
+**Selection rule (decided before looking at the numbers).**
+- **best:** highest tune points over the margins (each at its own tune-selected threshold).
+- **safe:** the largest margin within `SAFE_TOL` (0.15 points) of best.
+- **Guards (all must hold):**
+  - "nadir outside crop" ≤ about 2% (`truth_fail_inside` in the frame tables);
+  - wrong answers (> 8σ) ≤ 0.5%;
+  - `t_ms_per_cand` logged for every margin, for the Jetson budget.
+- No per-altitude margin schedule unless it beats the single global margin by ≥ 0.10 points in 5-fold CV on tune (the rule used for MINIMA-LG, where the schedule did not pass).
+
+**Step 3: test once, then the device.**
+- `python ablate.py test --arm T10_disk_up1 --margin <chosen>`. Caveat: `test` needs A0 frozen at the same margin (A0 is only selected at `m0.50` and `m0.05_g0.50`). Either run and select A0 on tune at the chosen margin first (~30 min), or skip the A0 reference and run a paired bootstrap directly against `results/test_T7_disk_m0.05_g0.50_frames.csv` (DISK ×1.5, 5.45 points). That needs a small script.
+- **Report:** test points with the paired-bootstrap CI against DISK ×1.5 and against production; the per-band table; wrong rate.
+- **Jetson smoke run** at 15 W with the frozen margin and keypoint cap: ms per candidate and per frame against `DEADLINE_S`. Say what was and wasn't run on the device.
+
+**Out of scope here.** Training DISK + LightGlue on synthetic thermal pairs (9.2) is a separate workstream. When trained weights arrive, rerun Steps 1–2 with them: the best margin depends on how well the descriptor rejects distractors.
 
 ### 9.2 Do next: training a cross-modal descriptor without competition drone images
 
@@ -607,7 +670,7 @@ The goal is to raise descriptor-NN precision on thermal ↔ optical from **0.07*
 
 ### 9.4 What I would do next, in order
 
-1. Freeze and test the **DISK-LG production candidate** (9.1 item 1) and check its **Jetson latency**. This is the highest gain for the least risk.
+1. Freeze and test the **DISK-LG production candidate** (9.1 item 1, sweep in 9.1.1) and check its **Jetson latency**. This is the highest gain for the least risk.
 2. In parallel on Colab: add **MatchAnything-ELoFTR** as an arm, and run the **high-altitude diagnosis**.
 3. Build the **refinement pass**, the cheapest route to more +10s.
 4. Start the **training track**:
