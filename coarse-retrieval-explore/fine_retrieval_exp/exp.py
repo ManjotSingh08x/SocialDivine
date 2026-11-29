@@ -6,16 +6,15 @@ split: H_heldout + I_heldout @32, first_accepted, the renderer, MAGSAC, acceptan
 caches, the stage funnel, `select` (tune only -> frozen/*.json with sha256) and `test` (frozen choices, once).
 Results and frozen choices go to THIS folder (results/, frozen/), not the ablation's.
 
-Split: the 500 d1 frames are re-split 100 val / 400 test (splits/*.txt, stratified by altitude band, fre.sites). The
-harness's split names are kept internally: "tune" = the 100 val frames (results/tune/, select), "test" = the 400
-test frames (results/test/, scored once).
+Split: the ablation's own 180 tune / 320 test frames (same coarse lists), so every number here is comparable with
+fine-retrieval-ablation's results on the same frames (e.g. DISK x1.5 at m0.05_g0.50: 5.45 test points).
 
   python exp.py arms                                                   list arms (A0 + the ones below) and settings
   python exp.py gate   --arms F_disk,M_disk --margin m0.20_g0.50       true-tile funnel only (fast): descriptor-NN
                                                                        precision / repeatability / GT matches, val
   python exp.py run    --split tune --arms A0,F_disk --margins m0.20_g0.50,m0.10_g0.50
   python exp.py select --arm F_disk --margin m0.20_g0.50              (A0 first: it is the production_tuned reference)
-  python exp.py test   --arm F_disk --margin m0.20_g0.50              320 test frames, once
+  python exp.py test   --arm F_disk --margin m0.10                    320 test frames, once
   python exp.py report [--split tune]
 
 Arms (each: extractor + LightGlue weights; settings grid identical for every arm, see SETTINGS):
@@ -43,26 +42,22 @@ paths.setup()
 import ablate as A  # noqa: E402   (../fine-retrieval-ablation/ablate.py)
 
 RUNS = os.environ.get("FRE_RUNS", os.path.join(HERE, "runs"))
+ABL_OUT = A.OUT                                       # the ablation's own results (T7_disk caches: parity reference)
 A.OUT = os.path.join(HERE, "results")
 A.FROZEN = os.path.join(HERE, "frozen")
 
 import margin_sweep as MS  # noqa: E402
-from fre import sites  # noqa: E402
 
-MS._orig_frames = MS.frames
-
-
-def _frames(split, limit=None, frame_ids=None):
-    """ablate's "tune" -> our 100 val frames, "test" -> our 400 test frames."""
-    return sites.split_frames({"tune": "val", "test": "test"}[split], limit, frame_ids)
-
-
-MS.frames = _frames
-
-# query upsample x {1.0 (FIXES pick), 1.5 (production)} x LightGlue adaptive {off (FIXES pick), on} x max kp {2048, 4096}
-# setting 0 = the FIXES.md 8.2 candidate (x1.0, adaptive off, 2048) -> it is each arm's arm_default at 30 inliers
-SETTINGS = [A.St(ov={"match_upsample": up}, kw={"adaptive": ad, "max_kp": kp})
-            for up in (1.0, 1.5) for ad in (False, True) for kp in (2048, 4096)]
+# FIXES.md 9.1.1 grid, query at x1.0 (g_m = drone GSD) for every arm, base and trained alike:
+#   s0 2048 kp, LightGlue adaptive on (cvg default)  -> arm_default at 30 inliers, and select's reference setting
+#   s1 1024 kp (Jetson latency)   s2 4096 kp   s3 adaptive off (depth / width confidence -1)
+#   s4 the ablation's T7_disk geometry (x1.5, 2048 kp, adaptive on): parity with its caches, not part of the sweep
+SETTINGS = [A.St(ov={"match_upsample": 1.0}, kw={"adaptive": True, "max_kp": 2048}),
+            A.St(ov={"match_upsample": 1.0}, kw={"adaptive": True, "max_kp": 1024}),
+            A.St(ov={"match_upsample": 1.0}, kw={"adaptive": True, "max_kp": 4096}),
+            A.St(ov={"match_upsample": 1.0}, kw={"adaptive": False, "max_kp": 2048}),
+            A.St(ov={"match_upsample": 1.5}, kw={"adaptive": True, "max_kp": 2048})]
+SWEEP_SETTINGS = (0, 1, 2, 3)
 
 
 def _ck(*parts):
@@ -78,23 +73,29 @@ def arm_spec():
     for f in ("disk", "aliked"):
         for mode, suf in (("adapter", ""), ("full", "_full")):
             s[f"M_{f}{suf}"] = (_ck(f"desc_{f}_{mode}"), _ck(f"lg_{f}_desc_{f}_{mode}"), f)
+            s[f"S1_{f}{suf}"] = (_ck(f"desc_{f}_{mode}"), "official", f)     # gate 1a only (descriptor metrics)
     return s
 
 
 SPEC = arm_spec()
 DOCS = {
     "F": ("official {f} + official LightGlue (no training)",
-          "SuperPoint + MINIMA-LG -> official {f} + cvg's {f}-LightGlue; settings grid: query x1.0/x1.5, adaptive "
-          "off/on, 2048/4096 kp.",
+          "SuperPoint + MINIMA-LG -> official {f} + cvg's {f}-LightGlue; query x1.0; settings s0 2048 kp, s1 1024, "
+          "s2 4096, s3 LightGlue adaptive off (s4 = x1.5 parity with the ablation's T7 arm).",
           "Frames, candidates, renderer, crop margin (run argument), MAGSAC 3 px, acceptance gates.",
           "FIXES.md 9.1 item 1: which (margin, upsample, adaptive, kp) combination to freeze for {f}-LG?",
-          "best - production_tuned at the same margin; arm_default is the FIXES.md 8.2 candidate at 30 inliers."),
+          "best - production_tuned at the same margin; arm_default = s0 at 30 inliers."),
     "M_lg": ("official {f} + LightGlue retrained on Cartosat cross-modal pairs",
              "LightGlue weights only: official {f}-LightGlue -> fine-tuned on synthetic thermal <-> optical Cartosat "
              "pairs (train.py lg --extractor official). Descriptor untouched: the MINIMA recipe.",
              "Extractor, crop, query, RANSAC, acceptance.",
              "Does retraining the matcher alone help (it did not for SuperPoint: MINIMA vs official tied at m0.05)?",
              "Compare with F_{f} at the same margin and settings."),
+    "S1": ("{f} stage-1 descriptor ({mode}) + the official {f}-LightGlue (gate 1a only)",
+           "Descriptor fine-tuned (stage 1); LightGlue still the official one, trained for the old descriptor space.",
+           "Detector, crop, query, RANSAC, acceptance.",
+           "Did stage 1 raise descriptor-NN precision on the true tile (funnel nnprec6)?",
+           "Read nnprec6 / rep6 only: matches and points are meaningless here (LightGlue was not retrained)."),
     "M": ("{f} with a cross-modal descriptor ({mode}) + LightGlue retrained on it",
           "Stage 1: {f} descriptor fine-tuned with InfoNCE on synthetic thermal <-> optical pairs, detector frozen "
           "({mode}); stage 2: LightGlue retrained on those descriptors.",
@@ -109,7 +110,8 @@ def register():
         inner = f"fre|{f}|{ext}|{lg}"
         A.ARMS[arm] = (inner, SETTINGS, f"extractor {os.path.relpath(ext, HERE) if os.sep in ext else ext}, "
                                          f"LG {os.path.relpath(lg, HERE) if os.sep in lg else lg}")
-        kind = "F" if arm.startswith("F_") else ("M_lg" if arm.endswith("_lg") else "M")
+        kind = "F" if arm.startswith("F_") else ("S1" if arm.startswith("S1_") else
+                                                 ("M_lg" if arm.endswith("_lg") else "M"))
         mode = "full + distillation" if arm.endswith("_full") else "adapter"
         A.ARM_DOCS[arm] = tuple(t.format(f=f, mode=mode) for t in DOCS[kind])
     keep = {"A0"} | set(SPEC)
@@ -220,7 +222,7 @@ register()
 
 # ---- gate: true-tile funnel only -----------------------------------------------------------------------------------
 
-def gate(arm_names, margin, setting=0, limit=None, log=print):
+def gate(arm_names, margin, setting=0, limit=None, log=print, out=None):
     """Stage funnel on the true-tile crop of every val frame (no candidate list, no points): the cheap check of
     FIXES.md 9.2 step 4 before any full run. -> results/gate_<margin>.csv (per frame) and printed medians."""
     import pandas as pd
@@ -262,7 +264,7 @@ def gate(arm_names, margin, setting=0, limit=None, log=print):
         log(f"gate {arm}: {sum(r['arm'] == arm for r in rows)} frames")
     df = pd.DataFrame(rows)
     os.makedirs(A.OUT, exist_ok=True)
-    out = os.path.join(A.OUT, f"gate_{margin}_s{setting}.csv")
+    out = out or os.path.join(A.OUT, f"gate_{margin}_s{setting}.csv")
     df.to_csv(out, index=False)
     cols = [c for c in ("n_kp0", "n_kp1", "rep6", "rep6_chance", "nnprec6", "n_match", "match_gt12", "n_inl", "inl_gt12")
             if c in df.columns]
@@ -274,8 +276,37 @@ def gate(arm_names, margin, setting=0, limit=None, log=print):
     return df
 
 
+def parity(n=10, margin="m0.05_g0.50", log=print):
+    """F_disk s4 (x1.5, 2048 kp, adaptive on) vs the ablation's T7_disk s0 caches on the first n tune frames: same
+    candidates accepted, inliers within +-5. Run `exp.py run --split tune --arms F_disk --settings 4 --margins
+    m0.05_g0.50 --limit n` first."""
+    flips, dmax, cmp_ = 0, 0, 0
+    for ctx, _ in MS.frames("tune", n):
+        a = A.cache_file("tune", "F_disk", margin, 4, ctx["frame_id"])
+        b = os.path.join(ABL_OUT, "tune", "T7_disk", margin, "s0", f"{ctx['frame_id']}.npz")
+        if not (os.path.exists(a) and os.path.exists(b)):
+            log(f"{ctx['frame_id']}: missing {a if not os.path.exists(a) else b}")
+            continue
+        Za, Zb = MS.load_npz(a), MS.load_npz(b)
+        ia = {int(r): i for i, r in enumerate(Za["rows"])}
+        for j, r in enumerate(Zb["rows"]):
+            i = ia.get(int(r))
+            if i is None:
+                continue
+            cmp_ += 1
+            flips += int(bool(Za["accepted"][i]) != bool(Zb["accepted"][j]))
+            dmax = max(dmax, abs(int(Za["inliers"][i]) - int(Zb["inliers"][j])))
+    ok = cmp_ > 0 and flips == 0 and dmax <= 5
+    log(f"parity F_disk s4 vs ablation T7_disk ({margin}): {cmp_} candidates, {flips} acceptance flips, "
+        f"max |d inliers| {dmax} -> {'OK' if ok else 'CHECK'}")
+    return ok
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "parity-fre":
+        ok = parity(int(argv[1]) if len(argv) > 1 else 10, log=A.Log("parity_fre"))
+        raise SystemExit(0 if ok else 3)
     if argv and argv[0] == "gate":
         import argparse
         ap = argparse.ArgumentParser()

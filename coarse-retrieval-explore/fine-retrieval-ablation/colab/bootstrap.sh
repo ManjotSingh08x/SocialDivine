@@ -46,6 +46,11 @@ link_to_drive() {   # <repo dir> <drive dir>
 link_to_drive "$ABL/results" "$DRIVE/results/ablation"
 link_to_drive "$ABL/frozen" "$DRIVE/frozen"
 link_to_drive "$ABL/weights" "$DRIVE/weights"
+FRE="$CRE/fine_retrieval_exp"                     # DISK training + 9.1 sweep (fine_retrieval_exp/README.md)
+link_to_drive "$FRE/runs" "$DRIVE/fre/runs"       # sites.json, val pairs, desc_* / lg_* checkpoints + log.jsonl
+link_to_drive "$FRE/results" "$DRIVE/fre/results" # per-frame caches, gates, reports, charts
+link_to_drive "$FRE/frozen" "$DRIVE/fre/frozen"   # tune-frozen choices (bring back to git)
+mkdir -p "$DRIVE/fre/bank" "$DRIVE/logs"          # pair bank mirror (the working copy is on local disk: /content/fre_bank)
 
 # 3. python deps (keep Colab's CUDA torch; gdown for the shared folder, rasterio for the pyramid)
 pip install -q -r "$ABL/colab/requirements-colab.txt"
@@ -90,5 +95,5 @@ date -u +"%Y-%m-%dT%H:%M:%SZ verified against colab/manifest.json" > "$DER/VERIF
   echo "export TORCH_HOME=\"$ABL/weights/torch\"      # lightglue (T7) weights cached on Drive"
 } > "$ABL/colab/env.sh"
 source "$ABL/colab/env.sh"
-cd "$CRE" && python3 -m pytest -q fine_sweep/tests fine-retrieval-ablation/tests 2>&1 | tail -2
+cd "$CRE" && python3 -m pytest -q fine_sweep/tests fine-retrieval-ablation/tests fine_retrieval_exp/tests 2>&1 | tail -3
 echo "ready: source $ABL/colab/env.sh"

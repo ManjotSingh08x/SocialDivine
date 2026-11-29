@@ -119,13 +119,95 @@ def test_dataset_never_renders_a_query_footprint(tmp_path, fm):
     assert sum(ds.rejects.values()) > 0       # the exclusion / cell rules were exercised
 
 
-def test_split_is_stratified(monkeypatch, tmp_path):
-    fr = [({"frame_id": f"{i:04d}"}, {"band": i % 4}) for i in range(500)]
-    monkeypatch.setattr(sites, "all_frames", lambda: fr)
-    monkeypatch.setattr(sites, "SPLITS_DIR", str(tmp_path))
-    val, test = sites.make_splits(seed=0)
-    assert len(val) == 100 and len(test) == 400 and not set(val) & set(test)
-    assert [sum(int(v) % 4 == b for v in val) for b in range(4)] == [25, 25, 25, 25]
+def test_altitude_sampler_covers_range_and_oversamples_high(site):
+    cam = {**site["camera"], "alt_range": [100.0, 2500.0], "high_range": [1200.0, 2500.0], "p_high": 0.35}
+    rng = np.random.default_rng(0)
+    alt = np.array([camsim.sample_camera(cam, rng)["alt"] for _ in range(4000)])
+    assert alt.min() >= 100 and alt.max() <= 2500
+    # log-uniform alone puts ln(2500/1200)/ln(25) = 23 % at >= 1200 m; with 35 % oversampling: 0.35 + 0.65 * 0.23 = 50 %
+    assert 0.45 < (alt >= 1200).mean() < 0.55
+    assert (alt < 300).mean() > 0.15                      # low flights still covered
+
+
+def test_upsample_weights(tmp_path, fm, site):
+    json.dump(site, open(tmp_path / "sites.json", "w"))
+    ds = sites.SimDataset(str(tmp_path), "train", epoch_len=4, seed=0, maps=fm)
+    assert ds.upsamples == [1.0, 1.5] and np.allclose(ds.upsample_p, [0.75, 0.25])
+    assert ds.margins == list(sites.DEFAULT_MARGINS) and all(m in MS.CONFIGS for m in ds.margins)
+
+
+def test_bank_round_trip(tmp_path, fm, site):
+    from fre import bank
+    json.dump(site, open(tmp_path / "sites.json", "w"))
+    ds = sites.SimDataset(str(tmp_path), "train", epoch_len=3, seed=5, maps=fm)
+    d = ds[0]
+    z = {f"0_{k}": v for k, v in bank.encode({**d, "margin_name": "m0.10"}).items()}
+    np.savez_compressed(tmp_path / "s.npz", **z)
+    with np.load(tmp_path / "s.npz") as zz:
+        r = bank.decode(zz, 0)
+    q = bank.quantise(d)
+    assert np.array_equal(r["img0"], q["img0"]) and np.array_equal(r["img1"], q["img1"])
+    assert np.array_equal(r["mask0"], d["mask0"]) and np.array_equal(r["mask1"], d["mask1"])
+    assert np.array_equal(r["H_0to1"], d["H_0to1"]) and r["modality"] == d["modality"] and r["alt"] == d["alt"]
+
+
+def test_schedule_is_in_samples():
+    from fre import autotune
+    a, b = autotune.Schedule(100_000, 8, 1e-4), autotune.Schedule(100_000, 64, 1e-4)
+    assert a.steps == 12_500 and b.steps == 1563
+    assert abs(b.lr_peak / a.lr_peak - (64 / 8) ** 0.5) < 1e-9
+    assert a.warmup == b.warmup == 4000                   # warmup in samples, not steps
+    for seen in (0, 3999, 50_000, 99_999):                # same position -> same fraction of the peak
+        assert abs(a.lr(seen) / a.lr_peak - b.lr(seen) / b.lr_peak) < 0.02
+    assert b.crossed_val(49_990, 50_010) and not b.crossed_val(10, 20) and b.crossed_val(99_990, 100_000)
+
+
+def test_micro_batches_respect_budget():
+    from fre import descloss
+    items = [{"img0": np.zeros((h, h)), "img1": np.zeros((2 * h, 2 * h))} for h in (100, 400, 120, 380, 90)]
+    area = lambda d: d["img0"].size + d["img1"].size        # noqa: E731
+    g = descloss.micro_batches(items, area, budget=2 * area(items[1]))
+    assert sorted(i for x in g for i in x) == list(range(5))
+    assert all(len(x) * max(area(items[i]) for i in x) <= 2 * area(items[1]) or len(x) == 1 for x in g)
+
+
+def test_batched_dense_equals_single_for_equal_sizes():
+    from fre import descloss, feats
+    net = feats.FeatNet("disk", "adapter", 256).eval()
+    xs = [torch.from_numpy(texture(96, 128, s)).float()[None].repeat(3, 1, 1) for s in (1, 2)]
+    with torch.no_grad():
+        st, _ = descloss.dense_batch(net, xs)
+        for i, x in enumerate(xs):
+            one = net.dense(descloss.pad_batch([x])[0])
+            assert torch.allclose(st[i]["desc"], one["desc"][..., :96, :128], atol=1e-4)
+            assert torch.allclose(st[i]["det"], one["det"][..., :96, :128], atol=1e-4)
+
+
+def test_batched_lightglue_matches_single_pair():
+    """Padded + masked batched forward == per-pair forward on each pair's own block (two pairs, different sizes)."""
+    lg = lgtrain.make_lg("disk", flash=False).eval()
+    g = torch.Generator().manual_seed(0)
+
+    def f(n, w=320, h=256):
+        kp = torch.rand(1, n, 2, generator=g) * torch.tensor([w - 1.0, h - 1.0])
+        return {"keypoints": kp, "descriptors": torch.nn.functional.normalize(torch.randn(1, n, 128, generator=g), dim=-1),
+                "image_size": torch.tensor([[w, h]], dtype=torch.float32)}
+    pairs = [(f(40), f(70)), (f(55), f(30))]
+    with torch.no_grad():
+        sb, _, _, _ = lgtrain.forward_train_batched(lg, [p[0] for p in pairs], [p[1] for p in pairs])
+        for i, (f0, f1) in enumerate(pairs):
+            ss, _ = lgtrain.forward_train(lg, f0, f1)
+            blk = lgtrain._slice_scores(sb[-1], i, f0["keypoints"].shape[1], f1["keypoints"].shape[1])
+            assert torch.allclose(blk, ss[-1].float(), atol=1e-3), (blk - ss[-1]).abs().max()
+
+
+def test_with_gates_scale():
+    import ablate as A
+    Z = {"fail": np.array([0, A.FM.B_SCALE, A.FM.B_SCALE | A.FM.B_ROT, -1]), "inliers": np.array([50, 50, 50, 0]),
+         "scale": np.array([1.0, 1.55, 1.55, np.nan]), "accepted": np.array([True, False, False, False])}
+    assert list(A.with_gates(Z, 30)["accepted"]) == [True, False, False, False]
+    assert list(A.with_gates(Z, 30, (0.6, 1.6))["accepted"]) == [True, True, False, False]   # rotation still fails
+    assert list(A.with_gates(Z, 60, (0.6, 1.6))["accepted"]) == [False, False, False, False]
 
 
 @pytest.mark.parametrize("feature", ["disk", "aliked"])
@@ -166,13 +248,18 @@ def test_losses_backward(fm, site):
 
 def test_train_cli_smoke(sites_dir, tmp_path):
     env = {**os.environ, "FRE_FAKE_MAP": "1"}
-    common = ["--sites", sites_dir, "--steps", "2", "--batch", "2", "--workers", "0", "--val-every", "2",
-              "--val-n", "2", "--log-every", "1", "--max-kp-train", "256", "--device", "cpu", "--epoch-len", "8"]
+    common = ["--sites", sites_dir, "--samples", "4", "--batch", "2", "--workers", "0", "--val-every-samples", "4",
+              "--val-n", "2", "--log-every", "1", "--max-kp-train", "256", "--device", "cpu", "--epoch-len", "8",
+              "--probe-samples", "2", "--no-milestone-eval"]
     out1 = tmp_path / "desc_disk_adapter"
     r = subprocess.run([sys.executable, os.path.join(HERE, "train.py"), "desc", "--feature", "disk", "--mode",
                         "adapter", "--out", str(out1), *common], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr[-3000:]
     assert (out1 / "best.pt").exists()
+    ev = [json.loads(x) for x in open(out1 / "log.jsonl")]
+    assert any(e["event"] == "start" and e["schedule"]["samples"] == 4 for e in ev)
+    assert any(e["event"] == "probe" for e in ev)
+    assert sum(e["event"] == "milestone" for e in ev) == 3 and (out1 / "ckpt_p100.pt").exists()
     out2 = tmp_path / "lg"
     r = subprocess.run([sys.executable, os.path.join(HERE, "train.py"), "lg", "--feature", "disk", "--extractor",
                         str(out1 / "best.pt"), "--out", str(out2), *common], capture_output=True, text=True, env=env)

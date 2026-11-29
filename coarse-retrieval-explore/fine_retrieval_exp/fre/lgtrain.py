@@ -138,6 +138,125 @@ def pair_loss(lg, f0, f1, H01, mask0, mask1, conf_weight=1.0):
     return l_nll + conf_weight * l_conf, stats
 
 
+# ---- batched training forward (padded keypoint sets + attention masks) -------------------------------------------
+
+NEG = -1e4      # logit for padded entries: finite (no NaN in unused rows / grads), ~0 probability after softmax
+
+
+def _pad_feats(fs, key, n, fill=0.0):
+    out = []
+    for f in fs:
+        v = f[key][0]
+        pad = n - v.shape[0]
+        if pad:
+            v = torch.cat([v, v.new_full((pad, *v.shape[1:]), fill)])
+        out.append(v)
+    return torch.stack(out)
+
+
+def _masked_assignment(la, d0, d1, m0, m1):
+    """lightglue MatchAssignment with padded rows / columns pushed to NEG before both softmaxes, so each pair's valid
+    block equals the unpadded computation up to ~exp(NEG). -> scores (B, M+1, N+1)."""
+    md0, md1 = la.final_proj(d0), la.final_proj(d1)
+    dd = md0.shape[-1]
+    md0, md1 = md0 / dd ** 0.25, md1 / dd ** 0.25
+    sim = torch.einsum("bmd,bnd->bmn", md0, md1).float()
+    valid = m0[:, :, None] & m1[:, None, :]
+    sim = sim.masked_fill(~valid, NEG)
+    z0, z1 = la.matchability(d0).float(), la.matchability(d1).float()
+    b, m, n = sim.shape
+    cert = F.logsigmoid(z0) + F.logsigmoid(z1).transpose(1, 2)
+    sc = sim.new_full((b, m + 1, n + 1), 0)
+    sc[:, :m, :n] = F.log_softmax(sim, 2) + F.log_softmax(sim.transpose(-1, -2).contiguous(), 2).transpose(-1, -2) + cert
+    sc[:, :-1, -1] = F.logsigmoid(-z0.squeeze(-1))
+    sc[:, -1, :-1] = F.logsigmoid(-z1.squeeze(-1))
+    return sc
+
+
+def _attn_masks(m0, m1):
+    """Self / cross attention masks (B, 1, M, M), (B, 1, M, N), (B, 1, N, N) for padded keypoint sets whose last slot
+    is a padded "sink". Valid tokens see exactly the valid tokens (as unpadded); padded tokens see only padded ones
+    (self) or the other side's sink (cross), so no row or column is fully masked (no NaN in forward or backward)."""
+    p0, p1 = ~m0, ~m1
+    s0 = torch.zeros_like(m0)
+    s0[:, -1] = True
+    s1 = torch.zeros_like(m1)
+    s1[:, -1] = True
+    o = lambda a, b: a[:, :, None] & b[:, None, :]          # noqa: E731
+    self0 = o(m0, m0) | o(p0, p0)
+    self1 = o(m1, m1) | o(p1, p1)
+    cross = o(m0, m1) | o(p0, s1) | o(s0, p1)
+    return self0[:, None], cross[:, None], self1[:, None]
+
+
+def forward_train_batched(lg, f0s, f1s):
+    """Lists of per-pair feature dicts (batch 1 each) -> (per-layer scores (B, M+1, N+1), per-layer token pairs,
+    valid masks m0 (B, M), m1 (B, N)). Same modules as forward_train (self block, cross block, assignment, token
+    confidence per layer), no pruning / early stop; keypoint sets padded to the batch max + 1 sink slot."""
+    from lightglue.lightglue import normalize_keypoints
+    M = max(f["keypoints"].shape[1] for f in f0s) + 1
+    N = max(f["keypoints"].shape[1] for f in f1s) + 1
+    dev = f0s[0]["keypoints"].device
+    m0 = torch.stack([torch.arange(M, device=dev) < f["keypoints"].shape[1] for f in f0s])
+    m1 = torch.stack([torch.arange(N, device=dev) < f["keypoints"].shape[1] for f in f1s])
+    sz0 = torch.cat([f["image_size"] for f in f0s])
+    sz1 = torch.cat([f["image_size"] for f in f1s])
+    k0 = normalize_keypoints(_pad_feats(f0s, "keypoints", M), sz0).clone()
+    k1 = normalize_keypoints(_pad_feats(f1s, "keypoints", N), sz1).clone()
+    if lg.conf.add_scale_ori:
+        k0 = torch.cat([k0] + [_pad_feats(f0s, k, M).unsqueeze(-1) for k in ("scales", "oris")], -1)
+        k1 = torch.cat([k1] + [_pad_feats(f1s, k, N).unsqueeze(-1) for k in ("scales", "oris")], -1)
+    d0 = lg.input_proj(_pad_feats(f0s, "descriptors", M).detach().float().contiguous())
+    d1 = lg.input_proj(_pad_feats(f1s, "descriptors", N).detach().float().contiguous())
+    e0, e1 = lg.posenc(k0), lg.posenc(k1)
+    self0, cross, self1 = _attn_masks(m0, m1)
+    scores, tokens = [], []
+    for i in range(lg.conf.n_layers):
+        t = lg.transformers[i]
+        d0 = t.self_attn(d0, e0, self0)
+        d1 = t.self_attn(d1, e1, self1)
+        d0, d1 = t.cross_attn(d0, d1, cross)
+        scores.append(_masked_assignment(lg.log_assignment[i], d0, d1, m0, m1))
+        if i < lg.conf.n_layers - 1:
+            tokens.append(lg.token_confidence[i](d0.detach(), d1.detach()))
+    return scores, tokens, m0, m1
+
+
+def _slice_scores(s, i, mi, ni):
+    """Pair i's (1, mi+1, ni+1) block of a padded (B, M+1, N+1) score tensor (dustbins are the last row / column)."""
+    top = torch.cat([s[i, :mi, :ni], s[i, :mi, -1:]], 1)
+    bot = torch.cat([s[i, -1:, :ni], s[i, -1:, -1:]], 1)
+    return torch.cat([top, bot], 0)[None]
+
+
+def pair_losses_batched(lg, f0s, f1s, Hs, mask0s, mask1s, conf_weight=1.0):
+    """Batched stage-2 forward; per-pair NLL / confidence losses on each pair's own block. -> (sum of pair losses,
+    list of per-pair stats). Hs: list of (3,3) torch; masks: list of bool torch image masks."""
+    scores, tokens, vm0, vm1 = forward_train_batched(lg, f0s, f1s)
+    total, stats = 0.0, []
+    for i, (f0, f1) in enumerate(zip(f0s, f1s)):
+        mi, ni = f0["keypoints"].shape[1], f1["keypoints"].shape[1]
+        g0, g1 = gt_assignment(f0["keypoints"][0], f1["keypoints"][0], Hs[i], mask0s[i], mask1s[i])
+        sc = [_slice_scores(s, i, mi, ni) for s in scores]
+        tk = [(t0[i:i + 1, :mi], t1[i:i + 1, :ni]) for t0, t1 in tokens]
+        per = [nll_loss(x, g0, g1)[0] for x in sc]
+        l_nll = torch.stack(per).mean()
+        l_conf = confidence_loss(sc, tk) if conf_weight > 0 else l_nll.new_zeros(())
+        total = total + l_nll + conf_weight * l_conf
+        with torch.no_grad():
+            p = sc[-1][0, :-1, :-1].exp()
+            pred = torch.full_like(g0, -1)
+            if p.numel():
+                b0, b1 = p.argmax(1), p.argmax(0)
+                ar = torch.arange(len(b0), device=p.device)
+                ok = (b1[b0] == ar) & (p[ar, b0] > 0.1)
+                pred[ok] = b0[ok]
+        stats.append(dict(nll=float(l_nll.detach()), nll_last=float(per[-1].detach()), conf=float(l_conf.detach()),
+                          n_gt=int((g0 >= 0).sum()), n_pred=int((pred >= 0).sum()),
+                          correct=int(((pred >= 0) & (pred == g0)).sum())))
+    return total, stats
+
+
 def make_lg(feature, ckpt=None, device="cpu", **conf):
     import lightglue as L
     lg = L.LightGlue(features=feature, **conf)

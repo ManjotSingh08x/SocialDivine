@@ -40,11 +40,10 @@ def _direction(net, dsrc, dtgt, kp_src, kp_tgt, H, mask_tgt, tau, eps, max_pos, 
     return loss, top1, len(pp)
 
 
-def pair_loss(net, x0, x1, mask0, mask1, H01, tau=0.05, eps=4.0, max_pos=768, det_weight=1.0, gen=None):
-    """x0/x1 (1,3,H,W) tensors; masks bool torch; H01 torch (3,3). -> (loss, stats)."""
+def pair_loss_dense(net, d0, d1, t0, t1, mask0, mask1, H01, tau=0.05, eps=4.0, max_pos=768, det_weight=1.0, gen=None):
+    """Loss for one pair from precomputed dense maps (student d0/d1, teacher t0/t1 or None), each a dict for that one
+    image: {"det": (1,1,h,w), "desc": (1,D,h,w), "hw": (h, w)}. -> (loss, stats)."""
     gen = gen or torch.Generator().manual_seed(0)
-    d0, d1 = net.dense(x0), net.dense(x1)
-    t0, t1 = net.teacher_dense(x0), net.teacher_dense(x1)
     det0, det1 = (t0, t1) if t0 is not None else (d0, d1)
     kp0, kp1 = net.detect(det0)[0][0], net.detect(det1)[0][0]
     kp0 = kp0[_on_valid(kp0, mask0)]
@@ -62,3 +61,56 @@ def pair_loss(net, x0, x1, mask0, mask1, H01, tau=0.05, eps=4.0, max_pos=768, de
         loss = loss + det_weight * ld
         stats["det"] = float(ld)
     return loss, stats
+
+
+def pair_loss(net, x0, x1, mask0, mask1, H01, tau=0.05, eps=4.0, max_pos=768, det_weight=1.0, gen=None):
+    """x0/x1 (1,3,H,W) tensors; masks bool torch; H01 torch (3,3). -> (loss, stats). Single-pair path (validation,
+    tests); training uses batched dense maps + pair_loss_dense."""
+    d0, d1 = net.dense(x0), net.dense(x1)
+    t0, t1 = net.teacher_dense(x0), net.teacher_dense(x1)
+    return pair_loss_dense(net, d0, d1, t0, t1, mask0, mask1, H01, tau, eps, max_pos, det_weight, gen)
+
+
+# ---- batching ------------------------------------------------------------------------------------------------------
+
+def pad_batch(xs, multiple=32):
+    """xs: list of (C,h,w) tensors -> ((B,C,H,W) replicate-padded to a common size rounded up to `multiple`,
+    [(h, w)] original sizes). Replicate padding (not zeros) keeps the border statistics close to the single-image
+    path; features within the network's receptive field of the padded right / bottom edge still differ slightly."""
+    H = max(x.shape[-2] for x in xs)
+    W = max(x.shape[-1] for x in xs)
+    H, W = -(-H // multiple) * multiple, -(-W // multiple) * multiple
+    out = [F.pad(x[None], (0, W - x.shape[-1], 0, H - x.shape[-2]), mode="replicate")[0] for x in xs]
+    return torch.stack(out), [tuple(x.shape[-2:]) for x in xs]
+
+
+def split_dense(d, sizes):
+    """Batched dense dict -> list of per-image dicts cropped to each image's own size."""
+    if d is None:
+        return [None] * len(sizes)
+    return [{"det": d["det"][i:i + 1, ..., :h, :w], "desc": d["desc"][i:i + 1, :, :h, :w], "hw": (h, w)}
+            for i, (h, w) in enumerate(sizes)]
+
+
+def dense_batch(net, xs):
+    """Student and teacher dense maps for a list of (3,h,w) images in one forward each -> (students, teachers)."""
+    xb, sizes = pad_batch(xs)
+    return split_dense(net.dense(xb), sizes), split_dense(net.teacher_dense(xb), sizes)
+
+
+def micro_batches(items, area_fn, budget):
+    """Greedy grouping of `items` (sorted by area, largest first) so each group's padded area (n x max area) stays
+    within `budget` pixels. -> list of lists of indices."""
+    order = sorted(range(len(items)), key=lambda i: -area_fn(items[i]))
+    groups, cur, cur_max = [], [], 0
+    for i in order:
+        a = area_fn(items[i])
+        m = max(cur_max, a)
+        if cur and m * (len(cur) + 1) > budget:
+            groups.append(cur)
+            cur, m = [], a
+        cur.append(i)
+        cur_max = m
+    if cur:
+        groups.append(cur)
+    return groups
