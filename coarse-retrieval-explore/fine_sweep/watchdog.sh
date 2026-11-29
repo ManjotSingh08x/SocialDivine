@@ -24,9 +24,9 @@ PERIOD=${PERIOD:-300}
 MAX_RESTARTS=${MAX_RESTARTS:-6}
 MIN_FREE_GB=${MIN_FREE_GB:-5}                       # never (re)launch into a nearly full disk
 MIRROR="/tmp/fine_watchdog_$(id -un).log"           # tmpfs copy: still written when the data disk is full
-declare -A SESSION=([lg]=fine_lg [mlg]=fine_mlg)
-declare -A RESTARTS=([lg]=0 [mlg]=0)
-JOB_NAMES="lg mlg"
+declare -A SESSION=([lg]=fine_lg [mlg]=fine_mlg [harden]=fine_harden)
+declare -A RESTARTS=([lg]=0 [mlg]=0 [harden]=0)
+JOB_NAMES="lg mlg harden"
 mkdir -p "$JOBS" "$(dirname "$LOG")"
 
 log() {
@@ -45,6 +45,14 @@ progress() {  # "matcher=done/total ..." from the cache folders
   for m in splg2048 splg4096 minimalg2048 minimalg4096 xoftr; do
     n=$(ls "$CRE/fine_sweep/results/test/cache/$m" 2>/dev/null | grep -c '\.npz$')
     out+="$m=$n "
+  done
+  for m in minimalg2048 splg2048; do   # hardening job: tune single crops, tune / test clustered crops
+    n=$(ls "$CRE/fine_sweep/results/tune/cache/$m" 2>/dev/null | grep -c '\.npz$')
+    out+="tune/$m=$n "
+    for sp in tune test; do
+      n=$(ls "$CRE/fine_sweep/results/$sp/cache/${m}_cl" 2>/dev/null | grep -c '\.npz$')
+      out+="$sp/${m}_cl=$n "
+    done
   done
   echo "$out"
 }

@@ -12,8 +12,15 @@ Loop: matcher outer (one model in memory at a time), frame inner. Per frame the 
 <out>/<split>/lists/<frame>.npz; the query is prepared once per (matcher, frame); each candidate crop is rendered at
 the matcher's geometry (--render-threads workers prefetch in order, 0 = inline), matched, fitted and judged
 (fine_matchers.py). Output <out>/<split>/cache/<matcher>/<frame>.npz (atomic; existing files are skipped = resume):
+  (--crops cluster: tag <matcher>_cl, plus arrays cluster (int cluster id per row) and t_cluster_ms; each cluster is
+   rendered/matched once, its result is copied to all member rows, t_* arrays = the cluster's time / member count so
+   they sum to the real cost; n_matches/inliers/conf are the cluster's, not divided. lists/ and pos stay the union.
+   The cluster crop has the SINGLE crop size and GSD, centred on the cluster mean; members lie within
+   (CLUSTER_CAP - 1) / 2 of the crop side of it. Larger crops at the same GSD break LightGlue: the extra map content
+   adds distractor keypoints and dilutes the keypoint budget, and truth inliers fall from ~100 to ~0.)
   arrays (length U): n_matches inliers accepted(bool) fail(int) scale rot_deg est_lat est_lon conf
                      t_render_ms t_feat_ms t_match_ms t_ransac_ms t_total_ms
+                     n_kp0 n_kp1 n_raw lg_layers (int32; absent in caches written before they were added)
   scalars: t_query_ms, matcher, machine.
 Logs: <out>/<split>/logs/run_<matcher>.log; run_<matcher>.done after a full run (no --limit / --frames).
 The first frame of each matcher starts with one untimed warm-up match (CUDA init, cuDNN) on its first crop.
@@ -44,10 +51,18 @@ ARRAYS = (("n_matches", np.int32), ("inliers", np.int32), ("accepted", bool), ("
           ("scale", np.float64), ("rot_deg", np.float64), ("est_lat", np.float64), ("est_lon", np.float64),
           ("conf", np.float64), ("t_render_ms", np.float64), ("t_feat_ms", np.float64), ("t_match_ms", np.float64),
           ("t_ransac_ms", np.float64), ("t_total_ms", np.float64))
+# int32 diagnostics added later (old caches lack them: readers must tolerate absence): query / crop keypoints after the
+# validity mask (-1 xoftr / sthn), matches before the mask filter, LightGlue layers run (-1 n/a)
+KP_ARRAYS = (("n_kp0", np.int32), ("n_kp1", np.int32), ("n_raw", np.int32), ("lg_layers", np.int32))
 # extra arrays written only for matchers that report an uncertainty (uasthn); the scorer reads them optionally
 UNC_ARRAYS = (("unc_px_mean", np.float64), ("unc_px_max", np.float64), ("unc_m_mean", np.float64),
               ("unc_m_max", np.float64))
 UNC_MATCHERS = ("uasthn",)
+# --crops cluster: a member joins a cluster only while the footprint covering all members stays <= CLUSTER_CAP x the
+# single crop side, i.e. every member is within 12.5 % of the side of the cluster centre; the crop rendered is the
+# single-size crop at that centre (laptop check, 7 test frames, minimalg2048: truth inliers 35-122 vs 35-129 single;
+# grown 2x crops at cap 2.0 gave 0-13 on 6 of 7 frames, cap 1.5 single-size lost the truth on 1 of 7)
+CLUSTER_CAP = 1.25
 
 
 # ---- cache ---------------------------------------------------------------------------------------------------------
@@ -56,11 +71,15 @@ def cache_file(split_dir, matcher, fid):
     return os.path.join(split_dir, "cache", matcher, f"{fid}.npz")
 
 
-def write_cache(path, results, t_query_ms, matcher, machine):
-    """Atomic: write to <path>.tmp then os.replace. results: list of result dicts (length U)."""
+def write_cache(path, results, t_query_ms, matcher, machine, cluster=None):
+    """Atomic: write to <path>.tmp then os.replace. results: list of result dicts (length U). cluster (cluster mode):
+    int array, cluster id per row -> extra arrays `cluster` and `t_cluster_ms` (from the result dicts)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    cols = ARRAYS + (UNC_ARRAYS if matcher in UNC_MATCHERS else ())
+    cols = ARRAYS + KP_ARRAYS + (UNC_ARRAYS if matcher in UNC_MATCHERS else ())
     arrays = {k: np.array([r[k] for r in results], dtype=dt) for k, dt in cols}
+    if cluster is not None:
+        arrays["cluster"] = np.asarray(cluster, np.int64)
+        arrays["t_cluster_ms"] = np.array([r["t_cluster_ms"] for r in results], dtype=np.float64)
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         np.savez(f, t_query_ms=np.array(float(t_query_ms)), matcher=np.array(matcher), machine=np.array(machine),
@@ -119,7 +138,7 @@ class Renderer:
             img, valid, lat, lon = self.fast.render(lat, lon, spec["gsd"], spec["w"], spec["h"])
         ms = (time.perf_counter() - t) * 1e3 + self.begin_ms
         self.begin_ms = 0.0
-        if img is None or valid.mean() < 0.2:  # the serve skips such candidates (MIN_CROP_VALID)
+        if img is None or valid.mean() < FM.S.MIN_CROP_VALID:  # the serve skips such candidates (0.2)
             return FM.Crop(lat, lon, None, None, ms)
         return FM.Crop(lat, lon, img, valid, ms)
 
@@ -143,11 +162,21 @@ def crop_stream(render, lats, lons, spec, pool, window):
 
 # ---- per frame -----------------------------------------------------------------------------------------------------
 
-def process_frame(matcher, ctx, lats, lons, render, pool, window, warm):
+def process_frame(matcher, ctx, lats, lons, render, pool, window, warm, pos=None, crops="single", q=None):
+    """-> (results (one per union row), t_query_ms, cluster ids or None). crops="cluster": the union rows are
+    clustered (fine_matchers.cluster_candidates), one crop per cluster is rendered and matched, and the cluster's
+    result is copied to every member row (t_* divided by the member count)."""
+    from cre.vendor import geo
     from cre.vendor import query as vquery
-    q = vquery.prepare(ctx["meta"], ctx["image_path"])
+    if q is None:  # live.py passes the already prepared query
+        q = vquery.prepare(ctx["meta"], ctx["image_path"])
     t_query = matcher.prepare_query(ctx, q)
     spec = matcher.render_spec
+    labels = None
+    if crops == "cluster":
+        g = spec["gsd"]
+        labels, cen, _ = FM.cluster_candidates(pos, spec["w"] * g, spec["h"] * g, cap=CLUSTER_CAP)
+        lats, lons = (np.atleast_1d(x) for x in geo.local_to_latlon(cen[:, 0], cen[:, 1], ctx["lat_sc"], ctx["lon_sc"]))
     if hasattr(render, "begin_frame"):
         render.begin_frame(ctx, lats, lons, spec)
     if warm[0]:
@@ -156,7 +185,16 @@ def process_frame(matcher, ctx, lats, lons, render, pool, window, warm):
         if c0.img is not None:
             matcher.match_candidates(ctx, q, [c0])
     results = matcher.match_candidates(ctx, q, crop_stream(render, lats, lons, spec, pool, window))
-    return results, t_query
+    if labels is not None:
+        counts = np.bincount(labels, minlength=len(results))
+        shares = [FM.spread_cluster_result(r, int(counts[k])) for k, r in enumerate(results)]
+        seen = [0] * len(results)
+        rows = []
+        for k in labels:
+            rows.append(shares[k][seen[k]])
+            seen[k] += 1
+        results = rows
+    return results, t_query, labels
 
 
 def rss_mb():
@@ -218,28 +256,34 @@ def build_frames(a, log=print):
     return out
 
 
+def cache_tag(name, crops):
+    return name + ("_cl" if crops == "cluster" else "")
+
+
 def run_matcher(name, frames, a, machine):
+    crops = getattr(a, "crops", "single")
+    tag = cache_tag(name, crops)
     split_dir = os.path.join(a.out, a.split)
-    log = Log(os.path.join(split_dir, "logs", f"run_{name}.log"))
-    done_path = os.path.join(split_dir, "logs", f"run_{name}.done")
-    todo = [f for f in frames if not os.path.exists(cache_file(split_dir, name, f[0]["frame_id"]))]
-    log(f"{name}: {len(frames)} frames, {len(frames) - len(todo)} cached, {len(todo)} to do; "
+    log = Log(os.path.join(split_dir, "logs", f"run_{tag}.log"))
+    done_path = os.path.join(split_dir, "logs", f"run_{tag}.done")
+    todo = [f for f in frames if not os.path.exists(cache_file(split_dir, tag, f[0]["frame_id"]))]
+    log(f"{tag}: {len(frames)} frames, {len(frames) - len(todo)} cached, {len(todo)} to do; "
         f"render-threads {a.render_threads}; machine {machine}")
     if todo:
         t_load = time.time()
         matcher = FM.make_matcher(name, a.device)
-        log(f"{name}: loaded in {time.time() - t_load:.1f} s")
+        log(f"{tag}: loaded in {time.time() - t_load:.1f} s")
         render = Renderer(a.processed_dir, a.sat_dir, a.render_impl)
         pool = cf.ThreadPoolExecutor(a.render_threads) if a.render_threads > 0 else None
         window = max(2, 2 * a.render_threads)
         warm = [True]
-        t0, ncand, nacc, failed = time.time(), 0, 0, 0
+        t0, ncand, nacc, failed, ncl = time.time(), 0, 0, 0, 0
         for k, (ctx, pos, lats, lons) in enumerate(todo, 1):
             try:
-                res, tq = process_frame(matcher, ctx, lats, lons, render, pool, window, warm)
+                res, tq, lab = process_frame(matcher, ctx, lats, lons, render, pool, window, warm, pos, crops)
             except Exception as e:  # keep the sweep going; the scorer reports missing frames
                 failed += 1
-                log(f"{name} {ctx['frame_id']}: FAILED {e!r} (not cached; a resume retries it)")
+                log(f"{tag} {ctx['frame_id']}: FAILED {e!r} (not cached; a resume retries it)")
                 try:
                     import torch
                     if torch.cuda.is_available():
@@ -247,18 +291,19 @@ def run_matcher(name, frames, a, machine):
                 except Exception:
                     pass
                 continue
-            write_cache(cache_file(split_dir, name, ctx["frame_id"]), res, tq, name, machine)
+            write_cache(cache_file(split_dir, tag, ctx["frame_id"]), res, tq, tag, machine, cluster=lab)
             errs = [r["error"] for r in res if r["fail"] == FM.F_ERROR]
             nf = getattr(getattr(matcher, "inner", None), "nonfinite", None)
             if errs or nf:
-                log(f"{name} {ctx['frame_id']}: {len(errs)} fail=-3 candidates"
+                log(f"{tag} {ctx['frame_id']}: {len(errs)} fail=-3 candidates"
                     + (f", first error {errs[0]}" if errs else "") + (f"; non-finite matches so far {nf}" if nf else ""))
             ncand += len(res)
+            ncl += 0 if lab is None else int(lab.max()) + 1
             nacc += sum(bool(r["accepted"]) for r in res)
             if k % 10 == 0 or k == len(todo):
                 el = time.time() - t0
-                log(f"{name}: {k}/{len(todo)} frames, {el / k:.2f} s/frame, {ncand / el:.1f} cand/s, "
-                    f"accepted {nacc}/{ncand}, {gpu_util()}, rss {rss_mb():.0f} MB")
+                log(f"{tag}: {k}/{len(todo)} frames, {el / k:.2f} s/frame, {ncand / el:.1f} cand/s, "
+                    f"accepted {nacc}/{ncand}" + (f", {ncl} clusters" if crops == "cluster" else "") + f", {gpu_util()}, rss {rss_mb():.0f} MB")
         if pool is not None:
             pool.shutdown()
         del matcher
@@ -270,13 +315,13 @@ def run_matcher(name, frames, a, machine):
         except Exception:
             pass
         if failed:
-            log(f"{name}: {failed} frames failed; not marking done")
+            log(f"{tag}: {failed} frames failed; not marking done")
             return
     full = a.limit is None and a.frames is None
-    if full and all(os.path.exists(cache_file(split_dir, name, f[0]["frame_id"])) for f in frames):
+    if full and all(os.path.exists(cache_file(split_dir, tag, f[0]["frame_id"])) for f in frames):
         with open(done_path, "w") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-        log(f"{name}: done")
+        log(f"{tag}: done")
 
 
 def parse_args(argv=None):
@@ -294,6 +339,11 @@ def parse_args(argv=None):
     ap.add_argument("--render-impl", default="s0",
                     help="satellite crop renderer: s0 = MapSet.render (default); s1, s2, s3, s4_<block>, s5 = "
                          "cre/render_fast.py strategies (need --render-threads 0)")
+    ap.add_argument("--crops", default="single", choices=["single", "cluster"],
+                    help="single: one crop per union candidate (default). cluster: candidates within 12.5%% of the "
+                         "crop side of a common centre (CLUSTER_CAP) share one single-size crop there, matched once; the result is "
+                         "copied to every member row (t_* divided by member count). Cache tag <matcher>_cl with extra "
+                         "arrays cluster, t_cluster_ms. Feature matchers only")
     ap.add_argument("--timing-sample", type=int, default=0,
                     help="timing mode: only N frames (seeded default_rng(0) choice of the sorted frame ids); needs "
                          "--render-threads 0 and its own --out, e.g. fine_sweep/results_timing")
@@ -309,6 +359,8 @@ def parse_args(argv=None):
         ap.error("--render-impl other than s0 keeps per-frame state: use --render-threads 0")
     if a.timing_sample and a.render_threads != 0:
         ap.error("--timing-sample needs --render-threads 0 (render time must be measured inline)")
+    if a.crops == "cluster" and any(m in ("sthn", "uasthn") for m in a.fine):
+        ap.error("--crops cluster needs a feature matcher (STHN crops are a fixed size)")
     for m in a.fine:
         if m not in FM.MATCHERS:
             ap.error(f"unknown matcher {m}; one of {FM.MATCHERS}")

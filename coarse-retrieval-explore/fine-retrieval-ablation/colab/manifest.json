@@ -1,0 +1,67 @@
+{
+ "_doc": "Inputs for the Colab runtime. Big originals come from the team's shared Drive folder 'pokhran' (https://drive.google.com/drive/folders/1hA46PGaCF92CUKpQK6JThio6D8W07R9h) and are copied Google-to-Google by colab/fetch_gdrive.py; the BAND.tif CRC32 and size are the zip's own central-directory values, matched to our scene names on the laptop (CRC of BAND_META.txt / BAND.jpg vs the scene folders). Derived files are rebuilt or downloaded on Colab and checked against the laptop's sha256 here.",
+ "maps": {
+  "2684532111.zip": {
+   "gdrive_id": "1j4r7eO_knF93wE79TexTwezhyKq4TNnk",
+   "scene": "cartosat3_pan_20240316_strip23735_scene055",
+   "band_crc32": 450232039,
+   "band_size": 11018078037
+  },
+  "2684532121.zip": {
+   "gdrive_id": "1KKfxwTSOFCV-xhZ9y3aUjstwj35zRySr",
+   "scene": "cartosat3_pan_20240316_strip23735_scene056",
+   "band_crc32": 1365725037,
+   "band_size": 11018078037
+  },
+  "268453231.zip": {
+   "gdrive_id": "1hKNAHotISN0TCkt-M0RvTuF5uwT8kvjy",
+   "scene": "cartosat3_pan_20230310_strip17335_scene058",
+   "band_crc32": 4028244545,
+   "band_size": 11596569381
+  },
+  "2684532171.zip": {
+   "gdrive_id": "1SXrzIdaxiZ59g6QkNvnxj32tjFuRnk-R",
+   "scene": "cartosat3_pan_20240316_strip23735_scene054",
+   "band_crc32": 2760958623,
+   "band_size": 11018078037
+  }
+ },
+ "unused_in_folder": [
+  "2684532131.zip",
+  "2684532221.zip",
+  "268703331.zip"
+ ],
+ "drone": {
+  "d1.zip": {
+   "gdrive_id": "1QJSbQm9viR6uo34h8iMvb_7qoyK9D0MO",
+   "layout": "images/*.png + images/metadata.csv -> d1/frames/*.png + d1/metadata.csv",
+   "frames": 500
+  }
+ },
+ "sha256": {
+  "map_index.json": "447d922e43615c93234e2d3db2913baa74cf45cb2444bd55ddc7ddf5305314c2",
+  "models/splg/minima_lightglue.pth": "bd981be2f5e8cdab120bb0380d132bf7d2ec20cd61499f92f283660bf2f5b126",
+  "models/splg/superpoint_lightglue_v0-1_arxiv.pth": "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a",
+  "models/splg/superpoint_v1.pth": "52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e",
+  "pyramid/m0_d16.npy": "ba80ee978d1da5a40b68a8425b4f9284fc42963f55d398dc9a13f3b0d667c3e3",
+  "pyramid/m0_d32.npy": "af90769a5ed6d31b6c6e70428371bebd506090543b41f80c8b2370490ace68b7",
+  "pyramid/m0_d4.npy": "41a320a8e265740d6dd87bdbd9b95a3f47e5f92d29e8e9308388c28580401702",
+  "pyramid/m0_d64.npy": "d34ab893cec82c4431a86c7bc857687ebaccaafc4b3c0e474c69d90b9f9be399",
+  "pyramid/m0_d8.npy": "990d3d046319769e6d9dce006e8cbcde7a468d899952e26cef520003b7d2242b",
+  "pyramid/m1_d16.npy": "17d1eb9247eb5b126ed3ea254993842f73ea5d5dd4452c123178fa913ec948e4",
+  "pyramid/m1_d32.npy": "006906e55755b2877b6da2c334b5d0be8195ac99b24f7b12ba1160c4f66b3914",
+  "pyramid/m1_d4.npy": "2271c10e09302eea914206a33fa7ee188bbeebcaa50c56f8a9c4d8b7af08f8f8",
+  "pyramid/m1_d64.npy": "9a431716bc66314ca4dc2b2862a03e802a5ce47576b2a4a87600921d2b3245e8",
+  "pyramid/m1_d8.npy": "e8836bc60a2d81081787bd9abc13936033bdac91dbfbd637b2ced8e9cc92c211",
+  "pyramid/m2_d16.npy": "7fa44c5f2e43a038f3ed8c05dc36dd184f5a6da95988cbe365ea1a8819725351",
+  "pyramid/m2_d32.npy": "ac88139a660d61e4939e11c707ea12d30fa8de0694d278954040c973b6e04791",
+  "pyramid/m2_d4.npy": "f87be676499a54a10540a97eea17a94f4a7dfcea14f5156a5347b8e967bcfe48",
+  "pyramid/m2_d64.npy": "a926fc745d2a60f2593f2f5b1e1640276ff2e232be0b961138d46b7577376a7c",
+  "pyramid/m2_d8.npy": "aa2cb14ac2fa17b6dd39f836f97144459d3b46609e2311a3da991b5567f5ea47",
+  "pyramid/m3_d16.npy": "d8847ca9b14dc4054916d01a2099b5ce78834a7a785969fef082070dad6fd736",
+  "pyramid/m3_d32.npy": "2ed98e37cfcc7e4cdac6d27c59b10cd71e56a718c257401a20786f03a0ba8c9a",
+  "pyramid/m3_d4.npy": "94cbae0290eb68305ae143ad49dd617eb3078815fe0300fe0c42e64b420769cf",
+  "pyramid/m3_d64.npy": "87d5e8118594a2af8624ac3eb19c682eea6ad69b2bcc9898a199222c447b3a3d",
+  "pyramid/m3_d8.npy": "228d5dbf13b4612c53a4c1a00d6aa4235fb9b720a82c805df13ee06b1a0f9cbb"
+ }
+}

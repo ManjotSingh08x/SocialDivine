@@ -1,0 +1,46 @@
+{
+ "arm": "T2b_fp32",
+ "margin": "m0.05_g0.50",
+ "inner": "minimalg2048",
+ "settings": [
+  {
+   "ov": {},
+   "kw": {},
+   "x": {
+    "fp32": true
+   }
+  }
+ ],
+ "swapped": "fp16 -> fp32",
+ "variants": {
+  "arm_default": {
+   "cfg": "s0_t30",
+   "setting": 0,
+   "thr": 30
+  },
+  "safe": {
+   "cfg": "s0_t15",
+   "setting": 0,
+   "thr": 15
+  },
+  "best": {
+   "cfg": "s0_t12",
+   "setting": 0,
+   "thr": 12
+  }
+ },
+ "tune_points": {
+  "s0_t60": 3.3944444444444444,
+  "s0_t40": 4.213888888888889,
+  "s0_t30": 4.533333333333333,
+  "s0_t25": 4.666666666666667,
+  "s0_t20": 4.847222222222222,
+  "s0_t15": 5.036111111111111,
+  "s0_t12": 5.108333333333333,
+  "s0_t8": 5.108333333333333
+ },
+ "tune_frames": 180,
+ "safe_tol": 0.15,
+ "objective": "mean points, first_accepted, H_heldout@32 + I_heldout@32",
+ "created": "2026-11-29 01:17:56"
+}

@@ -297,3 +297,46 @@ Accepted candidates only, per matcher and candidate list (`retrieval` = in the I
 | SuperPoint + MINIMA LightGlue (4096 kp) | retrieval | 130 | 1.000 | 0.000 | 146 | 1.000 | 0.000 | 0 | - | - |
 | SuperPoint + MINIMA LightGlue (4096 kp) | oracle | 104 | 1.000 | 0.000 | 8 | 1.000 | 0.000 | 0 | - | - |
 
+
+## Crop margin
+
+**Setup**
+- Tool: `margin_sweep.py`, MINIMA-LG 2048, renderer s4_512, laptop RTX 3050 (deterministic).
+- Tuned on the 180 tune frames over 11 settings. Frozen in `frozen/margin_minimalg2048.json`, then the 320 test frames were scored once.
+- The full tune tables, the resolution facts and the reading are in [`../fine-retrieval-ablation/RESULTS.md`](../fine-retrieval-ablation/RESULTS.md#crop-margin-tune).
+
+| variant (frozen on tune) | setting | tune points | **test points** | test ≤1σ | test ≤4σ | test >8σ | test answered | ms / cand |
+|---|---|---|---|---|---|---|---|---|
+| baseline | m0.50 (production) | 2.93 | **2.59** | .20 | .31 | 0 | .31 | 78–93 |
+| safe | m0.10_g0.50 | 4.60 | **4.63** | .34 | .57 | 0 | .57 | 40–47 |
+| best | m0.05_g0.50 | 4.67 | **4.57** | .34 | .57 | 0 | .57 | 38–45 |
+
+- Test points are the tuning objective: mean over H_heldout@32 and I_heldout@32, rule `first_accepted`.
+- Per list at @32: baseline 2.60 / 2.57, safe 4.56 / 4.70, best 4.52 / 4.62 (H / I).
+
+**Test points by altitude group (@32)**
+
+| group | baseline | safe | best |
+|---|---|---|---|
+| < 300 m | 3.69 | 6.15 | 5.93 |
+| 300–800 m | 4.00 | 6.95 | 6.73 |
+| 800–1200 m | 2.12 | 3.04 | 2.95 |
+| ≥ 1200 m | 0.35 | 1.45 | 1.71 |
+
+**Reading**
+- **The gain holds on test:** +2.0 points per frame, and answers within 4σ go from 31 % to 57 %.
+- **Still no wrong answers:** >8σ is 0 for all three settings.
+- **Frames gained and lost** (I_heldout@32): best gains 87 and loses 5; safe gains 89 and loses 6.
+- **Safe vs best:** they are within noise (4.63 vs 4.57). Safe keeps a larger crop, so the nadir falls outside the crop less often. **Recommendation: safe (m0.10_g0.50).**
+- **Matching resolution stays at production.** The crop gets smaller; g_m is computed as if the margin were 0.5.
+- **Latency:** time per candidate halves.
+
+**Renderer check** (40 tune frames at m0.05_g0.50, exact s0 vs mosaic s4_512, 1,438 candidates):
+- 5 accept flips;
+- |Δ inliers| median 0, p90 4;
+- true-tile |Δ inliers| median 2;
+- position difference when both accept: median 0.6 m.
+
+The mosaic renderer doesn't cost accuracy. At this small crop, s0 renders faster (15 vs 20 ms).
+
+**Next:** the root cause of the remaining failures (a thermal ↔ optical matcher issue) is studied in [`../fine-retrieval-ablation/`](../fine-retrieval-ablation/README.md).

@@ -84,6 +84,41 @@ Two runs, one cache layout (`<out>/<split>/cache/<matcher>/<fid>.npz`):
 CUDA out-of-memory is not recorded as a fail code: the frame is logged FAILED, left uncached, and a resume retries
 it. Frames with `fail == -3` candidates log their count and the first error; XoFTR logs its non-finite match count.
 
+## Live single-query run (`live.py`)
+
+One frame through the sweep's own code path, every setting changeable; the notebook `fusion_sweep/outliers.ipynb`
+section 6 is a thin wrapper over it. Laptop (prefix `gpu-run`; set `CRE_DRONE`, `CRE_SAT`):
+
+```
+gpu-run ../.venv/bin/python fine_sweep/live.py 0365c378 [--split test|tune] [--matcher minimalg2048] [--coarse I_heldout] [--k 32] \
+        [--set max_kp=4096 --set adaptive=false --set filter_threshold=0.01] [--csv table.csv]
+```
+```python
+from fine_sweep import live
+res = live.run_query("0365c378", split="test", matcher="minimalg2048", coarse="I_heldout", k=32, max_kp=4096)  # LiveResult
+res.table; res.answers; res.timings; res.query; res.crops[i]   # per-candidate table, answers per rule, drawing data
+live.compare_with_cache(res)                                     # live vs the sweep cache, row by row
+```
+Recomputed: query, coarse list (the frozen fusion row re-evaluated on the pool scores, so `fusion_kind / fusion_N /
+fusion_weights / fusion_members` can change; **the CAEVL / DINO / CFOG / RIFT scores are read from
+`fusion_sweep/results/<split>/candidates.csv`**, not recomputed), crop rendering (`s4_512`), matching, MAGSAC,
+acceptance, answer rules, error / points. Overrides (default = sweep): `max_kp, detection_threshold, adaptive,
+depth_confidence, width_confidence, filter_threshold, min_inliers, ransac_px, ransac_iters, ransac_confidence,
+valid_margin, scale_range, max_rot, prior_m, crop_margin, match_upsample, long_side, min_crop_valid, render_impl, crops,
+device, warm, fusion_*`, paths (`processed_dir, drone_dir, sat_dir, fusion_root, results_root`). They are patched in for the
+call and restored; models are cached per process (SuperPoint / LightGlue settings are runtime attributes, so no reload).
+Per-candidate table: rank, union row, distance to truth in tiles, hit, query / crop keypoints, raw LightGlue matches,
+matches after the mask filter, inliers, ratio, mean match score, LightGlue layers, accepted, fail code + reason, scale,
+rotation, estimate, error (m, sigma), points, chosen by each rule. Supported matchers: `xoftr, splg*, minimalg*`.
+
+Parity with the H100 cache (default settings): see the numbers in the report of the commit that added it; summary: the
+laptop GPU gives the same verdicts but not always the same match counts (fp16 SuperPoint / LightGlue differ between GPUs;
+`n_matches` differs in 10-17 % (MINIMA-LG) and ~30-60 % (SP+LG) of the candidates, inliers in 3-9 % / 7-22 %, accepted in
+~1 % / 0 %). `live.py` is deterministic on one machine and equals `diag_keypoints.py` bit for bit.
+The cache of runs made after this feature also stores `n_kp0, n_kp1, n_raw, lg_layers` per candidate (older caches lack
+them; readers tolerate that). `diag_keypoints.py` (keypoint / LightGlue / mask / RANSAC stage statistics, with
+no-pruning and low-threshold variants) writes `results/<split>/kpstats*`; its laptop run covers only part of the test frames.
+
 ## Reading the STHN rows
 
 STHN has no confidence score and almost always returns a homography that passes the geometric checks, so its answer
@@ -110,3 +145,15 @@ STHN's matching. Error percentiles (err_sigma, err_m) are over answered frames o
 - Correct tile: the chosen candidate lies within tile_m/2 of the true footprint centre.
 - Answer rules: max_inliers (accepted candidate with most inliers, ties to earlier coarse rank) and first_accepted
   (coarse order). STHN has no confidence, so both coincide.
+
+## Hardening runs (clustered crops, tune runs)
+
+`run.py --crops cluster` groups union candidates (greedy, union order, cluster centre = mean position) while every
+member stays within 12.5 % of the crop side of the centre (`CLUSTER_CAP = 1.25`: the footprint covering all members
+<= 1.25x the single side), renders ONE single-size crop at the centre (same size and GSD as a single crop), matches it
+once and copies the result to every member row. Grown crops (up to 2x the side at the same GSD) were tried first and
+break LightGlue: the extra map content adds distractor keypoints and dilutes the keypoint budget, so truth inliers
+fell from ~100 to 0-13 (laptop, 7 test frames, minimalg2048). Cache tag `<matcher>_cl` (`results/<split>/cache/minimalg2048_cl/`),
+extra arrays `cluster` (id per row) and `t_cluster_ms`; `t_*` arrays are the cluster time divided by its member count.
+`lists/` stay the plain union. Keypoint matchers only. Job `harden` (session `fine_harden`; steps `fine_tune_kp`,
+`fine_cluster` in `kratos_run.sh`) runs minimalg2048 / splg2048 on tune (single crops) and with clustered crops on tune and test.

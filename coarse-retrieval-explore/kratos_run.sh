@@ -26,6 +26,11 @@
 #   fine_setup    weights + pinned STHN / UASTHN code (fine_sweep/setup_weights.sh)
 #   fine_tune     UASTHN on the 180 tune frames, then its uncertainty threshold chosen on tune
 #                 (fine_sweep/frozen/uasthn_unc.json)
+#   fine_tune_kp  hardening, single crops: keypoint matchers (FINE_KP_MATCHERS, default "minimalg2048 splg2048") on the
+#                 180 tune frames (fine_sweep/results/tune/cache/<m>)
+#   fine_cluster  hardening, clustered crops (run.py --crops cluster, cache tag <m>_cl): the same matchers on tune AND test
+#   fine_harden   hardening answer rules, once: harden.py --select on tune (frozen/harden_<m>.json) for <m> and <m>_cl,
+#                 then --frozen on test (fine_sweep/results/harden_results.csv; skipped when that file exists)
 #   fine_test     every fine matcher on the 320 test frames (FINE_MATCHERS; resumable per frame)
 #   fine_timing   clean latency run: 20 seeded test frames, inline render (fine_sweep/results_timing)
 #   fine_score    fine_sweep/results/fine_results.csv (the only committed output)
@@ -173,6 +178,39 @@ for s in $STEPS; do
         step fine_tune_run "$PY" fine_sweep/run.py --split tune --fine uasthn $(render_args)
       step fine_tune_select "$PY" fine_sweep/score.py --split tune --select-unc
       tail -5 "$LOGS/fine_tune_select.log" ;;
+    fine_tune_kp)
+      for m in ${FINE_KP_MATCHERS:-minimalg2048 splg2048}; do
+        [ -f "fine_sweep/results/tune/logs/run_$m.done" ] && { echo "fine $m tune done"; continue; }
+        step "fine_tune_kp_$m" "$PY" fine_sweep/run.py --split tune --fine "$m" $(render_args)
+        tail -2 "$LOGS/fine_tune_kp_$m.log"
+      done ;;
+    fine_cluster)
+      for sp in tune test; do
+        for m in ${FINE_KP_MATCHERS:-minimalg2048 splg2048}; do
+          [ -f "fine_sweep/results/$sp/logs/run_${m}_cl.done" ] && { echo "fine ${m}_cl $sp done"; continue; }
+          step "fine_cluster_${sp}_$m" "$PY" fine_sweep/run.py --split "$sp" --fine "$m" --crops cluster $(render_args)
+          tail -2 "$LOGS/fine_cluster_${sp}_$m.log"
+        done
+      done ;;
+    fine_harden)  # select on tune, apply once to test; never rerun after the test csv exists (test is scored once)
+      if [ -f fine_sweep/results/harden_results.csv ]; then
+        echo "harden test results exist (fine_sweep/results/harden_results.csv); not reselecting"
+      else
+        hm="" todo=""
+        for m in ${FINE_KP_MATCHERS:-minimalg2048 splg2048}; do
+          for t in "$m" "${m}_cl"; do
+            hm+="${hm:+,}$t"
+            [ -f "fine_sweep/frozen/harden_$t.json" ] || todo+="${todo:+,}$t"  # resume: never reselect a frozen one
+          done
+        done
+        if [ -n "$todo" ]; then
+          step fine_harden_select "$PY" fine_sweep/harden.py --split tune --select --matchers "$todo"
+        else
+          echo "all harden selections frozen already ($hm)"
+        fi
+        step fine_harden_test "$PY" fine_sweep/harden.py --split test --frozen --matchers "$hm"
+        tail -5 "$LOGS/fine_harden_test.log"
+      fi ;;
     fine_test)
       for m in ${FINE_MATCHERS:-splg2048 splg4096 minimalg2048 minimalg4096 xoftr}; do
         [ -f "fine_sweep/results/test/logs/run_$m.done" ] && { echo "fine $m done"; continue; }
