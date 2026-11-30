@@ -1,0 +1,14 @@
+.git
+.venv
+__pycache__
+**/__pycache__
+*.egg-info
+artifacts
+data
+datasets
+reference
+weights
+checkpoints
+outputs
+ProblemStatement.pdf
+

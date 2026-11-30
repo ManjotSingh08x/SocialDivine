@@ -1,0 +1,17 @@
+{
+ "reranker": null,
+ "shortlist_n": 100,
+ "shortlist_nms": false,
+ "fuse_alpha": 1.0,
+ "top_k": 16,
+ "nms_tiles": 0.5,
+ "aspect": "native",
+ "level_policy": "cover",
+ "scorer": {
+  "type": "ext",
+  "name": "caevl_heldout",
+  "centre": true
+ },
+ "id": "c0_heldout",
+ "notes": "frozen from sweeps/c0_heldout (tune): scorer=caevl_heldoutc__aspect=native@cover; hit@1 0.183 hit@8 0.639 hit@16 0.711 hit@32 0.767"
+}

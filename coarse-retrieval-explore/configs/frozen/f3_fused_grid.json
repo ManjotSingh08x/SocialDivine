@@ -1,0 +1,32 @@
+{
+ "id": "f3_fused_grid",
+ "aspect": "native",
+ "scorer": {
+  "type": "fuse",
+  "parts": [
+   {
+    "type": "cls",
+    "layer": 24,
+    "centre": true,
+    "weight": 0.5
+   },
+   {
+    "type": "vlad",
+    "layer": 20,
+    "clusters": 32,
+    "weight": 0.5
+   }
+  ]
+ },
+ "reranker": {
+  "type": "grid",
+  "store": "patch_L24_pca64_g16",
+  "params": {
+   "psr": true
+  }
+ },
+ "shortlist_n": 200,
+ "shortlist_nms": false,
+ "fuse_alpha": 0.5,
+ "notes": "frozen 23 Nov from sweeps/fused_grid_native (tune100, best of 12): hit@16 0.74, median calls 5.0"
+}

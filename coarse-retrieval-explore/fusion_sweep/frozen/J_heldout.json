@@ -1,0 +1,31 @@
+{
+ "row": "J",
+ "W": "heldout",
+ "pool": "c2_heldout:dsmac",
+ "members": [
+  "cfog",
+  "rift"
+ ],
+ "cfog_form": "peak",
+ "kind": "zw",
+ "N": 128,
+ "weights": [
+  0.8,
+  0.2
+ ],
+ "variant": "zw(cfog+rift)@N128 w=0.8/0.2",
+ "tune": {
+  "R@1": 0.7277777777777777,
+  "R@2": 0.8111111111111111,
+  "R@4": 0.85,
+  "R@8": 0.9111111111111111,
+  "R@16": 0.9444444444444444,
+  "R@32": 0.95,
+  "R@64": 0.9555555555555556,
+  "R@128": 0.9555555555555556,
+  "median_rank": 1.0
+ },
+ "n_tune_frames": 180,
+ "upper_bound_tune": 0.9555555555555556,
+ "name": "J_heldout: CAEVL+CNN-VLAD (held-out weights) -> DSMAC interleave -> CFOG+RIFT zw-fusion (top 128)"
+}

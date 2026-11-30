@@ -1,0 +1,120 @@
+{
+ "name": "global_cover",
+ "base": {
+  "aspect": "squash",
+  "scorer": {
+   "type": "cls",
+   "layer": 24,
+   "centre": true
+  },
+  "reranker": null,
+  "level_policy": "cover"
+ },
+ "grid": {
+  "aspect": [
+   "squash",
+   "pad",
+   "native"
+  ],
+  "scorer": [
+   {
+    "type": "cls",
+    "layer": 24,
+    "centre": true
+   },
+   {
+    "type": "cls",
+    "layer": 24,
+    "centre": false
+   },
+   {
+    "type": "cls",
+    "layer": 20,
+    "centre": true
+   },
+   {
+    "type": "cls",
+    "layer": 16,
+    "centre": true
+   },
+   {
+    "type": "vlad",
+    "layer": 20,
+    "clusters": 32
+   },
+   {
+    "type": "vlad",
+    "layer": 24,
+    "clusters": 32
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.3
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "weight": 0.7
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.5
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "weight": 0.5
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.7
+     },
+     {
+      "type": "vlad",
+      "layer": 20,
+      "clusters": 32,
+      "weight": 0.3
+     }
+    ]
+   },
+   {
+    "type": "fuse",
+    "parts": [
+     {
+      "type": "cls",
+      "layer": 24,
+      "centre": true,
+      "weight": 0.5
+     },
+     {
+      "type": "vlad",
+      "layer": 24,
+      "clusters": 32,
+      "weight": 0.5
+     }
+    ]
+   }
+  ]
+ }
+}

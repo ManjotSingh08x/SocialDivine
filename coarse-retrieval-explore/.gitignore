@@ -1,0 +1,9 @@
+# derived competition data (tiles, tokens, PCA, devset with ground truth): never in git
+processed_data/
+# per-frame debug dumps contain imagery
+results/**/debug/
+.ipynb_checkpoints/
+
+# fusion sweep: CSV / MD results and frozen choices are tracked (the repo-root `results/` rule ignores them);
+# match caches, npz, logs and gpu samples stay ignored
+
