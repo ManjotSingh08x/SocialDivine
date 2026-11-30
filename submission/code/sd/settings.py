@@ -55,8 +55,10 @@ SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of
 SEARCH_MARGIN_M = 500.0
 # Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:
 # 868 -> 1020 points from K = 8 to 16, 0 wrong; worst image 23.6 s. Fits the 24 s deadline only with fp16 XoFTR.
-TOP_K = 16                           # final-improve used 32 with a 27 s deadline (440 held-out: 1722 -> 1902 points);
-                                     # re-tune with the rerank on (it spends part of the budget, changes the order)
+TOP_K = 16                           # candidates offered to fine matching. Orin, 400 real frames: 16 and 32 both 1872 points, 0 wrong; 16 averages 17.1 s/frame vs 20.0 s
+                                     # Orin, 400 real frames, TOP_K 16: unanswered frames tried all 16 and stopped at
+                                     # a median 19.6 s of the 30 s. DSMAC pool R@16 0.915 -> R@32 0.955 (test400).
+                                     # final-improve: 16 -> 32 with 27 s took the 440 held-out 1722 -> 1902, 0 wrong.
 # Centred descriptors (sd/centring.py): query - thermal mean of the 60 tuning frames, tile - its level's mean,
 # then L2-normalise. 440 held-out frames: right tile in the top 8 27.3 % -> 33.6 %, +220 points, no extra time.
 CENTRE_DESCRIPTORS = True
@@ -69,9 +71,27 @@ NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many
 # Handcrafted rerank of the coarse pool (sd/rerank.py): retrieval keeps its top RERANK_N after NMS, CFOG + RIFT
 # reorder them by z(cosine, CFOG peak, RIFT inliers), the first TOP_K go to fine matching. fine_tuning/caevl README,
 # CAEVL + centring, top 128, 320 test frames: funnel R@16 0.734 -> 0.888 (numpy on CPU; not yet timed on the Orin).
+TOKENS_DTYPE = "float16"             # tile descriptors in memory after centring (float32 doubles 1.4 GB on the full map)
+
 RERANK = "handcrafted"               # "none" | "handcrafted"
 RERANK_N = 128
+# Signals: pipe = -log(rank in the pool), cos = retrieval cosine (a DSMAC peak takes its nearest tile's), cfog = CFOG
+# peak, rift = RIFT inliers; weighted sum of per-frame z-scores. cos/cfog/rift 1/1/1 on the DSMAC pool, tune100: R@1
+# 0.76, R@16 0.93 (the best of a 0.1-grid over all four was 0.78 / 0.93, within 2 frames: not worth fitting). Row I's
+# pipe/cfog/rift 0.1/0.8/0.1 (Manjot's split) gave R@1 0.63 here and 0.647 on test400 (vs 0.750 for 1/1/1 without DSMAC).
 RERANK_SIGNALS = ("cos", "cfog", "rift")
+RERANK_WEIGHTS = (1.0, 1.0, 1.0)
+# DSMAC (sd/dsmac.py): gradient-orientation correlation over the whole search disc; its first DSMAC_INTERLEAVE peaks
+# are interleaved with the retrieval list before the rerank (0 = off; 16 = Manjot's il_16). ON: on the Orin the rerank
+# scores only the first ~53 of its pool within RERANK_BUDGET_S, and DSMAC puts the right tile among them. Same 236
+# real test frames, equal-weight rerank, Orin 15 W: DSMAC on (TOP_K 16) 1098 points vs off (TOP_K 32) 1047, 0 wrong
+# either way; 13 frames lost without it, all matched on the first candidate with it. (Offline, with every pool entry
+# scored, the two pools tied: R@32 0.92 vs 0.91.) Costs 1.1 s median / 7.4 s p90 per frame on the Orin. sd/dsmac.py
+# gives the same peaks as cre/dsmac.py on 16 real frames (100-2000 m), scores within 1e-6.
+DSMAC_INTERLEAVE = 16
+DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chosen on tune100 (36 frames below 4.5 m/px): R@1/4/16/32
+                                     # 0.667/0.806/0.889/0.917 vs 0.639/0.778/0.889/0.917 at 1.6, DSMAC 3.7 vs 8.1 s median (kratos);
+                                     # test400 (145 frames): 0.683/0.821/0.890/0.910 vs 0.676/0.800/0.883/0.910, 3.5 vs 8.4 s
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
@@ -82,7 +102,14 @@ QUERY_MAX_PX = 1500
 
 # ---- fine matching (XoFTR) -------------------------------------------------
 MATCH_UPSAMPLE = 1.5                 # match at camera GSD / 1.5 (oracle sweep: 11/20 vs 6/20 accepted, 0 wrong)
-MATCH_LONG_SIDE = 960                # cap on the long side of the satellite crop given to XoFTR
+MATCH_LONG_SIDE = 1280               # cap on the long side of the satellite crop given to the matchers. 960 -> 1280, chosen on tune100
+                                     # >= 1000 m (39 frames): 82 -> 131 points, 0 wrong; test400 >= 1000 m (152): 361 -> 479, 0 wrong;
+                                     # tune100 < 1000 m (61): 358 -> 381, 0 wrong (kratos, diagnose_stages final stage)
+MATCH_LONG_SIDE_LOW = (500.0, 960)   # (altitude m, cap): frames below that altitude use this cap instead (0 = off). Chosen on
+                                     # tune100 on the Orin (15 W), 0 wrong in all: < 500 m (36 frames) off 203 points, 300 m 211,
+                                     # 500 m 227. A 1000 m cut-off (tune 500-1000 m: 152 -> 160, 25 frames, within run-to-run noise)
+                                     # scored 1936 vs 1974 on test400, so it stays at 500 m. Noise: identical settings differed by
+                                     # 10 points in the 0-300 m band between two test400 runs.
 CROP_MARGIN_TILES = 0.5              # satellite crop = query extent + this many tile sizes per side
 XOFTR_COARSE_THR = 0.3
 XOFTR_FINE_THR = 0.1
@@ -130,7 +157,11 @@ MAX_ROTATION_DEG = 30.0              # yaw from metadata -> both images north-up
 STRONG_INLIERS = 120                 # stop trying candidates after a match this good
 
 # ---- time budget -----------------------------------------------------------
-DEADLINE_S = 24.0                    # SPEC limit 30 s from the row; final-improve used 27 s (440 held-out max 26.8 s)
+DEADLINE_S = 29.0                    # start a candidate only if elapsed + the slowest so far fits by this: use the whole 30 s
+                                     # (24 -> 27 s with TOP_K 32 took final-improve's 440 held-out frames 1722 -> 1902)
+HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if nothing accepted) whatever localise is
+                                     # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
+                                     # frames. Orin syn400 had 4 late answers (33-38 s) without it
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness

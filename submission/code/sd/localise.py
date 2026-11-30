@@ -7,12 +7,14 @@ images except loaded data.
 import math
 import os
 import sys
+import threading
 import time
 
 import cv2
 import numpy as np
 
 from . import centring, geo, settings
+from .dsmac import interleave, make_dsmac
 from .mapsrc import MapSet, load_index
 from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
 from .rerank import make_reranker
@@ -46,6 +48,13 @@ def homography(p0, p1):
     if H is None or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
         return None, np.zeros(len(p0), bool)
     return H / H[2, 2], m.ravel().astype(bool)
+
+
+def match_long_side(agl):
+    """Cap on the matcher crop's long side for a frame at altitude agl (m): MATCH_LONG_SIDE, or MATCH_LONG_SIDE_LOW's
+    cap below its altitude."""
+    alt_m, low = settings.MATCH_LONG_SIDE_LOW
+    return low if alt_m > 0 and agl < alt_m else settings.MATCH_LONG_SIDE
 
 
 def nms_topk(scores, e, n, tile_m, k):
@@ -83,8 +92,11 @@ class Localiser:
             sel = np.flatnonzero(np.isclose(tiles[:, 0], g))
             toks = np.asarray(tokens[sel], dtype=np.float32)
             if sat_means is not None:
-                toks = centring.unit(toks - sat_means[g]).astype(np.float32)
-            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks)
+                toks = centring.unit(toks - sat_means[g])
+            # kept as TOKENS_DTYPE (float16: 711k x 1024 = 1.4 GB instead of 2.7); a disc's few thousand rows are
+            # turned back into float32 for the cosine in candidates()
+            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks.astype(settings.TOKENS_DTYPE))
+            del toks
         log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
             f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
         built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
@@ -97,7 +109,9 @@ class Localiser:
             self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
         else:
             self.matcher = MinimaMatcher(settings.MATCHER, device)
-        self.reranker = make_reranker(self.maps, device)
+        self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
+        self.reranker = make_reranker(self.maps, device, self.cancel)
+        self.dsmac = make_dsmac(self.maps, device, self.cancel)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
         if settings.MATCHER2:
@@ -113,7 +127,9 @@ class Localiser:
         return qt[0]
 
     def candidates(self, q, lat_sc, lon_sc, info=None):
-        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on."""
+        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on.
+        With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
+        that of its nearest indexed tile)."""
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
         lats, lons, toks = self.by_level[g]
         tile_m = settings.TILE_PX * g
@@ -124,11 +140,25 @@ class Localiser:
         if near.size == 0:
             return g, []
         qt = self.query_descriptor(q["preview"], q["preview_valid"])
-        scores = toks[near] @ qt
+        scores = toks[near].astype(np.float32) @ qt
         pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
         picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        if self.dsmac is not None:
+            t = time.time()
+            pk, dinfo = self.dsmac(q, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE)
+            if pk:
+                pe, pn = geo.approx_offsets_m(np.array([p[0] for p in pk]), np.array([p[1] for p in pk]),
+                                              lat_sc, lon_sc)
+                en, nn = e[near], n[near]
+                nearest = [int(np.argmin((en - a) ** 2 + (nn - b) ** 2)) for a, b in zip(pe, pn)]
+                pk = [(la, lo, float(scores[j])) for (la, lo, _), j in zip(pk, nearest)]
+            cands, src = interleave(cands, pk, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
+            cands = cands[:pool]
+            if info is not None:
+                info.update(dinfo, dsmac_s=round(time.time() - t, 3),
+                            dsmac_in_pool=sum(s == "d" for s in src[:pool]))
         if self.reranker is not None:
             cands, rinfo = self.reranker(q, g, cands)
             if info is not None:
@@ -136,7 +166,7 @@ class Localiser:
         return g, cands[:settings.TOP_K]
 
     # -- fine ---------------------------------------------------------------------
-    def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc):
+    def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, t0=None):
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
         if smask.mean() < 0.2:
             return None, None
@@ -146,6 +176,9 @@ class Localiser:
             r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
                                        min_inliers=settings.MIN_INLIERS2)
             if r2["ok"]:
+                return None, r2
+            # the MATCHER pass of this candidate would start past the deadline: skip it (the SP+LG result stands)
+            if self.cancel.is_set() or (t0 is not None and time.time() - t0 > settings.DEADLINE_S):
                 return None, r2
         p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
         return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
@@ -203,7 +236,7 @@ class Localiser:
         ho, wo = qi["shape"]
         margin_m = settings.CROP_MARGIN_TILES * settings.TILE_PX * g
         wc_m, hc_m = wo * qi["gsd"] + 2 * margin_m, ho * qi["gsd"] + 2 * margin_m
-        g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / settings.MATCH_LONG_SIDE)
+        g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / match_long_side(q["agl"]))
         wc, hc = int(round(wc_m / g_m)), int(round(hc_m / g_m))
         rw, rh = max(16, int(round(wo * qi["gsd"] / g_m))), max(16, int(round(ho * qi["gsd"] / g_m)))
         qimg = cv2.resize(q["image"], (rw, rh), interpolation=cv2.INTER_AREA if rw <= wo else cv2.INTER_LINEAR)
@@ -224,13 +257,13 @@ class Localiser:
         B = max(1, int(settings.XOFTR_BATCH))
         if B == 1:  # one candidate at a time (the validated path)
             for k, (lat_t, lon_t, score) in enumerate(cands):
-                if time.time() - t0 + slowest > settings.DEADLINE_S:
+                if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
                     info["stopped_at"] = k
                     break
                 t = time.time()
                 # crop centred on the candidate footprint centre; quav is relative to the query image,
                 # whose centre is the footprint centre (extent symmetric about it)
-                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc, t0)
                 slowest = max(slowest, time.time() - t)
                 if r2 is not None:
                     tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
@@ -244,7 +277,7 @@ class Localiser:
                     break
         else:  # XOFTR_BATCH candidates per XoFTR call: all crops of one image have the same size (wc x hc)
             for k0 in range(0, len(cands), B):
-                if time.time() - t0 + slowest > settings.DEADLINE_S:  # slowest = slowest chunk so far
+                if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():  # slowest = chunk so far
                     info["stopped_at"] = k0
                     break
                 t = time.time()

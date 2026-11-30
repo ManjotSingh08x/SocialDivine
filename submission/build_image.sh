@@ -18,12 +18,14 @@ import rasterio, pyproj, transformers, kornia, einops, yacs, loguru, torch
 from sd import settings
 from sd.models import MinimaMatcher, XoFTRMatcher, make_encoder
 from sd.rerank import make_reranker
+from sd.dsmac import make_dsmac
 e = make_encoder()
 m = XoFTRMatcher() if settings.MATCHER in ('xoftr', 'minima_xoftr') else MinimaMatcher(settings.MATCHER, e.device)
 m2 = MinimaMatcher(settings.MATCHER2, e.device) if settings.MATCHER2 else None
 make_reranker(None)
+make_dsmac(None)
 print('solution imports + model load OK on', e.device, '| encoder', settings.RETRIEVAL_ENCODER, '| matcher',
-      settings.MATCHER, '+', settings.MATCHER2 or '-', '| rerank', settings.RERANK,
+      settings.MATCHER, '+', settings.MATCHER2 or '-', '| rerank', settings.RERANK, '| dsmac il', settings.DSMAC_INTERLEAVE,
       '| rasterio', rasterio.__version__, '| transformers', transformers.__version__)"
 echo "--- labels / history (check for names before freezing) ---"
 docker image inspect --format '{{json .Config.Labels}}' "$tag"
