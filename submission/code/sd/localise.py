@@ -1,0 +1,313 @@
+"""Per-image localisation: coarse retrieval (DINOv3) -> fine matching (XoFTR) -> UAV lat/lon.
+
+Every answer depends only on the image, its metadata row, the map,
+preprocess/, models/ and code/ (SPEC section 6): nothing is kept between
+images except loaded data.
+"""
+import math
+import os
+import sys
+import threading
+import time
+
+import cv2
+import numpy as np
+
+from . import centring, geo, settings
+from .dsmac import interleave, make_dsmac
+from .mapsrc import MapSet, load_index
+from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
+from .rerank import make_reranker
+from .query import fnum, prepare
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def valid_points(points, mask, margin):
+    m = cv2.erode(mask.astype(np.uint8), np.ones((2 * margin + 1,) * 2, np.uint8),
+                  borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    h, w = m.shape
+    xy = np.rint(points).astype(int)
+    inside = (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+    keep = np.zeros(len(points), bool)
+    keep[inside] = m[xy[inside, 1], xy[inside, 0]] > 0
+    return keep
+
+
+def homography(p0, p1):
+    if len(p0) < 8:
+        return None, np.zeros(len(p0), bool)
+    cv2.setRNGSeed(0)  # deterministic: the organisers may re-run images and compare
+    try:
+        H, m = cv2.findHomography(p0, p1, getattr(cv2, "USAC_MAGSAC", cv2.RANSAC), settings.RANSAC_PX,
+                                  maxIters=10000, confidence=0.9999)
+    except cv2.error:
+        return None, np.zeros(len(p0), bool)
+    if H is None or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
+        return None, np.zeros(len(p0), bool)
+    return H / H[2, 2], m.ravel().astype(bool)
+
+
+def match_long_side(agl):
+    """Cap on the matcher crop's long side for a frame at altitude agl (m): MATCH_LONG_SIDE, or MATCH_LONG_SIDE_LOW's
+    cap below its altitude."""
+    alt_m, low = settings.MATCH_LONG_SIDE_LOW
+    return low if alt_m > 0 and agl < alt_m else settings.MATCH_LONG_SIDE
+
+
+def nms_topk(scores, e, n, tile_m, k):
+    """Indices into scores of the top k by score, greedily skipping any closer than NMS_RADIUS_TILES tiles
+    (e, n in metres) to one already picked: the coarse funnel that feeds fine matching."""
+    picked, r2 = [], (settings.NMS_RADIUS_TILES * tile_m) ** 2
+    for i in np.argsort(-scores):
+        if all((e[i] - e[j]) ** 2 + (n[i] - n[j]) ** 2 > r2 for j in picked):
+            picked.append(int(i))
+            if len(picked) >= k:
+                break
+    return np.array(picked, dtype=np.int64)
+
+
+class Localiser:
+    def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
+        seed_all(settings.SEED)
+        t = time.time()
+        pre = preprocess_dir or settings.PREPROCESS_DIR
+        self.index = load_index(pre)
+        self.maps = MapSet.from_index(self.index, map_dir, pre)
+        tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
+        tokens = np.load(os.path.join(pre, "tokens.npy"), mmap_mode="r")  # (N, D) float16, L2-normalised
+        if not np.isfinite(tokens).all():
+            raise ValueError("preprocess/tokens.npy has non-finite values: re-run code/preprocess")
+        self.levels = sorted(set(float(g) for g in tiles[:, 0]))
+        # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
+        self.thermal_mean, sat_means = None, None
+        if settings.CENTRE_DESCRIPTORS:
+            self.thermal_mean = centring.load_thermal_mean(centring.query_mean_path(), tokens.shape[1],
+                                                           settings.RETRIEVAL_ENCODER)
+            sat_means = centring.load_sat_means(pre, tiles, tokens, log)
+        self.by_level = {}  # level -> (lats, lons, tokens as ranked: float32, L2-normalised, centred if enabled)
+        for g in self.levels:
+            sel = np.flatnonzero(np.isclose(tiles[:, 0], g))
+            toks = np.asarray(tokens[sel], dtype=np.float32)
+            if sat_means is not None:
+                toks = centring.unit(toks - sat_means[g])
+            # kept as TOKENS_DTYPE (float16: 711k x 1024 = 1.4 GB instead of 2.7); a disc's few thousand rows are
+            # turned back into float32 for the cosine in candidates()
+            self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), toks.astype(settings.TOKENS_DTYPE))
+            del toks
+        log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
+            f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
+        built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
+        if built_with != settings.RETRIEVAL_ENCODER:
+            raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
+                             f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
+        self.encoder = make_encoder(device=device)
+        if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
+            ck = None if settings.MATCHER == "xoftr" else os.path.join(settings.MINIMA_WEIGHTS, "minima_xoftr.ckpt")
+            self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
+        else:
+            self.matcher = MinimaMatcher(settings.MATCHER, device)
+        self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
+        self.reranker = make_reranker(self.maps, device, self.cancel)
+        self.dsmac = make_dsmac(self.maps, device, self.cancel)
+        warmup(self.encoder, self.matcher, log)
+        self.matcher2 = None
+        if settings.MATCHER2:
+            self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
+            warmup(self.encoder, self.matcher2, log)
+
+    # -- coarse ------------------------------------------------------------------
+    def query_descriptor(self, preview, valid=None):
+        """The query's retrieval descriptor (D,): encoder output, centred on the thermal mean if enabled."""
+        qt = self.encoder(preview, valid, query=True)
+        if self.thermal_mean is not None:
+            qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
+        return qt[0]
+
+    def candidates(self, q, lat_sc, lon_sc, info=None):
+        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on.
+        With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
+        that of its nearest indexed tile)."""
+        g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
+        lats, lons, toks = self.by_level[g]
+        tile_m = settings.TILE_PX * g
+        ce, cn = q["centre_offset_m"]
+        e, n = geo.approx_offsets_m(lats, lons, lat_sc, lon_sc)
+        radius = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
+        near = np.flatnonzero(e * e + n * n <= radius * radius)
+        if near.size == 0:
+            return g, []
+        qt = self.query_descriptor(q["preview"], q["preview_valid"])
+        scores = toks[near].astype(np.float32) @ qt
+        pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
+        picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
+        score_of = dict(zip(near.tolist(), scores.tolist()))
+        cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        if self.dsmac is not None:
+            t = time.time()
+            pk, dinfo = self.dsmac(q, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE)
+            if pk:
+                pe, pn = geo.approx_offsets_m(np.array([p[0] for p in pk]), np.array([p[1] for p in pk]),
+                                              lat_sc, lon_sc)
+                en, nn = e[near], n[near]
+                nearest = [int(np.argmin((en - a) ** 2 + (nn - b) ** 2)) for a, b in zip(pe, pn)]
+                pk = [(la, lo, float(scores[j])) for (la, lo, _), j in zip(pk, nearest)]
+            cands, src = interleave(cands, pk, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
+            cands = cands[:pool]
+            if info is not None:
+                info.update(dinfo, dsmac_s=round(time.time() - t, 3),
+                            dsmac_in_pool=sum(s == "d" for s in src[:pool]))
+        if self.reranker is not None:
+            cands, rinfo = self.reranker(q, g, cands)
+            if info is not None:
+                info.update(rinfo)
+        return g, cands[:settings.TOP_K]
+
+    # -- fine ---------------------------------------------------------------------
+    def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, t0=None):
+        sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
+        if smask.mean() < 0.2:
+            return None, None
+        r2 = None
+        if self.matcher2 is not None:  # cascade: the second matcher first; an accept there skips MATCHER
+            p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
+            r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
+                                       min_inliers=settings.MIN_INLIERS2)
+            if r2["ok"]:
+                return None, r2
+            # the MATCHER pass of this candidate would start past the deadline: skip it (the SP+LG result stands)
+            if self.cancel.is_set() or (t0 is not None and time.time() - t0 > settings.DEADLINE_S):
+                return None, r2
+        p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
+        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
+
+    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, min_inliers=None):
+        """Filtering, homography, UAV position and acceptance checks for one candidate's matches."""
+        keep = valid_points(p0, qmask, settings.VALID_MARGIN_PX) & valid_points(p1, smask, settings.VALID_MARGIN_PX)
+        p0, p1 = p0[keep], p1[keep]
+        H, inl = homography(p0, p1)
+        res = {"matches": int(len(p0)), "inliers": int(inl.sum()), "ok": False}
+        if H is None:
+            return res
+        A = H[:2, :2]
+        scale = math.sqrt(abs(np.linalg.det(A)))
+        rot = math.degrees(math.atan2(A[1, 0], A[0, 0]))
+        uav = H @ np.array([quav[0], quav[1], 1.0])
+        if abs(uav[2]) < 1e-9:
+            return res
+        ux, uy = uav[0] / uav[2], uav[1] / uav[2]
+        east = (ux + 0.5 - wc / 2) * g_m
+        north = (hc / 2 - uy - 0.5) * g_m
+        lat, lon = geo.local_to_latlon(east, north, lat_c, lon_c)
+        dist_sc = float(geo.haversine_m(lat, lon, lat_sc, lon_sc))
+        ratio = res["inliers"] / max(1, res["matches"])
+        res.update(lat=float(lat), lon=float(lon), scale=scale, rot=rot, ratio=ratio, dist_sc=dist_sc)
+        checks = {"inliers": res["inliers"] >= (settings.MIN_INLIERS if min_inliers is None else min_inliers),
+                  "ratio": ratio >= settings.MIN_INLIER_RATIO,
+                  "scale": settings.SCALE_RANGE[0] <= scale <= settings.SCALE_RANGE[1],
+                  "rot": abs(rot) <= settings.MAX_ROTATION_DEG,
+                  "inside": bool(0 <= ux < wc and 0 <= uy < hc),
+                  "prior": dist_sc <= settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M}
+        res["fail"] = [k for k, v in checks.items() if not v]
+        res["ok"] = not res["fail"]
+        return res
+
+    def localise(self, image_path, meta, t0=None):
+        """Returns (status, lat, lon, confidence, info). status is 'match' or 'no_match'."""
+        t0 = t0 or time.time()
+        lat_sc, lon_sc = fnum(meta, "lat_sc"), fnum(meta, "lon_sc")
+        q = prepare(meta, image_path)
+        info = {}
+        g, cands = self.candidates(q, lat_sc, lon_sc, info)
+        info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
+        if not cands:
+            return "no_match", lat_sc, lon_sc, 0.0, info
+        # retrieval-only estimate: top tile centre (= footprint centre) moved back to the nadir
+        ce, cn = q["centre_offset_m"]
+        rlat, rlon = geo.local_to_latlon(-ce, -cn, cands[0][0], cands[0][1])
+        info["ret"] = (round(float(rlat), 7), round(float(rlon), 7), round(cands[0][2], 4))
+        if not settings.FINE_MATCHING:
+            return "match", float(rlat), float(rlon), max(0.0, min(1.0, cands[0][2])), info
+
+        # common matching resolution: the satellite crop (query extent + margin) fits MATCH_LONG_SIDE
+        qi = q["info"]
+        ho, wo = qi["shape"]
+        margin_m = settings.CROP_MARGIN_TILES * settings.TILE_PX * g
+        wc_m, hc_m = wo * qi["gsd"] + 2 * margin_m, ho * qi["gsd"] + 2 * margin_m
+        g_m = max(qi["gsd"] / settings.MATCH_UPSAMPLE, max(wc_m, hc_m) / match_long_side(q["agl"]))
+        wc, hc = int(round(wc_m / g_m)), int(round(hc_m / g_m))
+        rw, rh = max(16, int(round(wo * qi["gsd"] / g_m))), max(16, int(round(ho * qi["gsd"] / g_m)))
+        qimg = cv2.resize(q["image"], (rw, rh), interpolation=cv2.INTER_AREA if rw <= wo else cv2.INTER_LINEAR)
+        qmask = cv2.resize(q["valid"].astype(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST) > 0
+        sx, sy = rw / wo, rh / ho
+        quav = ((qi["uav_px"][0] + 0.5) * sx - 0.5, (qi["uav_px"][1] + 0.5) * sy - 0.5)
+        best, slowest, tried, tried2, best2 = None, 0.0, [], [], None
+
+        def record(k, score, r):
+            nonlocal best
+            r.update(rank=k, score=round(score, 4))
+            tried.append((k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3),
+                          round(r.get("rot", 0.0), 1), r.get("fail", ["nofit"]), r.get("lat"), r.get("lon")))
+            if best is None or (r["ok"], r["inliers"]) > (best["ok"], best["inliers"]):
+                best = r
+            return r["ok"] and r["inliers"] >= settings.STRONG_INLIERS
+
+        B = max(1, int(settings.XOFTR_BATCH))
+        if B == 1:  # one candidate at a time (the validated path)
+            for k, (lat_t, lon_t, score) in enumerate(cands):
+                if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
+                    info["stopped_at"] = k
+                    break
+                t = time.time()
+                # crop centred on the candidate footprint centre; quav is relative to the query image,
+                # whose centre is the footprint centre (extent symmetric about it)
+                r, r2 = self.match_candidate(qimg, qmask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc, t0)
+                slowest = max(slowest, time.time() - t)
+                if r2 is not None:
+                    tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
+                                   round(r2.get("rot", 0.0), 1), r2.get("fail", ["nofit"]), r2.get("lat"), r2.get("lon")))
+                    if r2["ok"]:
+                        best2 = dict(r2, rank=k, score=round(score, 4))
+                        break
+                if r is None:
+                    continue
+                if record(k, score, r):
+                    break
+        else:  # XOFTR_BATCH candidates per XoFTR call: all crops of one image have the same size (wc x hc)
+            for k0 in range(0, len(cands), B):
+                if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():  # slowest = chunk so far
+                    info["stopped_at"] = k0
+                    break
+                t = time.time()
+                chunk = []
+                for k in range(k0, min(k0 + B, len(cands))):
+                    lat_t, lon_t, score = cands[k]
+                    sat, smask = self.maps.render(lat_t, lon_t, g_m, wc, hc)
+                    if smask.mean() >= 0.2:
+                        chunk.append((k, lat_t, lon_t, score, sat, smask))
+                strong = False
+                if chunk:
+                    outs = self.matcher.match_batch(qimg, qmask, [c[4] for c in chunk], [c[5] for c in chunk])
+                    for (k, lat_t, lon_t, score, sat, smask), (p0, p1, _) in zip(chunk, outs):
+                        r = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                        strong = record(k, score, r) or strong
+                slowest = max(slowest, time.time() - t)
+                if strong:
+                    break
+            info["batch"] = B
+        if self.matcher2 is not None:
+            info["tried2"] = tried2  # second matcher, same tuple layout
+            if best2 is not None and not (best and best["ok"]):  # XoFTR accept wins; else the MATCHER2 accept
+                best = best2
+                info["by"] = settings.MATCHER2
+        info["best"] = best
+        info["tried"] = tried  # (rank, inliers, ratio, scale, rot, failed checks, lat, lon): ablations offline
+        conf = min(1.0, best["inliers"] / settings.STRONG_INLIERS) if best else 0.0
+        if best is not None and "lat" in best and (best["ok"] or not settings.REJECT):
+            return "match", best["lat"], best["lon"], conf, info
+        # best guess for the record (never scored)
+        if best is not None and "lat" in best:
+            return "no_match", best["lat"], best["lon"], conf, info
+        return "no_match", float(rlat), float(rlon), 0.0, info

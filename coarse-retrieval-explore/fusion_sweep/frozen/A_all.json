@@ -1,0 +1,25 @@
+{
+ "row": "A",
+ "W": "all",
+ "pool": "c2_all:base",
+ "members": [],
+ "cfog_form": null,
+ "kind": "none",
+ "N": 0,
+ "weights": null,
+ "variant": "pool order",
+ "tune": {
+  "R@1": 0.2,
+  "R@2": 0.31666666666666665,
+  "R@4": 0.45555555555555555,
+  "R@8": 0.6055555555555555,
+  "R@16": 0.7333333333333333,
+  "R@32": 0.7888888888888889,
+  "R@64": 0.8777777777777778,
+  "R@128": 0.9333333333333333,
+  "median_rank": 5.5
+ },
+ "n_tune_frames": 180,
+ "upper_bound_tune": 0.9333333333333333,
+ "name": "A_all: CAEVL+CNN-VLAD (all-scenes weights)"
+}

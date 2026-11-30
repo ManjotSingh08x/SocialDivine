@@ -1,0 +1,23 @@
+{
+ "id": "f1_fused_squash",
+ "aspect": "squash",
+ "scorer": {
+  "type": "fuse",
+  "parts": [
+   {
+    "type": "cls",
+    "layer": 24,
+    "centre": true,
+    "weight": 0.7
+   },
+   {
+    "type": "vlad",
+    "layer": 20,
+    "clusters": 32,
+    "weight": 0.3
+   }
+  ]
+ },
+ "reranker": null,
+ "notes": "frozen 23 Nov from sweeps/global (tune100): hit@16 0.61, median calls 11.5"
+}

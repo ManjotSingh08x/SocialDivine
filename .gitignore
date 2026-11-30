@@ -1,9 +1,17 @@
 CLAUDE.md
+
+AGENTS.md
 .claude/
 .cursor/
 .aider*
 
+refdata/
 data/
+data-reference/
+artifacts/
+data-ref2/
+# submission/
+team_kit-20261106T094243Z-1-001/
 datasets/
 reference/
 ref_region/
@@ -11,6 +19,9 @@ dev_set/
 blind_set/
 raw/
 ProblemStatement.pdf
+artifacts/
+data-ref2/
+team_kit-20261106T094243Z-1-001/
 
 *.tif
 *.tiff
@@ -95,7 +106,6 @@ tiles/
 weights/
 checkpoints/
 indexes/
-artifacts/
 engines/
 trt_cache/
 runs/
@@ -111,6 +121,7 @@ tmp/
 scratch/
 
 .venv/
+.venv-dinov3/
 venv/
 env/
 .env
@@ -136,3 +147,11 @@ Thumbs.db
 *.pem
 *.key
 credentials*.json
+
+# eo_ir_pipeline: MINIMA clone + diffusion weights (~6.4 GB), adapter cache, stage outputs
+eo_ir_pipeline/minima_assets/
+.cache_tuner/
+lwir_sat_out/
+__pycache__/
+*.pyc
+.pytest_cache/
