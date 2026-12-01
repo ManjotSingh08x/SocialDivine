@@ -36,7 +36,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 # candidate before the next one), kept for comparison only.
 FINE_SCHEDULE = "two_pass"
 FALLBACK_TOPK = 4
-FALLBACK_RESERVE_S = 7.0             # ~4 x 1.6 s XoFTR on the Orin (disk_real400 log: ~2.3 s per DISK+XoFTR pair) + margin
+FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
