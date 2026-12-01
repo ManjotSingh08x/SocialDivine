@@ -26,7 +26,9 @@ MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 
 DISK_LG_WEIGHTS = os.path.join(MODELS_DIR, "disklg", "epipolar-save.pth")
 DISK_LG_CKPT = os.path.join(MODELS_DIR, "disklg", "lg_disk_epipolar_v1_p67.pt")
 DISK_LG_MAX_KP = 2048
-DISK_LG_IMPL = "ref"                 # "ref" = kornia 0.9.2 / lightglue maths verbatim (bit-identical to Akul FreLG, 22/22 real pairs) | "fast" (1-ulp descriptor diffs: NOT identical)
+DISK_LG_IMPL = "ref"                 # "+"-joined flags, sd/disklg: ref | exact | graph (bit-identical to Akul FreLG on 22 real pairs) | fp16 | lg16 | trt | trt32 (not bit-identical)
+DISK_LG_ONNX = os.path.join(MODELS_DIR, "disklg", "disk_unet_epipolar.onnx")  # for "trt"/"trt32"; exported
+                                     # into the TensorRT cache dir at start-up when this file is missing
 DISK_LG_FP16 = False                 # fp16 U-Net (only with "fast"); not the validated maths
 MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: the run's safe threshold (tune, wrong <= 0.5 %)
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))

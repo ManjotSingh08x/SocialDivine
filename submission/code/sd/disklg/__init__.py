@@ -15,6 +15,9 @@ Implementations (settings.DISK_LG_IMPL, "+"-joined flags):
            shape): the same kernels without the per-layer launch cost. Bit-identical to ref (parity script).
   fp16     U-Net in float16 (channels-last). NOT bit-identical: checked on downstream decisions only.
   lg16     LightGlue in float16 autocast (its mp flag). NOT bit-identical.
+  trt      the U-Net as a TensorRT fp16 engine (sd/disklg/trt_unet.py). NOT bit-identical.
+  trt32    the U-Net as a TensorRT fp32 engine. NOT bit-identical (other kernels / summation order).
+  Any TensorRT failure (no tensorrt, build / load error) falls back to the PyTorch U-Net and is logged.
 """
 from __future__ import annotations
 
@@ -85,13 +88,13 @@ class _GraphedUnet:
 
 class DiskLG:
     def __init__(self, disk_weights, lg_ckpt, device="cuda", max_kp=2048, adaptive=True, filter_threshold=0.1,
-                 nms_window=5, det_thr=0.0, impl="ref", fp16=False):
+                 nms_window=5, det_thr=0.0, impl="ref", fp16=False, log=print):
         self.device = torch.device(device)
         self.max_kp, self.nms_window, self.det_thr = int(max_kp), int(nms_window), float(det_thr)
         flags = set(str(impl).split("+"))
         if fp16:
             flags.add("fp16")
-        unknown = flags - {"ref", "exact", "graph", "fp16", "lg16"}
+        unknown = flags - {"ref", "exact", "graph", "fp16", "lg16", "trt", "trt32"}
         if unknown:
             raise ValueError(f"DISK_LG_IMPL flags {unknown}")
         self.flags = flags
@@ -110,6 +113,15 @@ class DiskLG:
         if "fp16" in flags:
             self._unet16 = self.disk.unet.half().to(memory_format=torch.channels_last)
             self._unet = lambda x: self._unet16(x.half().contiguous(memory_format=torch.channels_last)).float()
+        self.trt_info = None
+        if flags & {"trt", "trt32"} and self.device.type == "cuda":
+            prec = "fp32" if "trt32" in flags else "fp16"
+            try:
+                from .trt_unet import make_trt_unet
+                self._unet, self.trt_info = make_trt_unet(self.disk.unet, disk_weights, prec, log=log)
+            except Exception as e:  # never lose the matcher to a TensorRT problem
+                log(f"DISK TensorRT {prec} unavailable ({e!r}): PyTorch U-Net")
+                self.trt_info = {"error": repr(e)}
         self._graph = _GraphedUnet(self._unet) if ("graph" in flags and self.device.type == "cuda") else None
         self._q = None
         self.timing = {"disk_s": 0.0, "lg_s": 0.0, "n": 0}
