@@ -100,6 +100,13 @@ def nll_loss(scores, m0, m1, balance=0.5):
     return balance * l_pos + (1 - balance) * l_neg, int(pos.sum())
 
 
+def _bce(p, y):
+    """Binary cross-entropy in fp32, written out: F.binary_cross_entropy refuses to run inside CUDA autocast."""
+    p = p.float().clamp(1e-6, 1 - 1e-6)
+    y = y.float()
+    return -(y * torch.log(p) + (1 - y) * torch.log1p(-p)).mean()
+
+
 def confidence_loss(scores, tokens, m_final=None):
     """BCE: token confidence at layer i should predict whether layer i's argmax match equals the final layer's."""
     if not tokens:
@@ -110,8 +117,8 @@ def confidence_loss(scores, tokens, m_final=None):
     for i, (t0, t1) in enumerate(tokens):
         cur0 = scores[i][0, :-1, :].argmax(-1).detach()
         cur1 = scores[i][0, :, :-1].argmax(0).detach()
-        out.append(F.binary_cross_entropy(t0[0].float().clamp(1e-6, 1 - 1e-6), (cur0 == fin).float()))
-        out.append(F.binary_cross_entropy(t1[0].float().clamp(1e-6, 1 - 1e-6), (cur1 == fin1).float()))
+        out.append(_bce(t0[0], cur0 == fin))
+        out.append(_bce(t1[0], cur1 == fin1))
     return torch.stack(out).mean()
 
 
@@ -229,17 +236,25 @@ def _slice_scores(s, i, mi, ni):
     return torch.cat([top, bot], 0)[None]
 
 
-def pair_losses_batched(lg, f0s, f1s, Hs, mask0s, mask1s, conf_weight=1.0):
-    """Batched stage-2 forward; per-pair NLL / confidence losses on each pair's own block. -> (sum of pair losses,
+def pair_losses_batched_ref(lg, f0s, f1s, Hs, mask0s, mask1s, conf_weight=1.0, neg_mask=None):
+    """REFERENCE (per-pair python loop, kept for equivalence tests). Batched stage-2 forward; per-pair NLL / confidence losses on each pair's own block. -> (sum of pair losses,
     list of per-pair stats). Hs: list of (3,3) torch; masks: list of bool torch image masks."""
     scores, tokens, vm0, vm1 = forward_train_batched(lg, f0s, f1s)
+    nm = [bool(x) for x in neg_mask] if neg_mask is not None else None
     total, stats = 0.0, []
     for i, (f0, f1) in enumerate(zip(f0s, f1s)):
         mi, ni = f0["keypoints"].shape[1], f1["keypoints"].shape[1]
-        g0, g1 = gt_assignment(f0["keypoints"][0], f1["keypoints"][0], Hs[i], mask0s[i], mask1s[i])
+        is_neg = nm[i] if nm is not None else False
+        if is_neg:
+            dev = f0["keypoints"].device
+            g0 = torch.full((mi,), -1, dtype=torch.long, device=dev)
+            g1 = torch.full((ni,), -1, dtype=torch.long, device=dev)
+        else:
+            g0, g1 = gt_assignment(f0["keypoints"][0], f1["keypoints"][0], Hs[i], mask0s[i], mask1s[i])
         sc = [_slice_scores(s, i, mi, ni) for s in scores]
         tk = [(t0[i:i + 1, :mi], t1[i:i + 1, :ni]) for t0, t1 in tokens]
-        per = [nll_loss(x, g0, g1)[0] for x in sc]
+        bal = 0.0 if is_neg else 0.5
+        per = [nll_loss(x, g0, g1, balance=bal)[0] for x in sc]
         l_nll = torch.stack(per).mean()
         l_conf = confidence_loss(sc, tk) if conf_weight > 0 else l_nll.new_zeros(())
         total = total + l_nll + conf_weight * l_conf
@@ -251,9 +266,139 @@ def pair_losses_batched(lg, f0s, f1s, Hs, mask0s, mask1s, conf_weight=1.0):
                 ar = torch.arange(len(b0), device=p.device)
                 ok = (b1[b0] == ar) & (p[ar, b0] > 0.1)
                 pred[ok] = b0[ok]
+        n_pred = int((pred >= 0).sum())
         stats.append(dict(nll=float(l_nll.detach()), nll_last=float(per[-1].detach()), conf=float(l_conf.detach()),
-                          n_gt=int((g0 >= 0).sum()), n_pred=int((pred >= 0).sum()),
-                          correct=int(((pred >= 0) & (pred == g0)).sum())))
+                          n_gt=int((g0 >= 0).sum()), n_pred=n_pred,
+                          correct=int(((pred >= 0) & (pred == g0)).sum()),
+                          neg_pred=n_pred if is_neg else 0))
+    return total, stats
+
+
+# ---- fully batched losses (equivalent to pair_losses_batched_ref) -------------------------------------------------
+
+def _warp_b(H, pts):
+    """H (B,3,3), pts (B,P,2) -> (B,P,2); as warp()."""
+    p = torch.cat([pts, torch.ones_like(pts[..., :1])], -1) @ H.transpose(1, 2).to(pts.dtype)
+    z = p[..., 2:3]
+    z = torch.where(z.abs() < 1e-8, torch.full_like(z, 1e-8), z)
+    return p[..., :2] / z
+
+
+def _on_valid_b(pts, masks):
+    """pts (B,P,2), masks (B,Hm,Wm) bool padded with False -> (B,P) bool; as _on_valid (rounding + bounds)."""
+    hm, wm = masks.shape[1:]
+    xy = pts.round().long()
+    x, y = xy[..., 0], xy[..., 1]
+    ok = (x >= 0) & (x < wm) & (y >= 0) & (y < hm)
+    idx = y.clamp(0, hm - 1) * wm + x.clamp(0, wm - 1)
+    return ok & masks.flatten(1).gather(1, idx)
+
+
+def _pad_masks(ms):
+    hm, wm = max(m.shape[0] for m in ms), max(m.shape[1] for m in ms)
+    return torch.stack([F.pad(m, (0, wm - m.shape[1], 0, hm - m.shape[0]), value=False) for m in ms])
+
+
+def gt_assignment_batched(kp0, kp1, v0, v1, H01, mask0, mask1, th_pos=TH_POS, th_neg=TH_NEG, neg_mask=None):
+    """Batched gt_assignment. kp0 (B,M,2), kp1 (B,N,2) padded; v0 (B,M), v1 (B,N) validity; H01 (B,3,3); masks (B,Hm,Wm)
+    bool padded with False; neg_mask optional (B,) bool forcing all valid keypoints to unmatched (-1). -> m0 (B,M),
+    m1 (B,N): as gt_assignment on valid entries, -2 on padded ones."""
+    B, M, _ = kp0.shape
+    N = kp1.shape[1]
+    p01 = _warp_b(H01, kp0)
+    p10 = _warp_b(torch.linalg.inv(H01), kp1)
+    d = torch.maximum(torch.cdist(p01, kp1), torch.cdist(kp0, p10))
+    d = d.masked_fill(~(v0[:, :, None] & v1[:, None, :]), float("inf"))     # empty sets -> inf -> unmatched (-1)
+    dmin0, nn0 = d.min(2)
+    dmin1, nn1 = d.min(1)
+    ar0 = torch.arange(M, device=kp0.device).expand(B, M)
+    pos = (nn1.gather(1, nn0) == ar0) & (dmin0 <= th_pos) & v0
+    neg0 = (dmin0 > th_neg) | ~_on_valid_b(p01, mask1)
+    m0 = torch.where(pos, nn0, torch.where(neg0, -1, -2))
+    # slot N-1 / M-1 is always a padded sink, so non-positive rows dump their (ignored) write there
+    m1 = torch.full((B, N), -2, dtype=torch.long, device=kp0.device)
+    m1.scatter_(1, torch.where(pos, nn0, N - 1), torch.where(pos, ar0, -2))
+    neg1 = ((dmin1 > th_neg) | ~_on_valid_b(p10, mask0)) & (m1 < 0)
+    m1 = torch.where(neg1, -1, m1)
+    m0, m1 = torch.where(v0, m0, -2), torch.where(v1, m1, -2)
+    if neg_mask is not None:
+        nm = torch.as_tensor(neg_mask, dtype=torch.bool, device=kp0.device)
+        m0 = torch.where(nm[:, None], torch.where(v0, -1, -2), m0)
+        m1 = torch.where(nm[:, None], torch.where(v1, -1, -2), m1)
+    return m0, m1
+
+
+def _bce_b(p, y, valid):
+    """Per-pair mean BCE over valid tokens: p, y, valid (B,T) -> (B,)."""
+    p = p.float().clamp(1e-6, 1 - 1e-6)
+    y = y.float()
+    l = -(y * torch.log(p) + (1 - y) * torch.log1p(-p))
+    return torch.where(valid, l, torch.zeros_like(l)).sum(1) / valid.sum(1).clamp(min=1)
+
+
+def pair_losses_batched(lg, f0s, f1s, Hs, mask0s, mask1s, conf_weight=1.0, neg_mask=None):
+    """Fully batched stage-2 loss, equal to pair_losses_batched_ref (per-pair NLL averaged over layers + conf_weight *
+    confidence loss, summed over pairs) but with no per-pair python loop and a single device->host transfer.
+    -> (sum of pair losses, list of per-pair stats)."""
+    scores, tokens, v0, v1 = forward_train_batched(lg, f0s, f1s)
+    B, M = v0.shape
+    N = v1.shape[1]
+    kp0, kp1 = _pad_feats(f0s, "keypoints", M), _pad_feats(f1s, "keypoints", N)
+    nm = torch.as_tensor(neg_mask, dtype=torch.bool, device=kp0.device) if neg_mask is not None else None
+    with torch.no_grad():
+        g0, g1 = gt_assignment_batched(kp0, kp1, v0, v1, torch.stack(Hs), _pad_masks(mask0s), _pad_masks(mask1s),
+                                       neg_mask=nm)
+        pos = g0 >= 0
+        n0, n1 = g0 == -1, g1 == -1
+        npos, nneg = pos.sum(1), n0.sum(1) + n1.sum(1)
+        gi = g0.clamp(min=0)[..., None]
+        # per-pair-block masks for argmax: valid columns (+ dustbin), valid rows (+ dustbin)
+        cmask = torch.cat([v1, torch.ones_like(v1[:, :1])], 1)[:, None, :]       # (B,1,N+1)
+        rmask = torch.cat([v0, torch.ones_like(v0[:, :1])], 1)[:, :, None]       # (B,M+1,1)
+        ninf = float("-inf")
+
+        def argmaxes(s):
+            return (s[:, :-1, :].masked_fill(~cmask, ninf).argmax(2), s[:, :, :-1].masked_fill(~rmask, ninf).argmax(1))
+        fin0, fin1 = argmaxes(scores[-1].detach().float())
+    per = []
+    for s in scores:
+        s = s.float()
+        lp = s[:, :-1, :-1].gather(2, gi)[..., 0]
+        sum_pos = torch.where(pos, lp, torch.zeros_like(lp)).sum(1)
+        sum_neg = (torch.where(n0, s[:, :-1, -1], torch.zeros_like(lp)).sum(1)
+                   + torch.where(n1, s[:, -1, :-1], torch.zeros_like(s[:, -1, :-1])).sum(1))
+        l_pos = torch.where(npos > 0, -sum_pos / npos.clamp(min=1), torch.zeros_like(sum_pos))
+        l_neg = torch.where(nneg > 0, -sum_neg / nneg.clamp(min=1), torch.zeros_like(sum_neg))
+        if nm is not None:
+            per.append(torch.where(nm, l_neg, 0.5 * l_pos + 0.5 * l_neg))
+        else:
+            per.append(0.5 * l_pos + 0.5 * l_neg)
+    per = torch.stack(per)                        # (L,B)
+    l_nll = per.mean(0)
+    if conf_weight > 0 and tokens:
+        cs = []
+        with torch.no_grad():
+            cur = [argmaxes(s.detach().float()) for s in scores[:-1]]
+        for (t0, t1), (c0, c1) in zip(tokens, cur):
+            cs.append(_bce_b(t0, c0 == fin0, v0))
+            cs.append(_bce_b(t1, c1 == fin1, v1))
+        l_conf = torch.stack(cs).mean(0)
+    else:
+        l_conf = torch.zeros_like(l_nll)
+    total = (l_nll + conf_weight * l_conf).sum()
+    with torch.no_grad():
+        p = scores[-1].detach().float()[:, :-1, :-1].exp()
+        p = torch.where(v0[:, :, None] & v1[:, None, :], p, torch.zeros_like(p))
+        b0, b1 = p.argmax(2), p.argmax(1)
+        ar = torch.arange(M, device=p.device).expand(B, M)
+        ok = (b1.gather(1, b0) == ar) & (p.gather(2, b0[..., None])[..., 0] > 0.1) & v0
+        pred = torch.where(ok, b0, -1)
+        n_pred = (pred >= 0).sum(1)
+        neg_pred = torch.where(nm, n_pred, torch.zeros_like(n_pred)) if nm is not None else torch.zeros_like(n_pred)
+        st = torch.stack([l_nll.detach(), per[-1].detach(), l_conf.detach(), pos.sum(1).float(), n_pred.float(),
+                          ((pred >= 0) & (pred == g0)).sum(1).float(), neg_pred.float()], 1).cpu().tolist()      # the only host sync
+    stats = [dict(nll=r[0], nll_last=r[1], conf=r[2], n_gt=int(r[3]), n_pred=int(r[4]), correct=int(r[5]),
+                  neg_pred=int(r[6])) for r in st]
     return total, stats
 
 

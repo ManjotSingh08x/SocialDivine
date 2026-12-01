@@ -48,14 +48,16 @@ def pair_loss_dense(net, d0, d1, t0, t1, mask0, mask1, H01, tau=0.05, eps=4.0, m
     kp0, kp1 = net.detect(det0)[0][0], net.detect(det1)[0][0]
     kp0 = kp0[_on_valid(kp0, mask0)]
     kp1 = kp1[_on_valid(kp1, mask1)]
-    parts = [_direction(net, d0, d1, kp0, kp1, H01, mask1, tau, eps, max_pos, gen),
-             _direction(net, d1, d0, kp1, kp0, torch.linalg.inv(H01), mask0, tau, eps, max_pos, gen)]
-    parts = [p for p in parts if p is not None]
+    q2c = _direction(net, d0, d1, kp0, kp1, H01, mask1, tau, eps, max_pos, gen)
+    c2q = _direction(net, d1, d0, kp1, kp0, torch.linalg.inv(H01), mask0, tau, eps, max_pos, gen)
+    parts = [p for p in (q2c, c2q) if p is not None]
     if not parts:
         return None, {}
     loss = torch.stack([p[0] for p in parts]).mean()
-    stats = {"desc": float(loss.detach()), "top1_q2c": float(parts[0][1]), "n_pos": sum(p[2] for p in parts),
-             "n_kp0": int(len(kp0)), "n_kp1": int(len(kp1))}
+    stats = {"desc": float(loss.detach()), "n_pos": sum(p[2] for p in parts), "n_kp0": int(len(kp0)),
+             "n_kp1": int(len(kp1))}
+    if q2c is not None:                        # the selection metric is query -> crop only (never mislabelled)
+        stats["top1_q2c"] = float(q2c[1])
     if t0 is not None and det_weight > 0:                        # full mode: keep the detector where it was
         ld = (F.mse_loss(d0["det"].float(), t0["det"].float()) + F.mse_loss(d1["det"].float(), t1["det"].float())) / 2
         loss = loss + det_weight * ld
@@ -73,14 +75,17 @@ def pair_loss(net, x0, x1, mask0, mask1, H01, tau=0.05, eps=4.0, max_pos=768, de
 
 # ---- batching ------------------------------------------------------------------------------------------------------
 
-def pad_batch(xs, multiple=32):
-    """xs: list of (C,h,w) tensors -> ((B,C,H,W) replicate-padded to a common size rounded up to `multiple`,
-    [(h, w)] original sizes). Replicate padding (not zeros) keeps the border statistics close to the single-image
-    path; features within the network's receptive field of the padded right / bottom edge still differ slightly."""
+def pad_batch(xs, multiple=32, pad_mode="replicate"):
+    """xs: list of (C,h,w) tensors -> ((B,C,H,W) padded to a common size rounded up to `multiple`,
+    [(h, w)] original sizes). Default replicate padding keeps the border statistics close to the single-image
+    path; `pad_mode="constant"` zero-pads right / bottom edges to match DISK's single-image `_pad16`."""
     H = max(x.shape[-2] for x in xs)
     W = max(x.shape[-1] for x in xs)
     H, W = -(-H // multiple) * multiple, -(-W // multiple) * multiple
-    out = [F.pad(x[None], (0, W - x.shape[-1], 0, H - x.shape[-2]), mode="replicate")[0] for x in xs]
+    if pad_mode == "constant":
+        out = [F.pad(x[None], (0, W - x.shape[-1], 0, H - x.shape[-2]), mode="constant", value=0.0)[0] for x in xs]
+    else:
+        out = [F.pad(x[None], (0, W - x.shape[-1], 0, H - x.shape[-2]), mode=pad_mode)[0] for x in xs]
     return torch.stack(out), [tuple(x.shape[-2:]) for x in xs]
 
 

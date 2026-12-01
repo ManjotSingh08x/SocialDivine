@@ -19,7 +19,149 @@ This folder is self-contained:
 - [FIXES.md](FIXES.md): the problem explained from scratch, the theory and literature, the results with exact numbers, the baseline and proposed configurations, and the next experiments.
 - [DISCUSSION.md](DISCUSSION.md): the decision log of how we got here.
 
-> For agents and teammates picking this up: read *Status*, then *Connecting*, then *The plan*. Every step has a command, and every result has a file. Nothing here needs the H100 or kratos.
+> For agents and teammates picking this up: read *Current workload* first (what is running right now), then *Status*, then *Connecting*, then *The plan*. Every step has a command, and every result has a file.
+
+---
+
+## Current workload (handoff, updated 2026-12-01 02:55 IST)
+
+**Phase:** FIXES §9.2 (fine-tuning DISK MINIMA-style; code in `../fine_retrieval_exp/`) plus §9.1 (sweeps that need no training). The plan is at `~/.claude/plans/eager-leaping-wombat.md`, summarised in FIXES.md §9.
+
+**Reporting rule (from the user):** report every trained result as a **delta against pretrained zero-shot DISK + official LightGlue** (`F_disk`), never as a standalone number.
+
+### Results so far
+
+| what | result |
+|---|---|
+| Base DISK-LG, 9.1 sweep (kratos, frozen on tune, test run once) | setting s1 (1,024 keypoints, ×1.0), margin m0.30, thr 12: **5.41 points on test, 0 wrong**. **vs production:** +2.75 [2.27, 3.23]. **vs the ablation's DISK ×1.5 (5.45):** −0.05 [−0.35, +0.26], i.e. a tie. Refinement and fallback were *off* by the tune rules. Files: `gdrive:socialdivine/fre/results/`, `fre/frozen_kratos/`. |
+| Stage 1, DISK descriptor adapter (synthetic thermal, InfoNCE), stopped at about 71 % | **Δ nnprec6 vs zero-shot DISK, 180 tune true tiles:** +0.006 at 5 %, −0.010 at 33 %, −0.014 at 66 %; Δ rep6 = 0. Synthetic val top-1 rose from 0.26 to 0.49, which points to a **sim-to-real gap**: gate 1a (≥ +0.05) is failing. Checkpoints: `gdrive:socialdivine/fre/live/desc_disk_adapter/ckpt_p33.pt`, `ckpt_p60.pt`, `ckpt_p67.pt`, `last.pt`. |
+| Pair bank | 120 shards × 1,000 pairs (about 53 GB) at `gdrive:socialdivine/fre/bank`. Copies also live on kratos (`~/social/fre_drive/fre/bank`) and on the pragyan H100 (`~/flame/fre_drive/fre/bank`). |
+
+### Running now: three LightGlue retrains on Colab
+
+All three run in parallel. Their question: does retraining LightGlue (on our descriptor, or on official DISK) beat `F_disk`? Gate 1b is `inl_gt12` above `F_disk`.
+
+| job (run name) | descriptor | samples | Colab VM endpoint | done marker |
+|---|---|---|---|---|
+| `lg_disk_pilot_p67` | stage-1 `ckpt_p67.pt` | 300k | A100, session `fre-colab-pilot`, endpoint `gpu-a100-s-ass1c0-2mgawtjoefn7s` | `fre/runs/PILOT_DONE_lg_disk_pilot_p67` |
+| `lg_disk_official` (stage 2b, the MINIMA control) | official DISK | 800k | G4 (RTX PRO 6000, 96 GB), session `fre-colab-2b`, endpoint `gpu-g4-s-usw4a0-1xaogyp2chiuc` | `fre/runs/PILOT_DONE_lg_disk_official` |
+| `lg_disk_pilot_p33` | stage-1 `ckpt_p33.pt` | 300k | A100, session `fre-colab-p33`, endpoint `gpu-a100-s-ass1c0-15tazwsrkd9xj` | `fre/runs/PILOT_DONE_lg_disk_pilot_p33` |
+
+**State at 02:55 IST, 2026-12-01.** All three run the fast code (GPU jitter, fused attention, batched loss), each under a live self-stop watcher:
+
+| run | progress | speed | 33% milestone (IST) | training ends (IST) |
+|---|---|---|---|---|
+| p67 | 81k/300k | 17–22 pairs/s, GPU 83–87% (was 11 pairs/s at 35%) | about 03:10 | about 06:30 |
+| official DISK | 122k/800k | 32–58 pairs/s (was 13.7) | about 03:50 | about 07:00–08:15 |
+| p33 | restarted at 45k (21:18 UTC) | expect about p67's | about 03:45 | about 07:00–07:30 |
+
+**First milestone (p67 @ 33%, true-tile funnel, 175 tune frames, paired against `F_disk`, mean delta with bootstrap 95% CI):**
+- `inl_gt12`: +145 [+124, +167]; better on 146 frames, worse on 2. Median goes from 215 to 361. **Gate 1b passes.**
+- `match_gt12`: +220.
+- `nnprec6`: −0.014. The descriptor is still worse than zero-shot DISK.
+- `rep6`: 0.
+
+**Its points (`protocol`) evaluation CRASHED:** `FileNotFoundError` on `os.replace` in `ablate.write_npz`, writing `results/tune/MS_…` caches on the rclone Drive mount. To fix, re-run `milestone_eval.py --kind lg --ckpt <live/lg_disk_pilot_p67/ckpt_p33.pt> --pct 33 --extractor <desc ckpt_p67.pt>` with `results/` on local disk (kratos, or a VM with a local results dir, synced afterwards). Later milestones may hit the same crash.
+
+**Caveat:** more true-tile inliers could also mean more inliers on wrong tiles. Only the points evaluation answers that.
+
+Session names are known only to the **laptop's** `colab` CLI; on kratos these sessions show as `[?] <endpoint>`.
+
+**Live training log** (written line by line, because the VM's run folder is linked to Drive): `gdrive:socialdivine/fre/runs/<run>/log.jsonl`. `fre/live/<run>/` only updates at each 5% checkpoint.
+
+**What each VM does** (`colab/colab_pilot.sh`, launched from the kernel by `colab/selfstop_install.sh`):
+1. bootstrap;
+2. copy the bank from Drive to local disk;
+3. `train.py lg … --crop 512`.
+
+**Checkpoints and evaluation:**
+- Every 5 %, `last.pt` (overwritten) and the log go to `gdrive:socialdivine/fre/live/<run>/`.
+- At 33 / 67 / 100 %, milestone checkpoints are evaluated on the 180 tune frames against `F_disk`, with results in `gdrive:socialdivine/fre/results/milestones/MS_<run>_p<pct>.json` (mirrored to `fre/results_pilot/milestones`). Report them as deltas against `F_disk`; `analyze_milestones.py` writes `REPORT.md`.
+
+**Self-stop:** the self-stop watcher in the kernel ends the VM on the done marker, after 30 min idle, or at the 24 h cap.
+
+**Logs:** `gdrive:socialdivine/logs/colab/<run>/pilot*.log` and `logs/selfstop_<host>.log`.
+
+### What keeps it alive (laptop can be off)
+
+- **SSH drops:** jobs are launched from the Colab kernel, not over SSH, so a dropped SSH connection cannot kill them.
+- **Checkpoints:** every 5 % on Drive. A relaunch on any machine resumes from there. `train.py claim_run` is an owner lock in `live/<run>/OWNER`, so two machines never train the same run; a silent owner counts as stale after `FRE_OWNER_STALE_MIN` (45 min for pilots).
+- **Keeper on kratos** (`colab/pilot_keeper.sh` via `colab/kratos_keeper.sh`, tmux session `pilot_keeper` on kratos). Every 10 min, for each job that is not done and whose VM endpoint is gone from `colab sessions`, it runs `colab/pilot_launch.sh` with a new session name `<session>-r<k>`. That launch:
+  - takes the next GPU (H100 > A100 > G4), retrying for up to 12 h;
+  - mounts Drive with rclone;
+  - launches from the kernel with self-stop.
+
+  At most 5 relaunches per job.
+
+  **Keeper state on kratos:** in `~/.cache/socialdivine_colab_pack/`: `endpoint_<run>`, `relaunches_<run>`, `pilot_<run>.log`, `pilot_keeper.log`.
+
+  **Colab CLI on kratos:** at `~/colabcli` (`~/.local/bin/colab`). Its OAuth token is in a file keyring (`~/.config/python_keyring/keyringrc.cfg`). If the token expires, the user logs in again with `ssh -t kratos '~/.local/bin/colab sessions'`.
+
+### How to check / take over
+
+```bash
+ssh kratos 'tail -20 ~/.cache/socialdivine_colab_pack/pilot_keeper.log; ~/.local/bin/colab sessions'
+rclone cat gdrive:socialdivine/fre/live/<run>/log.jsonl --tail 3000 | tail -3     # seen / samples, loss, s_per_step
+rclone lsf gdrive:socialdivine/fre/runs/ | grep DONE                               # finished jobs
+rclone copy gdrive:socialdivine/fre/results_pilot/milestones /tmp/ms && cat /tmp/ms/REPORT.md
+```
+
+**To move a job elsewhere** (kratos GPU, pragyan H100 at `chayan@192.168.184.71`, using `~/flame/fre_h100_*.sh`):
+1. Stop the keeper.
+2. Stop the Colab VM.
+3. Run the same `train.py lg` command with `FRE_SYNC_CMD` set. It resumes from the Drive checkpoint once the old owner's lock goes stale, or at once if the lock is `released`.
+
+### After the pilots finish
+
+1. Compare each pilot's milestone deltas against `F_disk`; `analyze_milestones.py` writes `REPORT.md`.
+2. Arms that pass gate 1b go through the same 9.1 sweep as base DISK (FIXES §9.1; `../fine_retrieval_exp/sweep.py` steps settings → margins → choose → refs → extras → test), then test once with paired bootstrap against the base DISK result above.
+3. If gate 1a stays failed, the next lever is the training **data**, not more steps: a thermal translator, `--p-visible`, or `--mode full`. See FIXES §9.2 caveats.
+4. Write results into `../fine_retrieval_exp/RESULTS.md` and FIXES.md. Never run git writes; hand the user the commands.
+
+### Speed fix for LightGlue training (2026-12-01)
+
+The first pilot ran at about 11 pairs/s with only about 35% GPU use on an A100. A profile on kratos found two causes:
+- The query jitter ran on the CPU, despite its docstring.
+- `flash=False` built explicit keypoint×keypoint attention matrices, so the backward pass took about 2× the forward.
+
+**What changed:**
+- `train.py gpu_query` now does the jitter and the fill on the GPU.
+- Training runs with `flash=True`, i.e. fused SDPA with the padding masks. `--no-flash` restores the old path.
+
+**Measured on kratos (batch 4):**
+- 6.5 → 8.5 pairs/s;
+- peak memory 12.9 → 8.7 GB;
+- the loss agrees to 0.08%;
+- gradient cosine 0.990 (the fused attention runs in fp16).
+
+**Third fix, the main one: batched loss** (`fre/lgtrain.py`; the old per-pair version is kept as `pair_losses_batched_ref`):
+- `gt_assignment_batched` plus NLL/confidence loss on the padded tensors, with one host sync per step.
+- Checked on kratos: 26 tests pass; on real pairs the loss difference is 0 and the gradient cosine is 0.99997.
+- On Colab the A100s went from 11 to 17–22 pairs/s, and the G4 from 13.7 to 32–58.
+
+**Remaining hotspot:** per-image detect/describe in `feats.extract_batch` (about 40% of a kratos step, with many GPU syncs).
+
+**How it was rolled out:**
+- The official-DISK (G4) and p33 VMs got the new files copied in before `train.py` started.
+- p67 is restarted on its own VM after a checkpoint by `colab/restart_at_ckpt.sh`. That script copies the pilot script to Drive and re-arms the self-stop from the kernel (`FORCE_RESTART`). `colab_pilot.sh` then skips bootstrap via `PILOT_FAST`, because the repo already exists at the same commit and the bank is local.
+
+### Gotchas (learned the hard way)
+
+- **"Already-active SSH session (HTTP 429)":** when the client that held a VM's SSH master connection dies, Colab keeps counting the connection as open for hours. This happened when the Claude session restarted. The VM and its job are unaffected. Inspect through Drive (`logs/colab/<run>/`, `fre/live/<run>/log.jsonl`), and use the `colab` CLI's kernel commands (`restart-kernel`, and `exec` through `selfstop_install.sh`), which don't need SSH.
+- **Never rewrite a running script in place** (bash reads it incrementally; it executed garbage once). Write `x.new` and `mv`, or use a new name. Pilot scripts on Drive are versioned: `code/colab_pilot_<run>_<timestamp>.sh`.
+- **`selfstop_install.sh` now confirms the launch from the cell's own output** ("blocking watcher started" in `~/.cache/socialdivine_colab_pack/selfstop_exec_<session>.log`). Before this fix, a stale `colab status` BUSY once made it detach before the cell ran: the kernel restarted with no watcher and the restart never happened. Always verify on Drive (`logs/selfstop_<host>.log` must show a new "launched … armed" pair).
+- **To restart a job on its own VM** (code change; at most a few minutes lost): upload the code overlay to Drive (`gdrive:socialdivine/code/overlay.tar`, rclone, same HEAD), then run `AFTER=<last ckpt seen> colab/restart_at_ckpt.sh <session> <run> <ckpt|official> <samples>` on the laptop. It waits for the next checkpoint and for any running milestone evaluation, then restarts through the kernel. `colab_pilot.sh PILOT_FAST` skips bootstrap.
+- **No compute on the user's laptop** (tests, smoke runs, benchmarks): run them on kratos (`~/social/SocialDivine/.venv`, rsync code from the laptop first).
+- **The self-stop's kill list** (`selfstop.py PATTERNS`) must include the pilot driver (`colab_pilot`). Otherwise a relaunch kills only `train.py`, the old driver then writes its DONE marker, and the watcher stops the VM.
+
+- **Long jobs must start from the kernel** (`selfstop_install.sh … "<cmd>"`). A process started over `colab ssh` dies when the connection closes.
+- **One SSH connection per Colab VM.** Use the per-session config (`-F ~/.cache/socialdivine_colab_pack/ssh_config_<session>`), or the `Host colab-*` block in the laptop's `~/.ssh/config`.
+- **Never `ssh` or `colab ssh` to a session name that does not exist:** it silently creates a new billable VM.
+- **Never `pkill -f <pattern>`** when the pattern is in your own command line; kill by PID.
+- **`colab status` BUSY/IDLE** is only the local CLI's record. Liveness is the endpoint in `colab sessions`, plus the Drive logs.
+- **rclone uploads a file only when it is closed.** Write logs locally and sync them.
+- **Each pilot needs its own** done marker, log folder and script copy (`code/colab_pilot_<run>.sh`). Never rewrite a script that bash is running.
+- **The pragyan H100 server is shared:** touch only our own processes, and keep ≥ 80 GB of disk free.
 
 ---
 

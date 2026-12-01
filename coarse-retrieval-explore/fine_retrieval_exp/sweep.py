@@ -98,6 +98,15 @@ def pool(cmds, workers=None):
         return list(ex.map(one, cmds))
 
 
+def pool_strict(cmds, workers=None, what="jobs"):
+    """pool(), but a failed job stops the step (so it is not marked done with partial results)."""
+    codes = pool(cmds, workers)
+    bad = [c for c, r in zip(cmds, codes) if r != 0]
+    if bad:
+        raise SystemExit(f"{what}: {len(bad)} job(s) failed, e.g. {' '.join(bad[0])}; step not marked done (rerun)")
+    return codes
+
+
 def run_cmd(arm, margin, setting, split="tune"):
     return [PY, "exp.py", "run", "--split", split, "--arms", arm, "--margins", margin, "--settings", str(setting)]
 
@@ -214,10 +223,10 @@ def step_extras(arm):
             pick = k
     # refinement
     rp = [PY, "refine.py", "run", "--split", "tune", "--arm", arm, "--margin", m, "--setting", str(s), "--thr", str(thr)]
-    pool([rp], 1)
+    pool_strict([rp], 1, "refine (tune)")
     import refine
     _, rs = refine.score("tune", arm, m, s, thr, log=log)
-    use_refine = rs["delta"] >= 0.10 and rs["wrong_refined"] <= max(rs["wrong_base"], GUARD_WRONG)
+    use_refine = bool(rs["delta"] >= 0.10 and rs["wrong_refined"] <= max(rs["wrong_base"], GUARD_WRONG))
     # fallback chain
     use_fb, fs = False, None
     if arm != FALLBACK_ARM:
@@ -225,7 +234,7 @@ def step_extras(arm):
         fb = fz["variants"]["best"]
         import fallback
         _, fs = fallback.chain("tune", (arm, m, s, thr), (FALLBACK_ARM, m, int(fb["setting"]), int(fb["thr"])), log)
-        use_fb = fs["delta"] >= 0.10 and fs["wrong_chain"] <= GUARD_WRONG
+        use_fb = bool(fs["delta"] >= 0.10 and fs["wrong_chain"] <= GUARD_WRONG)
     fb_delta = "" if fs is None else f" ({fs['delta']:+.3f})"
     log(f"{arm} step 5: scale gate {pick} ({base:.3f} -> {sg[pick]['points']:.3f}); refinement "
         f"{'on' if use_refine else 'off'} ({rs['delta']:+.3f}); fallback {'on' if use_fb else 'off'}{fb_delta}")
@@ -254,13 +263,17 @@ def step_test(arm):
     st = state(arm)
     m, v = st["margin"], st["margin_variant"]
     s, thr = int(v["setting"]), int(v["thr"])
+    use_refine = (st.get("refine") or {}).get("use") is True
+    use_fb = (st.get("fallback") or {}).get("use") is True
     jobs = []
-    for a in [arm] + ([FALLBACK_ARM] if st.get("fallback", {}).get("use") else []):
+    for a in [arm] + ([FALLBACK_ARM] if use_fb else []):
         if not os.path.exists(os.path.join(A.OUT, f"test_{a}_{m}.csv")):
             jobs.append([PY, "exp.py", "test", "--arm", a, "--margin", m])
-    pool(jobs)
+    pool_strict(jobs, what="test")
     out = {}
     f = os.path.join(A.OUT, f"test_{arm}_{m}_frames.csv")
+    if not os.path.exists(f):
+        raise SystemExit(f"{f} missing after the test run; step not marked done")
     if os.path.exists(f):
         var = "best" if (st["margin_variant"]["setting"], st["margin_variant"]["thr"]) == tuple(
             A.load_frozen(arm, m)[0]["variants"]["best"][k] for k in ("setting", "thr")) else "safe"
@@ -268,17 +281,24 @@ def step_test(arm):
         out["vs_production_tuned"] = paired(f, f, var, "production_tuned")
         if os.path.exists(ABL_DISK_X15):
             out["vs_disk_x15"] = paired(f, ABL_DISK_X15, var, "best")
+        if arm != "F_disk":
+            fst = state("F_disk")
+            f_margin = fst.get("margin") or "m0.30"
+            f_var = (fst.get("test") or {}).get("variant") or "best"
+            base_csv = os.path.join(A.OUT, f"test_F_disk_{f_margin}_frames.csv")
+            if os.path.exists(base_csv):
+                out["vs_f_disk"] = paired(f, base_csv, var, f_var)
         out["variant"] = var
     pick = st.get("scale_gate", {}).get("pick", "prod")
     if pick != "prod":                       # chosen on tune; scored on the same test caches, offline
         out["scale_gate_test"] = {"gate": pick, "prod": guards(arm, m, s, thr, None, "test"),
                                   "chosen": guards(arm, m, s, thr, SCALE_GATES[pick], "test")}
-    if st.get("refine", {}).get("use"):
-        pool([[PY, "refine.py", "run", "--split", "test", "--arm", arm, "--margin", m, "--setting", str(s), "--thr",
-               str(thr), "--allow-test"]], 1)
+    if use_refine:
+        pool_strict([[PY, "refine.py", "run", "--split", "test", "--arm", arm, "--margin", m, "--setting", str(s),
+                      "--thr", str(thr), "--allow-test"]], 1, "refine (test)")
         import refine
         out["refine_test"] = refine.score("test", arm, m, s, thr, log=log)[1]
-    if st.get("fallback", {}).get("use"):
+    if use_fb:
         fz, _ = A.load_frozen(FALLBACK_ARM, m)
         fb = fz["variants"]["best"]
         import fallback

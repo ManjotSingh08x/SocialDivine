@@ -1,7 +1,8 @@
 """In-VM auto-stop: a daemon thread inside the Colab kernel that ends its own runtime (google.colab.runtime.unassign)
 when the work is finished or has stopped, so no session keeps billing, even with the laptop switched off.
 
-Installed by colab/selfstop_install.sh (laptop):  colab exec -s <session> -f <this file with SELFSTOP_* filled in>.
+Installed by colab/selfstop_install.sh (laptop):  colab exec -s <session> -f <this file with SELFSTOP_* filled in>,
+run as a cell that does not return (keeps the kernel busy = keeps the runtime alive), client detached afterwards.
 Tested on throwaway CLI sessions: unassign() from the kernel, also from a background thread after the starting cell
 returned, terminates the session.
 
@@ -16,17 +17,19 @@ Log: MyDrive/socialdivine/logs/selfstop_<hostname>.log (written before the flush
 import os
 import socket
 import subprocess
-import threading
 import time
 
 MARKER = "SELFSTOP_MARKER"            # replaced by selfstop_install.sh
 IDLE_MIN = float("SELFSTOP_IDLE_MIN")
+LAUNCH = "SELFSTOP_LAUNCH"            # shell command started from the kernel before watching ("" = none)
 MAX_HOURS = float("SELFSTOP_MAX_HOURS")
 POLL_S = 60
 GRACE_S = 180
 DRIVE = "/content/drive/MyDrive/socialdivine"
 PATTERNS = ("run_colab.sh", "train.py", "exp.py", "sweep.py", "refine.py", "fallback.py", "bootstrap.sh",
-            "resume.sh", "after_boot.sh", "run_cpu.sh", "run_gpu.sh", "gates.py")
+            "resume.sh", "after_boot.sh", "run_cpu.sh", "run_gpu.sh", "gates.py",
+            "colab_pilot", "milestone_eval.py", "analyze_milestones.py")   # pilots: the driver too, or it would
+            # see training end, mark itself done and let the watcher stop the VM
 
 
 def _log(msg):
@@ -100,8 +103,52 @@ def _watch():
         time.sleep(POLL_S)
 
 
-if not any(t.name == "selfstop" for t in threading.enumerate()):
-    threading.Thread(target=_watch, daemon=True, name="selfstop").start()
-    print("selfstop thread started", flush=True)
-else:
-    print("selfstop thread already running", flush=True)
+def _kill_pipeline():
+    """Stop half-dead pipeline processes (e.g. ones started over an ssh connection that has since closed)."""
+    import signal
+    me = os.getpid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="ignore")
+        except OSError:
+            continue
+        if any(p in cmd for p in PATTERNS) and "colab_kernel_launcher" not in cmd:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def _launch():
+    """Start the pipeline as a detached child of the kernel. Processes started over ssh are killed when that ssh
+    connection closes (seen twice), so the pipeline must not depend on one."""
+    if not LAUNCH:
+        return
+    _kill_pipeline()
+    time.sleep(5)
+    for lock in ("/tmp/fre_cpu.lock", "/tmp/fre_gpu.lock"):
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+    import glob
+    for lock in glob.glob("/tmp/socialdivine_resume_*.lock"):
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+    log = open("/content/launch.log", "a")
+    subprocess.Popen(["bash", "-c", LAUNCH], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                     start_new_session=True, cwd="/content")
+    _log(f"launched from the kernel: {LAUNCH}")
+
+
+# Blocking: the cell never returns while work is pending. Colab keeps a runtime alive under background execution
+# only while its kernel is executing; an idle kernel (work in detached processes, a daemon thread) was reclaimed
+# about when the laptop went away. The laptop client detaches after the cell starts (selfstop_install.sh); the
+# kernel keeps executing (tested: status BUSY, heartbeat fresh with the client killed).
+print("selfstop: blocking watcher started", flush=True)
+_launch()
+_watch()

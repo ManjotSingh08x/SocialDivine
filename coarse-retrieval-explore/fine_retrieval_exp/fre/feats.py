@@ -20,6 +20,7 @@ default origin "center". Descriptors are L2-normalised.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 
 import numpy as np
@@ -29,6 +30,44 @@ import torch.nn.functional as F
 
 FEATURES = ("disk", "aliked", "sift")
 MODES = ("frozen", "adapter", "full")
+
+
+def refine_keypoints_parabolic(heatmap, kps):
+    """3x3 separable parabolic sub-pixel peak refinement on a 2D detection heatmap.
+
+    heatmap: (H, W) float tensor; kps: (N, 2) float tensor (x, y).
+    Interior keypoints (1 <= x <= W-2, 1 <= y <= H-2) with concave neighbourhood
+    (l - 2c + r < -1e-6) are shifted by 0.5*(l-r)/(l-2c+r) clamped to [-0.5, 0.5]
+    per axis; boundary/non-concave points keep zero offset. Clamped to [0, W-1] x [0, H-1].
+    """
+    h = heatmap.float()
+    kps = kps.float()
+    if kps.numel() == 0:
+        return kps.clone()
+    H, W = h.shape
+    if H < 3 or W < 3:
+        return torch.stack([kps[:, 0].clamp(0.0, float(max(W - 1, 0))),
+                            kps[:, 1].clamp(0.0, float(max(H - 1, 0)))], dim=-1)
+    xi = kps[:, 0].round().long()
+    yi = kps[:, 1].round().long()
+    interior = (xi >= 1) & (xi <= W - 2) & (yi >= 1) & (yi <= H - 2)
+    xc = xi.clamp(1, W - 2)
+    yc = yi.clamp(1, H - 2)
+    c = h[yc, xc]
+    l = h[yc, xc - 1]
+    r = h[yc, xc + 1]
+    u = h[yc - 1, xc]
+    d = h[yc + 1, xc]
+    denom_x = l - 2.0 * c + r
+    denom_y = u - 2.0 * c + d
+    vx = interior & (denom_x < -1e-6)
+    vy = interior & (denom_y < -1e-6)
+    safe_dx = torch.where(vx, denom_x, torch.full_like(denom_x, -1.0))
+    safe_dy = torch.where(vy, denom_y, torch.full_like(denom_y, -1.0))
+    dx = torch.where(vx, (0.5 * (l - r) / safe_dx).clamp(-0.5, 0.5), torch.zeros_like(c))
+    dy = torch.where(vy, (0.5 * (u - d) / safe_dy).clamp(-0.5, 0.5), torch.zeros_like(c))
+    out = kps + torch.stack([dx, dy], dim=-1)
+    return torch.stack([out[:, 0].clamp(0.0, float(W - 1)), out[:, 1].clamp(0.0, float(H - 1))], dim=-1)
 
 
 class DescAdapter(nn.Module):
@@ -50,7 +89,8 @@ def _pad16(x):
 
 
 class FeatNet(nn.Module):
-    def __init__(self, feature="disk", mode="frozen", max_kp=2048, aliked_threshold=0.2):
+    def __init__(self, feature="disk", mode="frozen", max_kp=2048, aliked_threshold=0.2,
+                 subpixel=False, det_thr=None, fp16=False):
         super().__init__()
         import lightglue as L
         if feature not in FEATURES or mode not in MODES:
@@ -58,6 +98,9 @@ class FeatNet(nn.Module):
         if feature == "sift" and mode != "frozen":
             raise ValueError("SIFT has no learnable weights: stage 1 does not apply (use mode=frozen, train only LG)")
         self.feature, self.mode, self.max_kp = feature, mode, int(max_kp)
+        self.subpixel = bool(subpixel)
+        self.det_thr = None if det_thr is None else float(det_thr)
+        self.fp16 = bool(fp16)
         if feature == "disk":
             self.ext = L.DISK(max_num_keypoints=self.max_kp)
         elif feature == "aliked":
@@ -152,15 +195,22 @@ class FeatNet(nn.Module):
         n = n or self.max_kp
         if self.feature == "disk":
             from kornia.feature.disk.detector import heatmap_to_keypoints
-            kps = heatmap_to_keypoints(dense["det"], n=n, window_size=self.ext.conf.nms_window_size,
-                                       score_threshold=self.ext.conf.detection_threshold)
-            return [(k.xys.float(), k.detection_logp.float()) for k in kps]
+            thr = self.ext.conf.detection_threshold if self.det_thr is None else float(self.det_thr)
+            det = dense["det"].float()
+            kps = heatmap_to_keypoints(det, n=n, window_size=self.ext.conf.nms_window_size, score_threshold=thr)
+            out = []
+            for b, k in enumerate(kps):
+                xy = k.xys.float()
+                if self.subpixel and len(xy) > 0:
+                    xy = refine_keypoints_parabolic(det[b, 0], xy)
+                out.append((xy, k.detection_logp.float()))
+            return out
         h, w = dense["hw"]
         dkd = self.ext.dkd
         old = dkd.n_limit
         dkd.n_limit = n
         try:
-            kn, sc, _ = dkd(dense["det"], image_size=None)
+            kn, sc, _ = dkd(dense["det"].float(), image_size=None)
         finally:
             dkd.n_limit = old
         wh = torch.tensor([w - 1, h - 1], device=dense["det"].device, dtype=torch.float32)
@@ -192,30 +242,41 @@ class FeatNet(nn.Module):
         H, W = img.shape
         if self.feature != "sift":
             x = x.repeat(3, 1, 1)
-        if self.mode == "frozen" and (n is None or n == self.max_kp):
+        use_ext = (self.feature == "sift") or (
+            self.mode == "frozen" and (n is None or n == self.max_kp)
+            and not self.subpixel and self.det_thr is None and not self.fp16
+        )
+        if use_ext:
             f = self.ext.extract(x, resize=None)
         else:
-            d = self.dense(x[None])
+            amp = self.fp16 and dev.type == "cuda"
+            amp_ctx = torch.amp.autocast("cuda", dtype=torch.float16) if amp else contextlib.nullcontext()
+            with amp_ctx:
+                d = self.dense(x[None])
             kp, sc = self.detect(d, n)[0]
-            f = {"keypoints": kp[None], "keypoint_scores": sc[None], "descriptors": self.describe_at(d, kp)[None],
+            amp_ctx2 = torch.amp.autocast("cuda", dtype=torch.float16) if amp else contextlib.nullcontext()
+            with amp_ctx2:
+                desc = self.describe_at(d, kp)
+            f = {"keypoints": kp[None], "keypoint_scores": sc[None], "descriptors": desc[None],
                  "image_size": torch.tensor([[W, H]], device=dev, dtype=torch.float32)}
         return drop_invalid(f, mask)
 
 
     @torch.no_grad()
-    def extract_batch(self, imgs, masks, n=None):
+    def extract_batch(self, imgs, masks, n=None, pad_mode="replicate"):
         """Many images in one dense forward (stage-2 training input) -> list of per-image feature dicts (batch 1), as
-        extract() but through dense -> detect -> describe for every mode (SIFT: per-image extract). Padding is
-        replicate to a common size (descloss.pad_batch), so features near the padded edge differ slightly from
-        extract(); evaluation always uses extract()."""
+        extract() but through dense -> detect -> describe for every mode (SIFT: per-image extract). Padding defaults
+        to replicate to a common size (descloss.pad_batch); pass `pad_mode="constant"` for zero-padding. Evaluation
+        always uses extract()."""
         from matchers import fill_invalid
         if self.feature == "sift":
             return [self.extract(im, m, n) for im, m in zip(imgs, masks)]
         from .descloss import pad_batch, split_dense
         dev = self.device
-        xs = [torch.from_numpy(fill_invalid(im, m, 1)).float().to(dev)[None].repeat(3, 1, 1)
-              for im, m in zip(imgs, masks)]
-        xb, sizes = pad_batch(xs)
+        # an image may already be a filled (H,W) tensor on the device (train.py gpu_query: jitter + fill on the GPU)
+        xs = [(im.float() if torch.is_tensor(im) else torch.from_numpy(fill_invalid(im, m, 1)).float().to(dev))[None]
+              .repeat(3, 1, 1) for im, m in zip(imgs, masks)]
+        xb, sizes = pad_batch(xs, pad_mode=pad_mode)
         dense = split_dense(self.dense(xb), sizes)
         out = []
         for d, (h, w), m in zip(dense, sizes, masks):
@@ -246,12 +307,12 @@ def save(path, net, extra=None):
                 **(extra or {})}, path)
 
 
-def load(path_or_feature, max_kp=2048, device="cpu"):
+def load(path_or_feature, max_kp=2048, device="cpu", subpixel=False, det_thr=None, fp16=False):
     """Checkpoint path -> trained FeatNet; a bare feature name ("disk"/"aliked"/"sift") -> official frozen FeatNet."""
     if path_or_feature in FEATURES:
-        net = FeatNet(path_or_feature, "frozen", max_kp)
+        net = FeatNet(path_or_feature, "frozen", max_kp, subpixel=subpixel, det_thr=det_thr, fp16=fp16)
     else:
         ck = torch.load(path_or_feature, map_location="cpu", weights_only=False)
-        net = FeatNet(ck["feature"], ck["mode"], max_kp)
+        net = FeatNet(ck["feature"], ck["mode"], max_kp, subpixel=subpixel, det_thr=det_thr, fp16=fp16)
         net.load_trainable_state(ck["state"])
     return net.to(device).eval()

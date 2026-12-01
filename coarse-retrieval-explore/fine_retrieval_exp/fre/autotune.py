@@ -68,7 +68,7 @@ def pixel_budget_guess(hw):
     return int(max(1.0, v / 24.0) * 4.0e6)
 
 
-def probe_batch(step_fn, candidates=(4, 8, 12, 16, 24, 32, 48, 64, 96, 128), frac=0.85, log=print):
+def probe_batch(step_fn, candidates=(1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128), frac=0.85, log=print):
     """step_fn(b) runs one real forward+backward at micro-batch b on the largest bucket and frees its graph. Returns
     the largest b whose peak memory stays under `frac` of VRAM (1 on CPU). Out-of-memory ends the search."""
     import torch
@@ -76,6 +76,9 @@ def probe_batch(step_fn, candidates=(4, 8, 12, 16, 24, 32, 48, 64, 96, 128), fra
         return 1, []
     frac = float(os.environ.get("FRE_VRAM_FRAC", frac))      # concurrent training jobs each probe for their share
     total = torch.cuda.get_device_properties(0).total_memory
+    free, _ = torch.cuda.mem_get_info()                      # other processes share this GPU (sweep, evaluations)
+    budget_bytes = min(frac * total, free - 4 * 2 ** 30)     # never plan into memory someone else is using
+    frac = max(budget_bytes, 0.05 * total) / total
     best, trace = None, []
     for b in candidates:
         torch.cuda.empty_cache()
@@ -84,8 +87,8 @@ def probe_batch(step_fn, candidates=(4, 8, 12, 16, 24, 32, 48, 64, 96, 128), fra
         try:
             step_fn(b)
             torch.cuda.synchronize()
-        except torch.OutOfMemoryError:
-            trace.append({"b": b, "oom": True})
+        except Exception as e:  # noqa: BLE001  (OOM, or an unusable probe batch: stop at the last size that worked)
+            trace.append({"b": b, "error": type(e).__name__})
             torch.cuda.empty_cache()
             break
         peak = torch.cuda.max_memory_allocated()

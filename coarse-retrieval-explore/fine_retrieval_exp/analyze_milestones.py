@@ -102,6 +102,11 @@ def fmt(x, nd=3, signed=False):
     return s
 
 
+def fmt_pct(x):
+    """fraction in [0,1] -> percentage with 1 decimal"""
+    return "-" if x is None else f"{100 * x:.1f}%"
+
+
 def fmt_int(x):
     return "-" if x is None else f"{int(round(x)):,}"
 
@@ -137,7 +142,9 @@ def gates(m):
     if inl is not None and inl_ref is not None:
         g1b = inl > inl_ref
     if kind == "desc":
-        needed = [g1a, g1b]
+        # stage-1 arms are evaluated with the UNRETRAINED official LightGlue: gate 1b does not apply
+        needed = [g1a]
+        g1b = None
     else:
         needed = [g1b]  # gate 1a is a stage-1 descriptor gate only
     if any(g is False for g in needed):
@@ -193,7 +200,7 @@ def flat_row(m):
     row["delta_nnprec6"] = delta(g["nn"], g["nn_ref"])
     row["delta_inl_gt12"] = delta(g["inl"], g["inl_ref"])
     row["gate_1a"] = tick(g["g1a"]) if m.get("kind") == "desc" else "n/a"
-    row["gate_1b"] = tick(g["g1b"])
+    row["gate_1b"] = "n/a" if m.get("kind") == "desc" else tick(g["g1b"])
     row["verdict"] = g["verdict"]
     if m.get("kind") == "lg":
         row.update({"frames": p["frames"], "points_thr30": p["pts30"],
@@ -362,7 +369,7 @@ def run_section(run, rows, ms):
                      f"| {fmt(num(lg_.get('val_loss')))} | {fmt(g['nn'])} | {fmt(g['nn_ref'])} "
                      f"| {fmt(delta(g['nn'], g['nn_ref']), 3, True)} | {fmt(g['inl'], 1)} "
                      f"| {fmt(g['inl_ref'], 1)} | {fmt(delta(g['inl'], g['inl_ref']), 1, True)} "
-                     f"| {tick(g['g1a'])} | {tick(g['g1b'])} | **{g['verdict']}** |")
+                     f"| {tick(g['g1a'])} | n/a | **{g['verdict']}** |")
         L.append("")
     else:
         L.append("| pct | seen | val_answer_ok | val_prec | val_recall | val_nll | inl_gt12 | F_disk | delta | 1b "
@@ -372,7 +379,7 @@ def run_section(run, rows, ms):
             lg_, m = logged.get(p, {}), evals.get(p, {})
             g = gates(m) if m else gates({"kind": "lg"})
             q = proto_info(m) if m else proto_info({})
-            aw = "-" if q["ans30"] is None else f"{fmt_int(q['ans30'])}/{fmt_int(q['wrong30'])}"
+            aw = "-" if q["ans30"] is None else f"{fmt_pct(q['ans30'])}/{fmt_pct(q['wrong30'])}"
             L.append(f"| {p} | {fmt_int(num(lg_.get('seen')))} | {fmt(num(lg_.get('val_answer_ok')))} "
                      f"| {fmt(num(lg_.get('val_prec')))} | {fmt(num(lg_.get('val_recall')))} "
                      f"| {fmt(num(lg_.get('val_nll')))} | {fmt(g['inl'], 1)} | {fmt(g['inl_ref'], 1)} "
@@ -393,7 +400,8 @@ def build_report(root, runs, run_ms, orphan_ms):
          "## Pre-declared gates\n",
          f"- **Gate 1a** (stage-1 descriptor): median `nnprec6` >= F_disk `nnprec6` + {GATE_1A_MARGIN:.2f}.",
          "- **Gate 1b** (trained arm): median `inl_gt12` > F_disk `inl_gt12`.",
-         "- Verdict: desc arms need 1a and 1b; lg arms are judged on 1b. FAIL if any applicable gate fails, "
+         "- Verdict: desc arms (evaluated with the unretrained official LightGlue) are judged on 1a only; "
+         "lg arms are judged on 1b only. FAIL if any applicable gate fails, "
          "pending if data is missing, else PASS.\n",
          "Points scale: +10/+6/+3/0/-20 for error <= 1/2/4/8 sigma and > 8 sigma, mean over 180 tune frames, max 10.  ",
          f"Earlier reference values (TEST split): production MINIMA-LG {REF_MINIMA_TEST} points, "
@@ -417,7 +425,7 @@ def build_report(root, runs, run_ms, orphan_ms):
           "- **nnprec6**: nearest-neighbour precision at 6 px; **inl_gt12**: matches with more than 12 inliers "
           "(median over pairs). F_disk = untrained official DISK (+ LightGlue) baseline; delta = arm minus baseline.",
           "- **pts thr30 / best thr**: mean tune points at the fixed confidence threshold 30 and at the best "
-          "threshold found; `answered`/`wrong` count frames answered and answered incorrectly.",
+          "threshold found; `answered`/`wrong` are the fractions of frames answered and answered incorrectly.",
           "- `-` means the value is not available yet (evaluation still running); verdict `pending` follows.",
           ""]
     return "\n".join(L)
@@ -438,7 +446,7 @@ def run_once(root):
         return
 
     ms = []
-    for p in sorted(glob.glob(os.path.join(out_dir, "*.json"))):
+    for p in sorted(glob.glob(os.path.join(out_dir, "MS_*.json"))):
         m = load_json(p)
         if m is None:
             continue
@@ -449,7 +457,8 @@ def run_once(root):
     run_names = []
     if os.path.isdir(runs_dir):
         for d in sorted(os.listdir(runs_dir)):
-            if os.path.isdir(os.path.join(runs_dir, d)):
+            if (d.startswith(("desc_", "lg_"))
+                    and os.path.isfile(os.path.join(runs_dir, d, "log.jsonl"))):
                 run_names.append(d)
     for m in ms:
         r = m.get("run")
