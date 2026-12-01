@@ -417,13 +417,21 @@ def truth_row(L, rows):
 def write_npz(path, results, rows, geo, t_query_ms, meta, funnel):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     arrays = {k: np.array([r[k] for r in results], dtype=dt) for k, dt in MS.ARRAYS}
+    payload = dict(rows=np.asarray(rows, np.int32), g_m=np.array(float(geo["g_m"])),
+                   crop_wh=np.array([geo["wc"], geo["hc"]], np.int32), query_wh=np.array([geo["rw"], geo["rh"]], np.int32),
+                   t_query_ms=np.array(float(t_query_ms)), meta=np.array(json.dumps(meta, sort_keys=True)),
+                   funnel=np.array(json.dumps(funnel)), overrides=np.array(json.dumps({})), **arrays)
     tmp = f"{path}.{os.getpid()}.tmp"          # unique per process: parallel lanes may write the same A0 test frame
     with open(tmp, "wb") as f:
-        np.savez(f, rows=np.asarray(rows, np.int32), g_m=np.array(float(geo["g_m"])),
-                 crop_wh=np.array([geo["wc"], geo["hc"]], np.int32), query_wh=np.array([geo["rw"], geo["rh"]], np.int32),
-                 t_query_ms=np.array(float(t_query_ms)), meta=np.array(json.dumps(meta, sort_keys=True)),
-                 funnel=np.array(json.dumps(funnel)), overrides=np.array(json.dumps({})), **arrays)
-    os.replace(tmp, path)
+        np.savez(f, **payload)
+        f.flush()
+    try:
+        os.replace(tmp, path)
+    except FileNotFoundError:                  # rclone FUSE mount can lag/fail on rename-after-write
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            np.savez(f, **payload)
+            f.flush()
 
 
 def run(split, arm_names, margin_names, limit=None, frame_ids=None, settings=None, log=print, allow_test=False):
@@ -499,6 +507,24 @@ def with_threshold(Z, thr):
     fail = Z["fail"].astype(np.int64)
     fitted = fail >= 0                                       # a homography was fitted and checked
     other = np.where(fitted, fail & ~FM.B_INLIERS, 1)
+    Z["accepted"] = fitted & (other == 0) & (Z["inliers"] >= thr)
+    Z["fail"] = np.where(fitted, other | np.where(Z["inliers"] < thr, FM.B_INLIERS, 0), fail).astype(np.int32)
+    return Z
+
+
+def with_gates(Z, thr, scale_range=None):
+    """Like with_threshold, and also re-applies the homography scale gate at `scale_range` (lo, hi) from the cached
+    per-candidate scale (FIXES.md 9.1 item 3: scale-gate sweep without re-matching). Rotation / inside / prior bits are
+    kept as stored. scale_range None = the production gate (= with_threshold)."""
+    if scale_range is None:
+        return with_threshold(Z, thr)
+    Z = dict(Z)
+    fail = Z["fail"].astype(np.int64)
+    fitted = fail >= 0
+    sc = Z["scale"].astype(np.float64)
+    scale_bad = ~((sc >= scale_range[0]) & (sc <= scale_range[1]))           # NaN scale counts as out of range
+    other = np.where(fitted, fail & ~(FM.B_INLIERS | FM.B_SCALE), 1)
+    other = np.where(fitted & scale_bad, other | FM.B_SCALE, other)
     Z["accepted"] = fitted & (other == 0) & (Z["inliers"] >= thr)
     Z["fail"] = np.where(fitted, other | np.where(Z["inliers"] < thr, FM.B_INLIERS, 0), fail).astype(np.int32)
     return Z

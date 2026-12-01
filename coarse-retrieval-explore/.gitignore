@@ -12,3 +12,8 @@ results/**/debug/
 # experiment results: everything under any results/ folder is raw data and stays git-ignored (repo-root rule
 # `results/`); each experiment's useful findings live in its tracked <experiment>/RESULTS.md
 fine_sweep/results_timing/
+fusion_sweep/results_online/
+
+# LightGlue v2 workspace: raw outputs and training runs stay git-ignored; frozen/ and RESULTS.md stay tracked
+fine_retrieval_v2/results/
+fine_retrieval_v2/runs/
