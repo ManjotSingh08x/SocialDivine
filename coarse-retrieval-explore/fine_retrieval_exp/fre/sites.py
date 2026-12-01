@@ -22,6 +22,7 @@ every sample's rendered regions must lie entirely inside cells of its own class.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -188,7 +189,8 @@ class Excluder:
 def cell_class(ex, lat, lon, cell_km=5.0, val_every=10):
     x, y = ex.xy(lat, lon)
     cell = (int(math.floor(float(x) / (cell_km * 1000))), int(math.floor(float(y) / (cell_km * 1000))))
-    return "val" if hash(cell) % val_every == 0 else "train"
+    h = int.from_bytes(hashlib.blake2b(f"{cell[0]},{cell[1]}".encode(), digest_size=8).digest(), "little")
+    return "val" if h % val_every == 0 else "train"
 
 
 def disc_class(ex, lat, lon, radius_m, **kw):
@@ -220,7 +222,7 @@ class SimDataset:
 
     def __init__(self, sites_dir, split="train", epoch_len=10000, seed=0, p_visible=0.15, margins=DEFAULT_MARGINS,
                  upsamples=DEFAULT_UPSAMPLES, upsample_weights=None, thermal_cfg=None, translator=None, maps=None,
-                 max_tries=2000):
+                 max_tries=2000, meta_err=None):
         self.site = json.load(open(os.path.join(sites_dir, "sites.json")))
         self.ex = Excluder(self.site)
         self.split, self.epoch_len, self.seed, self.epoch = split, epoch_len, seed, 0
@@ -232,6 +234,7 @@ class SimDataset:
             raise ValueError(f"upsample_weights {w} do not match upsamples {self.upsamples}")
         self.upsample_p = np.asarray(w, float) / float(np.sum(w))
         self.thermal_cfg, self.translator, self._maps, self.max_tries = thermal_cfg, translator, maps, max_tries
+        self.meta_err = meta_err
         b = self.site["bounds"]
         self.areas = np.array([(x[2] - x[0]) * (x[3] - x[1]) for x in b])
         self.rejects = {"exclusion": 0, "cell": 0, "render": 0}
@@ -248,7 +251,7 @@ class SimDataset:
             self._maps = load_maps()
         return self._maps
 
-    def sample(self, rng):
+    def sample(self, rng, meta_err=None):
         import margin_sweep as MS
         from . import camsim
         cam = self.site["camera"]
@@ -277,7 +280,8 @@ class SimDataset:
         mo = MS.CONFIGS[self.margins[rng.integers(len(self.margins))]]
         up = self.upsamples[rng.choice(len(self.upsamples), p=self.upsample_p)]
         mod = "visible" if rng.random() < self.p_visible else "thermal"
-        d = camsim.simulate(self.maps, lat, lon, c, rng, mo, up, cam, mod, self.thermal_cfg, self.translator)
+        d = camsim.simulate(self.maps, lat, lon, c, rng, mo, up, cam, mod, self.thermal_cfg, self.translator,
+                            meta_err=self.meta_err if meta_err is None else meta_err)
         if d is None:
             self.rejects["render"] += 1
             return None

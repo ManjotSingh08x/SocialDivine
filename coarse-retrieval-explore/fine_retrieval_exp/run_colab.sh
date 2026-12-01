@@ -19,7 +19,8 @@ FRE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRE="$(dirname "$FRE")"
 ABL="$CRE/fine-retrieval-ablation"
 DRIVE="${DRIVE_ROOT:-/content/drive/MyDrive/socialdivine}"
-LOGS="$DRIVE/logs"
+LOGS_DRIVE="$DRIVE/logs"
+LOGS="${FRE_LOGS_LOCAL:-/content/fre_logs}"   # written locally, copied to Drive every 60 s (rclone uploads on close)
 BANK_LOCAL="${BANK_LOCAL:-/content/fre_bank}"
 BANK_DRIVE="$DRIVE/fre/bank"
 BANK_N="${BANK_N:-120000}"
@@ -27,12 +28,17 @@ BANK_PART="${BANK_PART:-$(cat "$DRIVE/fre/bank_part_$(hostname)" 2>/dev/null || 
 BUFFER_M="${BUFFER_M:-1000}"
 MODES="${MODES:-adapter}"
 PHASE="${1:?usage: run_colab.sh cpu|gpu}"
-mkdir -p "$LOGS"
+mkdir -p "$LOGS" "$LOGS_DRIVE"
+cp -n "$LOGS_DRIVE"/fre_*.log "$LOGS"/ 2>/dev/null || true      # continue earlier logs after a restart
+( while true; do for f in "$LOGS"/*.log; do [ -f "$f" ] && cp -u "$f" "$LOGS_DRIVE"/ 2>/dev/null; done; sleep 60; done ) &
+SYNC_PID=$!
+trap 'for f in "$LOGS"/*.log; do cp -u "$f" "$LOGS_DRIVE"/ 2>/dev/null; done; kill $SYNC_PID 2>/dev/null' EXIT
 [ -f "$ABL/colab/env.sh" ] && source "$ABL/colab/env.sh"
 cd "$FRE"
 exec 9>"/tmp/fre_$PHASE.lock"
 flock -n 9 || { echo "run_colab.sh $PHASE already running on this VM"; exit 0; }
-say() { echo "$(date -u '+%F %T') [fre-$PHASE] $*" | tee -a "$LOGS/fre_$PHASE.log"; }
+if [ "$PHASE" = cpu ]; then PLOG="$LOGS/fre_cpu_$(hostname).log"; else PLOG="$LOGS/fre_$PHASE.log"; fi   # cpu log is per host (shared Drive)
+say() { echo "$(date -u '+%F %T') [fre-$PHASE] $*" | tee -a "$PLOG"; }
 mark() { touch "$DRIVE/fre/runs/$1.done"; say "step $1 done"; }
 done_() { [ -f "$DRIVE/fre/runs/$1.done" ]; }
 
@@ -54,7 +60,7 @@ EOF
     mark sites
   fi
   if ! done_ valpairs; then
-    python3 train.py valpairs --val-n 300 2>&1 | tail -1 | tee -a "$LOGS/fre_cpu.log" && mark valpairs
+    python3 train.py valpairs --val-n 300 2>&1 | tail -1 | tee -a "$PLOG" && mark valpairs
   fi
   if ! done_ weights; then         # lightglue DISK / ALIKED / their LightGlue weights -> Drive torch cache
     python3 - <<'EOF' && mark weights
@@ -65,8 +71,10 @@ print("weights cached")
 EOF
   fi
   say "bank: $BANK_N pairs -> $BANK_LOCAL (mirror $BANK_DRIVE), part $BANK_PART"
-  python3 train.py bank --n "$BANK_N" --out "$BANK_LOCAL" --mirror "$BANK_DRIVE" --part "$BANK_PART" 2>&1 \
+  python3 train.py bank --n "$BANK_N" --out "$BANK_LOCAL" --mirror "$BANK_DRIVE" --part "$BANK_PART" \
+    --workers "${BANK_WORKERS:-0}" 2>&1 \
     | tee -a "$LOGS/fre_bank_${BANK_PART/\//of}.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || { say "bank failed"; exit 1; }
   python3 - "$BANK_DRIVE" "$BANK_N" <<'EOF' || { say "bank not complete yet (other parts still rendering?)"; exit 0; }
 import glob, math, sys
 d, n = sys.argv[1], int(sys.argv[2])
@@ -106,15 +114,16 @@ gpu)
   gate1a() {          # $1 mode
     local suf=""; [ "$1" = full ] && suf="_full"
     done_ "gate1a_$1" && return 0
-    python3 exp.py gate --arms "F_disk,S1_disk$suf" --margin m0.10 >> "$LOGS/fre_gate1a.log" 2>&1
-    python3 gates.py 1a "S1_disk$suf" "$DRIVE/fre/runs/gate1a_$1" >> "$LOGS/fre_gate1a.log" 2>&1
-    mark "gate1a_$1"
+    python3 exp.py gate --arms "F_disk,S1_disk$suf" --margin m0.10 >> "$LOGS/fre_gate1a.log" 2>&1 \
+      && python3 gates.py 1a "S1_disk$suf" "$DRIVE/fre/runs/gate1a_$1" >> "$LOGS/fre_gate1a.log" 2>&1 \
+      && mark "gate1a_$1"
   }
 
   track_b() {
     done_ gate0 || {
-      python3 train.py valdesc --extractor disk 2>&1 | tail -1 >> "$LOGS/fre_gate0.log"
-      python3 exp.py gate --arms F_disk --margin m0.10 >> "$LOGS/fre_gate0.log" 2>&1 && mark gate0; }
+      # (pipefail: a failing valdesc is not masked by tail)
+      python3 train.py valdesc --extractor disk 2>&1 | tail -1 >> "$LOGS/fre_gate0.log" \
+        && python3 exp.py gate --arms F_disk --margin m0.10 >> "$LOGS/fre_gate0.log" 2>&1 && mark gate0; }
     [ -f "$DRIVE/fre/runs/CPU_DONE" ] || say "Track B: waiting for the bank (fre/runs/CPU_DONE, at most ${BANK_WAIT_H:-6} h)"
     local waited=0
     until [ -f "$DRIVE/fre/runs/CPU_DONE" ]; do
@@ -126,19 +135,27 @@ gpu)
     for m in $MODES; do ( train_desc "$m" 0.35 && gate1a "$m" ) & pids="$pids $!"; done
     train_lg official official 0.35 & pids="$pids $!"
     wait $pids
-    arms="F_disk,M_disk_lg"
+    arms="F_disk"; ntrained=0
+    [ -f runs/lg_disk_official/best.pt ] && { arms="$arms,M_disk_lg"; ntrained=$((ntrained + 1)); }
     pids=""
     for m in $MODES; do
       suf=""; [ "$m" = full ] && suf="_full"
       [ -f "$DRIVE/fre/runs/gate1a_${m}.pass" ] || { say "gate 1a failed for $m: no stage 2 on its descriptors"; continue; }
       train_lg "runs/desc_disk_$m/best.pt" "desc_disk_$m" 0.5 & pids="$pids $!"
-      arms="$arms,M_disk$suf"
     done
     [ -n "$pids" ] && wait $pids
-    done_ gate1b || {
-      python3 exp.py gate --arms "$arms" --margin m0.10 >> "$LOGS/fre_gate1b.log" 2>&1
-      python3 gates.py 1b >> "$LOGS/fre_gate1b.log" 2>&1
-      mark gate1b; }
+    for m in $MODES; do
+      suf=""; [ "$m" = full ] && suf="_full"
+      [ -f "runs/lg_disk_desc_disk_$m/best.pt" ] && { arms="$arms,M_disk$suf"; ntrained=$((ntrained + 1)); }
+    done
+    if [ "$ntrained" -eq 0 ]; then
+      say "gate 1b skipped: no trained arm (no runs/lg_disk_official/best.pt or runs/lg_disk_desc_disk_*/best.pt)"
+    else
+      done_ gate1b || {
+        python3 exp.py gate --arms "$arms" --margin m0.10 >> "$LOGS/fre_gate1b.log" 2>&1 \
+          && python3 gates.py 1b >> "$LOGS/fre_gate1b.log" 2>&1 \
+          && mark gate1b; }
+    fi
   }
 
   track_a() {
@@ -148,9 +165,14 @@ gpu)
     done_ sweep_F_disk || { python3 sweep.py all --arm F_disk >> "$LOGS/fre_sweep.log" 2>&1 && mark sweep_F_disk; }
   }
 
-  track_b & TB=$!
-  track_a
-  wait $TB
+  # FRE_TRACKS selects what this machine runs when the work is split across machines (default: everything here):
+  #   "a"  Track A only (base DISK-LG sweep)        "b"  Track B (training, gates) + Phase 2       "a b" both
+  TRACKS="${FRE_TRACKS:-a b}"
+  TB=""
+  case " $TRACKS " in *" b "*) track_b & TB=$! ;; esac
+  case " $TRACKS " in *" a "*) track_a ;; esac
+  [ -n "$TB" ] && wait $TB
+  case " $TRACKS " in *" b "*) ;; *) say "Track A finished (FRE_TRACKS=$TRACKS)"; exit 0 ;; esac
   say "Phase 2: sweeps on the trained arms that passed gate 1b (in parallel)"
   pids=""
   for a in $(cat runs/gate1b_pass.txt 2>/dev/null); do

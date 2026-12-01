@@ -85,7 +85,27 @@ def _dataset(args):
     return _DS[key]
 
 
+def _single_thread():
+    """One render process per core: stop OpenCV / BLAS / torch from each spawning a thread per core (32 processes x
+    32 threads drove kratos to load ~690)."""
+    for v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[v] = "1"
+    # GDAL's block cache defaults to 5 % of RAM *per process*: 32 render processes filled kratos's 123 GB and swapped
+    os.environ["GDAL_CACHEMAX"] = os.environ.get("FRE_GDAL_CACHEMAX", "256")
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _build_shard(job):
+    _single_thread()
     k, args = job
     out = os.path.join(args["out_dir"], shard_name(k))
     if os.path.exists(out):
@@ -143,6 +163,8 @@ def build(sites_dir, out_dir, n, sim_kw, seed=0, shard=SHARD, workers=None, mirr
     settings -> the same pairs as a single machine would render; every part mirrors into the same Drive folder)."""
     import multiprocessing as mp
     os.makedirs(out_dir, exist_ok=True)
+    if mirror and os.path.realpath(mirror) == os.path.realpath(out_dir):
+        mirror = None                        # the output dir is the mirror (e.g. a server's local "drive" root)
     restore(mirror, out_dir, log)
     cfg = {"sites_dir": os.path.abspath(sites_dir), "n": int(n), "seed": int(seed), "shard": int(shard),
            "sim_kw": sim_kw}
@@ -166,6 +188,9 @@ def build(sites_dir, out_dir, n, sim_kw, seed=0, shard=SHARD, workers=None, mirr
         return
     args = {**cfg, "out_dir": out_dir, "mirror": mirror}
     t0, done = time.time(), 0
+    for v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[v] = "1"                   # inherited by the spawned render processes before numpy loads
+    os.environ.setdefault("GDAL_CACHEMAX", os.environ.get("FRE_GDAL_CACHEMAX", "256"))   # MB per process
     ctx = mp.get_context("spawn")             # fresh interpreters: no CUDA / torch state inherited
     with ctx.Pool(workers, maxtasksperchild=8) as pool:
         for k, dt, st in pool.imap_unordered(_build_shard, [(k, args) for k in todo]):

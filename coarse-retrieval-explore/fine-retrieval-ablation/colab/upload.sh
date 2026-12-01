@@ -45,8 +45,8 @@ put() {
 do_code() {
   git -C "$repo" bundle create "$PACK/code/SocialDivine.bundle" "$BRANCH"          # read-only for the repo
   # uncommitted work on top of the bundle: modified tracked files + untracked, non-ignored files (code only)
-  ( cd "$repo" && { git diff --name-only HEAD; git ls-files -o --exclude-standard; } | sort -u \
-      | grep -v '\.ipynb$' | while read -r p; do [ -f "$p" ] && echo "$p"; done > "$PACK/code/overlay.list" )
+  ( cd "$repo" && { { git diff --name-only HEAD; git ls-files -o --exclude-standard; } | sort -u \
+      | { grep -v '\.ipynb$' || true; } | while IFS= read -r p; do if [ -f "$p" ]; then echo "$p"; fi; done; } > "$PACK/code/overlay.list" || true )
   # (notebooks are left out: saved outputs can hold imagery, and Colab only runs scripts)
   tar -C "$repo" -cf "$PACK/code/overlay.tar" -T "$PACK/code/overlay.list"
   git -C "$repo" rev-parse "$BRANCH" > "$PACK/code/HEAD"

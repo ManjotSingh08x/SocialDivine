@@ -417,13 +417,21 @@ def truth_row(L, rows):
 def write_npz(path, results, rows, geo, t_query_ms, meta, funnel):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     arrays = {k: np.array([r[k] for r in results], dtype=dt) for k, dt in MS.ARRAYS}
+    payload = dict(rows=np.asarray(rows, np.int32), g_m=np.array(float(geo["g_m"])),
+                   crop_wh=np.array([geo["wc"], geo["hc"]], np.int32), query_wh=np.array([geo["rw"], geo["rh"]], np.int32),
+                   t_query_ms=np.array(float(t_query_ms)), meta=np.array(json.dumps(meta, sort_keys=True)),
+                   funnel=np.array(json.dumps(funnel)), overrides=np.array(json.dumps({})), **arrays)
     tmp = f"{path}.{os.getpid()}.tmp"          # unique per process: parallel lanes may write the same A0 test frame
     with open(tmp, "wb") as f:
-        np.savez(f, rows=np.asarray(rows, np.int32), g_m=np.array(float(geo["g_m"])),
-                 crop_wh=np.array([geo["wc"], geo["hc"]], np.int32), query_wh=np.array([geo["rw"], geo["rh"]], np.int32),
-                 t_query_ms=np.array(float(t_query_ms)), meta=np.array(json.dumps(meta, sort_keys=True)),
-                 funnel=np.array(json.dumps(funnel)), overrides=np.array(json.dumps({})), **arrays)
-    os.replace(tmp, path)
+        np.savez(f, **payload)
+        f.flush()
+    try:
+        os.replace(tmp, path)
+    except FileNotFoundError:                  # rclone FUSE mount can lag/fail on rename-after-write
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            np.savez(f, **payload)
+            f.flush()
 
 
 def run(split, arm_names, margin_names, limit=None, frame_ids=None, settings=None, log=print, allow_test=False):

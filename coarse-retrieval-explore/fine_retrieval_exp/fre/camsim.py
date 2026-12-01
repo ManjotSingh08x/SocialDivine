@@ -34,6 +34,7 @@ import numpy as np
 from . import thermal
 
 META_ERR = dict(alt_frac=0.02, yaw_deg=1.5, tilt_deg=0.5)   # metadata vs truth (guesses; documented in README)
+WIDE_META_ERR = dict(alt_frac=0.08, yaw_deg=6.0, tilt_deg=2.0)
 
 
 # ---- production query preparation, in memory ----------------------------------------------------------------------
@@ -141,6 +142,8 @@ def tile_m_for(cam, alt):
 def metadata_of(c, rng, err=META_ERR):
     """What the metadata would say: true parameters plus errors. -> meta dict as cre.vendor.query expects (strings
     are not needed: fnum accepts floats)."""
+    if err is None:
+        err = META_ERR
     K, d = c["K"], c["dist"]
     return {"cam_fx": K[0, 0], "cam_fy": K[1, 1], "cam_cx": K[0, 2], "cam_cy": K[1, 2],
             "cam_k1": d[0], "cam_k2": d[1], "cam_p1": d[2], "cam_p2": d[3], "cam_k3": d[4] if len(d) > 4 else 0.0,
@@ -154,7 +157,7 @@ def footprint_radius_m(c):
 
 
 def simulate(maps, lat, lon, c, rng, margin_ov, match_upsample, cam, modality="thermal", thermal_cfg=None,
-             translator=None, meta_err=META_ERR, return_debug=False):
+             translator=None, meta_err=None, return_debug=False):
     """One pair at nadir (lat, lon) with true camera c. maps: object with render(lat, lon, gsd, w, h) -> (img, valid)
     (cre.vendor.mapsrc.MapSet). margin_ov: {"crop_margin": m, "gsd_margin": g or None}. -> dict or None if the
     renders are not usable (outside the map, camera sees no ground, ...)."""
@@ -195,7 +198,7 @@ def simulate(maps, lat, lon, c, rng, margin_ov, match_upsample, cam, modality="t
     raw = np.round(rng.uniform(2000, 20000) + x * span).astype(np.float32)          # uint16-like counts
 
     # 4. production preparation with metadata attitude
-    meta = metadata_of(c, rng, meta_err)
+    meta = metadata_of(c, rng, META_ERR if meta_err is None else meta_err)
     try:
         q = prepare_raw(meta, raw)
     except ValueError:
