@@ -29,6 +29,14 @@ DISK_LG_MAX_KP = 2048
 DISK_LG_IMPL = "ref"                 # "ref" = kornia 0.9.2 / lightglue maths verbatim (bit-identical to Akul FreLG, 22/22 real pairs) | "fast" (1-ulp descriptor diffs: NOT identical)
 DISK_LG_FP16 = False                 # fp16 U-Net (only with "fast"); not the validated maths
 MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: the run's safe threshold (tune, wrong <= 0.5 %)
+# Fine-stage schedule with MATCHER2 set. "two_pass" (default): pass 1 runs MATCHER2 (DISK+LG) on every candidate in
+# coarse order, the first accept answers; only if pass 1 accepted nothing, pass 2 runs MATCHER (XoFTR) on the first
+# FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
+# DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
+# candidate before the next one), kept for comparison only.
+FINE_SCHEDULE = "two_pass"
+FALLBACK_TOPK = 4
+FALLBACK_RESERVE_S = 7.0             # ~4 x 1.6 s XoFTR on the Orin (disk_real400 log: ~2.3 s per DISK+XoFTR pair) + margin
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
