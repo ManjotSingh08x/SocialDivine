@@ -84,11 +84,19 @@ def score_maps(I: torch.Tensor, Vi: torch.Tensor, T: torch.Tensor, Vt: torch.Ten
     return {k: crop(s) for k, s in out.items()}, crop(valid_frac)
 
 
-def peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k: int = MAX_PEAKS):
-    """Greedy NMS over local maxima -> list of (y, x) top-left positions, best first."""
+def peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k: int = MAX_PEAKS, separable: bool = True):
+    """Greedy NMS over local maxima -> list of (y, x) top-left positions, best first.
+
+    separable: the (2r+1)^2 window maximum as a row pass then a column pass (identical result, O(r) instead of
+    O(r^2) per pixel; ported from the end-term submission sd/dsmac.py, where it took the Orin from about 60 s to
+    under 1 s per frame at r = half a tile). False keeps the original single square max_pool2d."""
     S = torch.where(ok, S, torch.full_like(S, -1e9))
     r = max(1, int(nms_px))
-    mx = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
+    if separable:
+        mx = F.max_pool2d(S[None, None], (1, 2 * r + 1), stride=1, padding=(0, r))
+        mx = F.max_pool2d(mx, (2 * r + 1, 1), stride=1, padding=(r, 0))[0, 0]
+    else:
+        mx = F.max_pool2d(S[None, None], 2 * r + 1, stride=1, padding=r)[0, 0]
     cand = torch.nonzero((S == mx) & ok)
     if cand.numel() == 0:
         return []
@@ -197,9 +205,9 @@ def window_max(ds: DiscScores, variant: str, e: np.ndarray, n: np.ndarray, radiu
     return best, be, bn
 
 
-def disc_peaks(ds: DiscScores, variant: str, k: int = MAX_PEAKS):
+def disc_peaks(ds: DiscScores, variant: str, k: int = MAX_PEAKS, separable: bool = True):
     """Full-disc DSMAC candidates: (east, north, score) arrays, best first, NMS at half a tile."""
-    pk = peaks(ds.scores[variant], ds.ok, 0.5 * ds.tile_m / ds.gsd_c, k)
+    pk = peaks(ds.scores[variant], ds.ok, 0.5 * ds.tile_m / ds.gsd_c, k, separable)
     pe = np.array([float(ds.east[0, x]) for _, x in pk])
     pn = np.array([float(ds.north[y, 0]) for y, _ in pk])
     sc = np.array([float(ds.scores[variant][y, x]) for y, x in pk])

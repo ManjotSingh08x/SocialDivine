@@ -1,3 +1,4 @@
+import errno
 import importlib
 import json
 import os
@@ -122,6 +123,21 @@ def test_store_check_mismatch_raises(tmp_path):
     with pytest.raises(ValueError):
         s.check("T1", "P2")
     s.check("T1", "P1")
+
+
+def test_disk_full_leaves_saved_progress_unchanged(tmp_path, monkeypatch):
+    writer = FeatureStore.create(str(tmp_path), "x", (3, 2), {})
+    writer.write(0, np.ones((1, 2)))
+
+    def disk_full(_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", disk_full)
+    with pytest.raises(OSError, match=r"writing feature rows \[1, 2\)") as failure:
+        writer.write(1, np.ones((1, 2)))
+    assert failure.value.errno == errno.ENOSPC
+    progress = tmp_path / "stores" / "x" / "progress.json"
+    assert json.loads(progress.read_text())["rows_done"] == writer.rows_done == 1
 
 
 def test_incomplete_store_check_raises(tmp_path):
