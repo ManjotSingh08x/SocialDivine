@@ -70,6 +70,11 @@ def nms_topk(scores, e, n, tile_m, k):
 
 
 class Localiser:
+    _tl, _t0 = None, 0.0
+
+    def _mark(self, stage, start):
+        if self._tl is not None:
+            self._tl.append((stage, round(start - self._t0, 3), round(time.time() - self._t0, 3)))
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
         t = time.time()
@@ -145,12 +150,16 @@ class Localiser:
         near = np.flatnonzero(e * e + n * n <= radius * radius)
         if near.size == 0:
             return g, []
+        t_enc = time.time()
         qt = self.query_descriptor(q["preview"], q["preview_valid"])
+        self._mark("encode", t_enc)
+        t_srch = time.time()
         scores = toks[near].astype(np.float32) @ qt
         pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
         picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        self._mark("search", t_srch)
         if self.dsmac is not None:
             t = time.time()
             pk, dinfo = self.dsmac(q, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE)
@@ -161,34 +170,44 @@ class Localiser:
                 nearest = [int(np.argmin((en - a) ** 2 + (nn - b) ** 2)) for a, b in zip(pe, pn)]
                 pk = [(la, lo, float(scores[j])) for (la, lo, _), j in zip(pk, nearest)]
             cands, src = interleave(cands, pk, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
+            self._mark("dsmac", t)
             cands = cands[:pool]
             if info is not None:
                 info.update(dinfo, dsmac_s=round(time.time() - t, 3),
                             dsmac_in_pool=sum(s == "d" for s in src[:pool]))
         if self.reranker is not None:
+            t_rr = time.time()
             cands, rinfo = self.reranker(q, g, cands)
+            self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
         return g, cands[:settings.TOP_K]
 
     # -- fine ---------------------------------------------------------------------
     def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, t0=None):
+        t_r = time.time()
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
+        self._mark("render", t_r)
         if smask.mean() < 0.2:
             return None, None
         r2 = None
         if self.matcher2 is not None:  # cascade: the second matcher first; an accept there skips MATCHER
+            t_m2 = time.time()
             p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
             r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
                                        min_inliers=(settings.MIN_INLIERS_DISK if settings.MATCHER2 == "disk_lg"
                                                     else settings.MIN_INLIERS2))
+            self._mark("m2", t_m2)
             if r2["ok"]:
                 return None, r2
             # the MATCHER pass of this candidate would start past the deadline: skip it (the SP+LG result stands)
             if self.cancel.is_set() or (t0 is not None and time.time() - t0 > settings.DEADLINE_S):
                 return None, r2
+        t_m1 = time.time()
         p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
-        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
+        r1 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc)
+        self._mark("m1", t_m1)
+        return r1, r2
 
     def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, min_inliers=None):
         """Filtering, homography, UAV position and acceptance checks for one candidate's matches."""
@@ -224,9 +243,12 @@ class Localiser:
     def localise(self, image_path, meta, t0=None):
         """Returns (status, lat, lon, confidence, info). status is 'match' or 'no_match'."""
         t0 = t0 or time.time()
+        self._tl, self._t0 = [("start", round(time.time() - t0, 3), round(time.time() - t0, 3))], t0
         lat_sc, lon_sc = fnum(meta, "lat_sc"), fnum(meta, "lon_sc")
+        t_p = time.time()
         q = prepare(meta, image_path)
-        info = {}
+        self._mark("prepare", t_p)
+        info = {"tl": self._tl}
         g, cands = self.candidates(q, lat_sc, lon_sc, info)
         info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
         if not cands:
