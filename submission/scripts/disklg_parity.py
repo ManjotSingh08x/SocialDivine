@@ -11,7 +11,7 @@ import time
 import numpy as np
 import torch
 
-sys.path.insert(0, os.path.expanduser("~/SocialDivine-disk/submission/code"))
+sys.path.insert(0, os.path.expanduser("" + os.environ.get("SD_CODE", "~/SocialDivine-trt/submission/code") + ""))
 from fre import feats, lgtrain  # noqa: E402  (Akul's working copy: disk_weights="epipolar")
 from sd.disklg import DiskLG  # noqa: E402
 
@@ -60,8 +60,10 @@ for v in variants:
     worst_s = worst_d = worst_ms = 0.0
     for i in range(n):
         a, ma, b, mb = (Z[f"{k}_{i}"] for k in ("q", "qm", "s", "sm"))
+        torch.backends.cudnn.benchmark = False      # the reference always runs with default cuDNN heuristics
         q, s, (r0, r1, rs) = ref_match(a, ma, b, mb)
-        fq, fs = m.extract(a, ma), m.extract(b, mb)
+        torch.backends.cudnn.benchmark = "bench" in v.split("+")
+        fq, fs = m.extract(a, ma), m.extract(b, mb, crop=True)
         kq, sq, dq = cmp_feats(q, fq)
         ks, ss, ds = cmp_feats(s, fs)
         m._q = None

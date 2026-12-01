@@ -16,6 +16,7 @@ Implementations (settings.DISK_LG_IMPL, "+"-joined flags):
   fp16     U-Net in float16 (channels-last). NOT bit-identical: checked on downstream decisions only.
   lg16     LightGlue in float16 autocast (its mp flag). NOT bit-identical.
   trt      the U-Net as a TensorRT fp16 engine (sd/disklg/trt_unet.py). NOT bit-identical.
+  bench    torch.backends.cudnn.benchmark = True (process-wide): cuDNN picks conv algorithms by timing.
   trt32    the U-Net as a TensorRT fp32 engine. NOT bit-identical (other kernels / summation order).
   Any TensorRT failure (no tensorrt, build / load error) falls back to the PyTorch U-Net and is logged.
 """
@@ -94,10 +95,12 @@ class DiskLG:
         flags = set(str(impl).split("+"))
         if fp16:
             flags.add("fp16")
-        unknown = flags - {"ref", "exact", "graph", "fp16", "lg16", "trt", "trt32"}
+        unknown = flags - {"ref", "exact", "graph", "fp16", "lg16", "trt", "trt32", "bench"}
         if unknown:
             raise ValueError(f"DISK_LG_IMPL flags {unknown}")
         self.flags = flags
+        if "bench" in flags:  # cuDNN autotuned conv algorithms (process-wide); checked by scripts/disklg_parity.py
+            torch.backends.cudnn.benchmark = True
         self.disk = DISK.from_pretrained(disk_weights, device=self.device).eval()
         conf = {"filter_threshold": filter_threshold, "input_dim": 128, "weights": None}
         if not adaptive:
