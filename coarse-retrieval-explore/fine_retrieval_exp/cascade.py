@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Jetson-viable two-stage fine-retrieval cascade:
+  Stage 1: DISK + LightGlue on top-16 coarse candidates (first_accepted).
+  Stage 2: ONLY if all 16 candidates are rejected, run XoFTR on ONLY the top-4
+           coarse candidates (max_inliers + top1/top2 inlier ratio gate).
+
+Why this logic:
+  - 80-83% of frames pass in Stage 1 and never invoke XoFTR (0 ms fallback cost).
+  - Capping Stage 2 to top-4 keeps Jetson Orin NX 15 W amortized overhead low
+    (~+0.25-0.28 s/frame) while cutting distractor exposure (0/38 FP on
+    no-GT-in-4-candidates stress test).
+  - Requiring `top1_inliers / max(1, top2_inliers) >= 1.4` rejects spurious
+    multi-candidate XoFTR false positives (where distractors tie at 1.04-1.23).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import os
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class CascadeConfig:
+    """Operating point for Stage 1 (DISK+LG) -> Stage 2 (XoFTR) cascade."""
+    stage1_k: int = 16
+    stage1_thr: int = 80       # 80 for lg_disk_epipolar_v1; 120 for lg_disk_pilot_p67
+    fallback_k: int = 4
+    fallback_thr: int = 25
+    fallback_min_ratio: float = 1.4
+
+
+@dataclass(frozen=True)
+class CascadeDecision:
+    answered: bool
+    stage: str                 # "stage1" | "fallback_xoftr" | "rejected"
+    cand_index: int            # 0-based index in the candidate list (-1 if rejected)
+    inliers: int
+    est_lat: float
+    est_lon: float
+    top1_top2_ratio: float = float("nan")
+
+
+def _valid_mask(
+    fail: np.ndarray,
+    inliers: np.ndarray,
+    est_lat: np.ndarray,
+    est_lon: np.ndarray,
+    thr: int,
+) -> np.ndarray:
+    """Candidates passing all non-inlier geometric gates ((fail & ~1) == 0), finite coords, and inliers >= thr."""
+    fail = np.asarray(fail, dtype=np.int64)
+    inliers = np.nan_to_num(np.asarray(inliers, dtype=np.float64), nan=0.0)
+    est_lat = np.asarray(est_lat, dtype=np.float64)
+    est_lon = np.asarray(est_lon, dtype=np.float64)
+    finite = np.isfinite(est_lat) & np.isfinite(est_lon) & (np.abs(est_lat) <= 90.0) & (np.abs(est_lon) <= 180.0)
+    return finite & (fail >= 0) & ((fail & ~1) == 0) & (inliers >= float(thr))
+
+
+def select_stage1(
+    z: Mapping[str, Any],
+    k_cap: int = 16,
+    thr: int = 80,
+) -> Optional[CascadeDecision]:
+    """Stage 1: first_accepted over the top `k_cap` candidates."""
+    inliers = np.asarray(z["inliers"])
+    n = min(int(k_cap), len(inliers))
+    if n <= 0:
+        return None
+    ok = _valid_mask(z["fail"][:n], inliers[:n], z["est_lat"][:n], z["est_lon"][:n], thr)
+    hits = np.flatnonzero(ok)
+    if len(hits) == 0:
+        return None
+    j = int(hits[0])
+    return CascadeDecision(
+        answered=True,
+        stage="stage1",
+        cand_index=j,
+        inliers=int(inliers[j]),
+        est_lat=float(z["est_lat"][j]),
+        est_lon=float(z["est_lon"][j]),
+    )
+
+
+def select_stage2_xoftr(
+    z: Mapping[str, Any],
+    k_cap: int = 4,
+    thr: int = 25,
+    min_ratio: float = 1.4,
+) -> Optional[CascadeDecision]:
+    """Stage 2 (XoFTR): max_inliers over top `k_cap` candidates + top1/top2 ratio gate."""
+    inliers_all = np.asarray(z["inliers"], dtype=np.float64)
+    n = min(int(k_cap), len(inliers_all))
+    if n <= 0:
+        return None
+    inls = inliers_all[:n]
+    ok = _valid_mask(z["fail"][:n], inls, z["est_lat"][:n], z["est_lon"][:n], thr)
+    hits = np.flatnonzero(ok)
+    if len(hits) == 0:
+        return None
+
+    j = int(hits[int(np.argmax(inls[hits]))])
+    finite_inls = np.sort(np.nan_to_num(inls, nan=0.0))[::-1]
+    top1 = float(finite_inls[0]) if len(finite_inls) >= 1 else 0.0
+    top2 = float(finite_inls[1]) if len(finite_inls) >= 2 else 0.0
+    ratio = top1 / max(1.0, top2)
+    if ratio < float(min_ratio):
+        return None
+
+    return CascadeDecision(
+        answered=True,
+        stage="fallback_xoftr",
+        cand_index=j,
+        inliers=int(inls[j]),
+        est_lat=float(z["est_lat"][j]),
+        est_lon=float(z["est_lon"][j]),
+        top1_top2_ratio=ratio,
+    )
+
+
+def decide_from_caches(
+    z_stage1: Mapping[str, Any],
+    z_fallback: Optional[Mapping[str, Any]],
+    cfg: CascadeConfig = CascadeConfig(),
+) -> CascadeDecision:
+    """Evaluate the strict Stage 1 (k=16) -> Stage 2 XoFTR (k=4) cascade on cached outputs."""
+    d1 = select_stage1(z_stage1, k_cap=cfg.stage1_k, thr=cfg.stage1_thr)
+    if d1 is not None:
+        return d1
+    if z_fallback is not None:
+        d2 = select_stage2_xoftr(
+            z_fallback,
+            k_cap=cfg.fallback_k,
+            thr=cfg.fallback_thr,
+            min_ratio=cfg.fallback_min_ratio,
+        )
+        if d2 is not None:
+            return d2
+    return CascadeDecision(
+        answered=False,
+        stage="rejected",
+        cand_index=-1,
+        inliers=0,
+        est_lat=float("nan"),
+        est_lon=float("nan"),
+    )
+
+
+def run_live_cascade(
+    candidates: Sequence[Any],
+    eval_stage1_one: Callable[[Any], Mapping[str, Any]],
+    eval_fallback_batch: Callable[[Sequence[Any]], Mapping[str, Any]],
+    cfg: CascadeConfig = CascadeConfig(),
+) -> CascadeDecision:
+    """Live fail-fast cascade wrapper for deployment (e.g. Jetson Orin NX).
+
+    - Evaluates `eval_stage1_one(cand)` one by one up to `cfg.stage1_k` (default 16)
+      and stops immediately on the first accepted candidate (never calling Stage 2).
+    - Only if ALL `cfg.stage1_k` candidates are rejected, calls `eval_fallback_batch`
+      on ONLY `candidates[:cfg.fallback_k]` (default top-4).
+    """
+    n1 = min(int(cfg.stage1_k), len(candidates))
+    for i in range(n1):
+        r = eval_stage1_one(candidates[i])
+        ok = _valid_mask(
+            np.array([r["fail"]]),
+            np.array([r["inliers"]]),
+            np.array([r["est_lat"]]),
+            np.array([r["est_lon"]]),
+            cfg.stage1_thr,
+        )
+        if bool(ok[0]):
+            return CascadeDecision(
+                answered=True,
+                stage="stage1",
+                cand_index=i,
+                inliers=int(r["inliers"]),
+                est_lat=float(r["est_lat"]),
+                est_lon=float(r["est_lon"]),
+            )
+
+    top_fb = list(candidates[: min(int(cfg.fallback_k), len(candidates))])
+    if not top_fb:
+        return CascadeDecision(False, "rejected", -1, 0, float("nan"), float("nan"))
+
+    z_fb = eval_fallback_batch(top_fb)
+    d2 = select_stage2_xoftr(
+        z_fb,
+        k_cap=len(top_fb),
+        thr=cfg.fallback_thr,
+        min_ratio=cfg.fallback_min_ratio,
+    )
+    if d2 is not None:
+        return d2
+    return CascadeDecision(False, "rejected", -1, 0, float("nan"), float("nan"))
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 12742000.0 * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _competition_points(err_sigma: float) -> float:
+    if err_sigma <= 1.0:
+        return 10.0
+    if err_sigma <= 2.0:
+        return 6.0
+    if err_sigma <= 4.0:
+        return 3.0
+    if err_sigma <= 8.0:
+        return 0.0
+    return -20.0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage1-dir", required=True, help="Directory of Stage-1 per-frame .npz caches")
+    ap.add_argument("--fallback-dir", default=None, help="Directory of Stage-2 XoFTR per-frame .npz caches")
+    ap.add_argument("--frames-csv", required=True, help="Reference milestone frames_*.csv (for frame_ids & sigma_m)")
+    ap.add_argument("--meta-csv", required=True, help="d1 metadata.csv (for lat_gtruth / lon_gtruth)")
+    ap.add_argument("--stage1-k", type=int, default=16)
+    ap.add_argument("--stage1-thr", type=int, default=80)
+    ap.add_argument("--fallback-k", type=int, default=4)
+    ap.add_argument("--fallback-thr", type=int, default=25)
+    ap.add_argument("--fallback-min-ratio", type=float, default=1.4)
+    a = ap.parse_args(argv)
+
+    cfg = CascadeConfig(
+        stage1_k=a.stage1_k,
+        stage1_thr=a.stage1_thr,
+        fallback_k=a.fallback_k,
+        fallback_thr=a.fallback_thr,
+        fallback_min_ratio=a.fallback_min_ratio,
+    )
+    meta = {
+        (r.get("frame_id") or os.path.splitext(r.get("filename", ""))[0]): r
+        for r in csv.DictReader(open(a.meta_csv))
+    }
+    rows = list(csv.DictReader(open(a.frames_csv)))
+    fids = sorted({r["frame_id"] for r in rows})
+    sig_by_fid = {r["frame_id"]: float(r["sigma_m"]) for r in rows}
+
+    tot_pts, n_ans, n_le1, n_wrong = 0.0, 0, 0, 0
+    stage_counts = {"stage1": 0, "fallback_xoftr": 0, "rejected": 0}
+    for fid in fids:
+        p1 = os.path.join(a.stage1_dir, f"{fid}.npz")
+        if not os.path.exists(p1):
+            continue
+        z1 = np.load(p1, allow_pickle=True)
+        z2 = None
+        if a.fallback_dir:
+            p2 = os.path.join(a.fallback_dir, f"{fid}.npz")
+            if os.path.exists(p2):
+                z2 = np.load(p2, allow_pickle=True)
+        dec = decide_from_caches(z1, z2, cfg)
+        stage_counts[dec.stage] += 1
+        if dec.answered:
+            m = meta[fid]
+            esig = _haversine_m(dec.est_lat, dec.est_lon, float(m["lat_gtruth"]), float(m["lon_gtruth"])) / sig_by_fid[fid]
+            tot_pts += _competition_points(esig)
+            n_ans += 1
+            n_le1 += int(esig <= 1.0)
+            n_wrong += int(esig > 8.0)
+
+    n = len(fids)
+    print(
+        f"Cascade (s1 k={cfg.stage1_k} thr={cfg.stage1_thr} -> xoftr k={cfg.fallback_k} thr={cfg.fallback_thr} r12>={cfg.fallback_min_ratio}): "
+        f"pts={tot_pts/n:.3f} | ans={n_ans}/{n} ({n_ans/n:.1%}) | <=1sig={n_le1/n:.1%} | wrong={n_wrong}/{n} | stages={stage_counts}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
