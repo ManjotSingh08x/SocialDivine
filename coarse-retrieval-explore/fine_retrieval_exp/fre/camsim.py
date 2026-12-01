@@ -3,8 +3,8 @@ exact ground-truth homography between them. This replaces "warp a crop and call 
 query goes through is reproduced with the production code.
 
 Per pair:
-  1. Camera: altitude (log-uniform over the validation frames' altitude range; that variation is what changes the
-     query GSD from ~0.4 to several m/px), yaw uniform, pitch / roll from the validation frames' spread, intrinsics K
+  1. Camera: altitude (log-uniform over a fixed range, default 100-2500 m, plus a share drawn from the high band;
+     that variation is what changes the query GSD from ~0.3 to ~6 m/px), yaw uniform, pitch / roll from the validation frames' spread, intrinsics K
      and distortion of a validation frame (the same camera model the metadata gives).
   2. Ideal (undistorted pinhole) sensor image rendered from the satellite map through the flat-ground camera model
      (cre.vendor.query conventions: NED, R = Rz(yaw) Ry(pitch) Rx(roll) @ R_BODY_FROM_CAM, ground at AGL), from a
@@ -34,6 +34,7 @@ import numpy as np
 from . import thermal
 
 META_ERR = dict(alt_frac=0.02, yaw_deg=1.5, tilt_deg=0.5)   # metadata vs truth (guesses; documented in README)
+WIDE_META_ERR = dict(alt_frac=0.08, yaw_deg=6.0, tilt_deg=2.0)
 
 
 # ---- production query preparation, in memory ----------------------------------------------------------------------
@@ -122,7 +123,12 @@ def sample_camera(cam, rng, alt=None):
     """cam: fre.sites camera model (from validation metadata). -> dict of true camera parameters."""
     i = int(rng.integers(len(cam["K"])))
     lo, hi = cam["alt_range"]
-    a = alt if alt is not None else math.exp(rng.uniform(math.log(lo), math.log(hi)))
+    if alt is not None:
+        a = alt
+    elif cam.get("p_high", 0) > 0 and rng.random() < cam["p_high"]:
+        a = rng.uniform(*cam["high_range"])                       # oversampled high band (uniform in altitude)
+    else:
+        a = math.exp(rng.uniform(math.log(lo), math.log(hi)))     # log-uniform: even coverage of GSD octaves
     return dict(K=np.array(cam["K"][i], float), dist=np.array(cam["dist"][i], float), w=int(cam["wh"][0]),
                 h=int(cam["wh"][1]), alt=a, yaw=rng.uniform(0, 360),
                 pitch=float(rng.normal(0, cam["tilt_std"][0])), roll=float(rng.normal(0, cam["tilt_std"][1])))
@@ -136,6 +142,8 @@ def tile_m_for(cam, alt):
 def metadata_of(c, rng, err=META_ERR):
     """What the metadata would say: true parameters plus errors. -> meta dict as cre.vendor.query expects (strings
     are not needed: fnum accepts floats)."""
+    if err is None:
+        err = META_ERR
     K, d = c["K"], c["dist"]
     return {"cam_fx": K[0, 0], "cam_fy": K[1, 1], "cam_cx": K[0, 2], "cam_cy": K[1, 2],
             "cam_k1": d[0], "cam_k2": d[1], "cam_p1": d[2], "cam_p2": d[3], "cam_k3": d[4] if len(d) > 4 else 0.0,
@@ -149,7 +157,7 @@ def footprint_radius_m(c):
 
 
 def simulate(maps, lat, lon, c, rng, margin_ov, match_upsample, cam, modality="thermal", thermal_cfg=None,
-             translator=None, meta_err=META_ERR, return_debug=False):
+             translator=None, meta_err=None, return_debug=False):
     """One pair at nadir (lat, lon) with true camera c. maps: object with render(lat, lon, gsd, w, h) -> (img, valid)
     (cre.vendor.mapsrc.MapSet). margin_ov: {"crop_margin": m, "gsd_margin": g or None}. -> dict or None if the
     renders are not usable (outside the map, camera sees no ground, ...)."""
@@ -190,7 +198,7 @@ def simulate(maps, lat, lon, c, rng, margin_ov, match_upsample, cam, modality="t
     raw = np.round(rng.uniform(2000, 20000) + x * span).astype(np.float32)          # uint16-like counts
 
     # 4. production preparation with metadata attitude
-    meta = metadata_of(c, rng, meta_err)
+    meta = metadata_of(c, rng, META_ERR if meta_err is None else meta_err)
     try:
         q = prepare_raw(meta, raw)
     except ValueError:
