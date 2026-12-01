@@ -1,0 +1,92 @@
+import math
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from cascade import CascadeConfig, decide_from_caches, run_live_cascade, select_stage1, select_stage2_xoftr
+
+
+def _make_cache(inliers, fail=None, lat=27.0, lon=71.0):
+    n = len(inliers)
+    return {
+        "inliers": np.array(inliers, dtype=np.int32),
+        "fail": np.zeros(n, dtype=np.int32) if fail is None else np.array(fail, dtype=np.int32),
+        "est_lat": np.full(n, lat, dtype=np.float64),
+        "est_lon": np.full(n, lon, dtype=np.float64),
+    }
+
+
+def test_stage1_hit_within_top16_skips_fallback():
+    z1 = _make_cache([10] * 15 + [120] + [200] * 16)
+    z2 = _make_cache([100, 10, 10, 10])
+    d = decide_from_caches(z1, z2, CascadeConfig(stage1_k=16, stage1_thr=120))
+    assert d.answered and d.stage == "stage1" and d.cand_index == 15 and d.inliers == 120
+
+
+def test_stage1_ignores_candidates_beyond_top16():
+    # Hit at index 16 (17th candidate) must NOT be accepted when stage1_k=16
+    z1 = _make_cache([10] * 16 + [300])
+    assert select_stage1(z1, k_cap=16, thr=80) is None
+
+
+def test_fallback_only_sees_top4_and_enforces_ratio_gate():
+    # Clear true match at index 2 (inliers=35 vs runner-up 18 -> ratio=1.94 >= 1.4)
+    z_ok = _make_cache([12, 18, 35, 10, 200])
+    d_ok = select_stage2_xoftr(z_ok, k_cap=4, thr=25, min_ratio=1.4)
+    assert d_ok is not None and d_ok.cand_index == 2 and d_ok.inliers == 35
+
+    # Tied distractors in top-4 (29 vs 27 -> ratio=1.07 < 1.4) must be rejected,
+    # even though index 4 (outside top-4) has 200 inliers!
+    z_fp = _make_cache([29, 27, 15, 12, 200])
+    assert select_stage2_xoftr(z_fp, k_cap=4, thr=25, min_ratio=1.4) is None
+
+
+def test_non_inlier_gate_failure_rejected():
+    # fail=2 (bit 1 set, non-inlier geometric failure) must be rejected
+    z1 = _make_cache([250, 10], fail=[2, 0])
+    assert select_stage1(z1, k_cap=16, thr=80) is None
+    # fail=1 (bit 0 only = inlier-count bit from default thr) is allowed if inliers >= thr
+    z1_ok = _make_cache([90, 10], fail=[1, 0])
+    d = select_stage1(z1_ok, k_cap=16, thr=80)
+    assert d is not None and d.cand_index == 0
+
+
+def test_live_cascade_fail_fast_and_top4_slicing():
+    cfg = CascadeConfig(stage1_k=16, stage1_thr=80, fallback_k=4, fallback_thr=25, fallback_min_ratio=1.4)
+    cands = list(range(32))
+
+    # Case 1: Stage 1 accepts at index 3 -> Stage 2 is NEVER called
+    s1_seen, fb_seen = [], []
+
+    def s1_hit(c):
+        s1_seen.append(c)
+        return {"fail": 0, "inliers": 95 if c == 3 else 5, "est_lat": 27.1, "est_lon": 71.2}
+
+    def fb_never(cs):
+        fb_seen.extend(cs)
+        return _make_cache([100, 0, 0, 0])
+
+    d1 = run_live_cascade(cands, s1_hit, fb_never, cfg)
+    assert d1.stage == "stage1" and d1.cand_index == 3
+    assert s1_seen == [0, 1, 2, 3]
+    assert fb_seen == []
+
+    # Case 2: All 16 Stage-1 candidates fail -> Stage 2 gets strictly top-4
+    s1_seen.clear()
+    fb_seen.clear()
+
+    def s1_all_fail(c):
+        s1_seen.append(c)
+        return {"fail": 0, "inliers": 10, "est_lat": 27.1, "est_lon": 71.2}
+
+    def fb_top4(cs):
+        fb_seen.extend(cs)
+        return _make_cache([14, 38, 12, 10])
+
+    d2 = run_live_cascade(cands, s1_all_fail, fb_top4, cfg)
+    assert d2.stage == "fallback_xoftr" and d2.cand_index == 1
+    assert s1_seen == list(range(16))
+    assert fb_seen == [0, 1, 2, 3]
+    assert math.isclose(d2.top1_top2_ratio, 38.0 / 14.0)
