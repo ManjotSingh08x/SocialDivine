@@ -306,7 +306,8 @@ class Localiser:
                 r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc,
                                            min_inliers=m2_thr)
                 self._mark("m2", t_m2)
-                slow2 = max(slow2, time.time() - t)
+                if tried2:  # the first candidate also extracts the query features once: not a per-candidate cost
+                    slow2 = max(slow2, time.time() - t)
                 tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
                                round(r2.get("rot", 0.0), 1), r2.get("fail", ["nofit"]), r2.get("lat"), r2.get("lon")))
                 if r2["ok"]:
