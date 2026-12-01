@@ -83,6 +83,6 @@ query frame (thermal, native@cover preview)
 - `results/<split>/<id>/` and `results/<split>/<id>+dsmac/`: per-run `frames.csv`, `summary.json` (timings, resources), DSMAC `cache/`; `results/<split>/sweeps/<family>/` tune sweeps. `results/` is git-ignored.
 - `configs/caevl/frozen/`: frozen config per family and its `+dsmac` variant; `configs/sweeps/caevl/`: tune sweep specs.
 - `RESULTS_caevl.md` (and `.csv`): CAEVL + DSMAC test table, written by `scripts/caevl_report.py`.
-- `fusion_sweep/`: code and README; `fusion_sweep/frozen/<row>_<W>.json` frozen fusion choices; `fusion_sweep/results/<split>/` match outputs and CSVs, `fusion_sweep/results/RESULTS_fusion_sweep.md` the report.
+- `fusion_sweep/`: code and README; `fusion_sweep/frozen/<row>_<W>.json` frozen fusion choices; `fusion_sweep/results/<split>/` match outputs and CSVs, `fusion_sweep/RESULTS.md` the report (tracked; everything under `results/` is git-ignored raw data).
 - Logs: `processed_data/logs/<step>.log` (step output of `kratos_run.sh`), `fusion_sweep/results/<split>/logs/` (match progress, `match.done`).
 - `kratos_run.sh` steps: `devset tiles dino caevl sweep freeze dsmac test report` (CAEVL experiment), then `materialise fs_match_tune fs_select fs_match_test fs_test fs_report` (fusion sweep).

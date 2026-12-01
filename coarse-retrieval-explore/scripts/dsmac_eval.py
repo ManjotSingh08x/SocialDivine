@@ -38,13 +38,97 @@ if CRE_ROOT not in sys.path:
 
 from cre import config  # noqa: E402
 from cre.vendor import geo  # noqa: E402
-from cre.vendor.mapsrc import MapSet  # noqa: E402
-from cre.dsmac import MAX_PEAKS, correlate_disc, peaks, score_maps  # noqa: E402,F401
 
 KS = (1, 8, 16, 32, 64)
+MAX_PEAKS = 200
+
+
+def _fft_corr(A: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
+    """sum_{u,v} A[y+u, x+v] * conj(K[u, v]) for every top-left (y, x), circular (caller masks the wrap)."""
+    H, W = A.shape
+    Kp = torch.zeros((H, W), dtype=K.dtype, device=K.device)
+    Kp[: K.shape[0], : K.shape[1]] = K
+    return torch.fft.ifft2(torch.fft.fft2(A) * torch.conj(torch.fft.fft2(Kp)))
+
+
+def _grad(img: torch.Tensor):
+    x = img[None, None]
+    k = cv2.getGaussianKernel(7, 1.0)
+    g = torch.tensor(k @ k.T, dtype=img.dtype, device=img.device)[None, None]
+    x = F.conv2d(F.pad(x, (3, 3, 3, 3), mode="replicate"), g)
+    sx = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=img.dtype, device=img.device)[None, None] / 8
+    gx = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), sx)[0, 0]
+    gy = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), sx.transpose(-1, -2))[0, 0]
+    return gx, gy
+
+
+def score_maps(I: torch.Tensor, Vi: torch.Tensor, T: torch.Tensor, Vt: torch.Tensor, variants):
+    """I, Vi: map (H, W) float / valid; T, Vt: template (h, w). Returns {variant: (H-h+1, W-w+1) score}, overlap."""
+    H, W = I.shape
+    h, w = T.shape
+    M = Vt.float()
+    n = M.sum().clamp_min(1)
+    Ii = I * Vi
+    out = {}
+    valid_frac = (_fft_corr(Vi.float().to(torch.complex64), M.to(torch.complex64)).real / n)
+    for v in variants:
+        if v in ("raw", "grad"):
+            if v == "raw":
+                a, t = Ii, T
+            else:
+                gx, gy = _grad(I)
+                a = torch.sqrt(gx * gx + gy * gy) * Vi
+                tx, ty = _grad(T)
+                t = torch.sqrt(tx * tx + ty * ty)
+            t0 = (t - (t * M).sum() / n) * M
+            tn = torch.sqrt((t0 * t0).sum()).clamp_min(1e-8)
+            num = _fft_corr(a.to(torch.complex64), t0.to(torch.complex64)).real
+            s1 = _fft_corr(a.to(torch.complex64), M.to(torch.complex64)).real
+            s2 = _fft_corr((a * a).to(torch.complex64), M.to(torch.complex64)).real
+            var = (s2 - s1 * s1 / n).clamp_min(1e-8)
+            out[v] = num / (torch.sqrt(var) * tn)
+        elif v == "orient":
+            gx, gy = _grad(I)
+            mag = torch.sqrt(gx * gx + gy * gy) * Vi
+            ang = torch.atan2(gy, gx)
+            Gi = torch.polar(mag, 2 * ang)
+            tx, ty = _grad(T)
+            tmag = torch.sqrt(tx * tx + ty * ty) * M
+            Gt = torch.polar(tmag, 2 * torch.atan2(ty, tx))
+            num = _fft_corr(Gi, Gt).real
+            e_i = _fft_corr((mag * mag).to(torch.complex64), M.to(torch.complex64)).real.clamp_min(1e-8)
+            e_t = (tmag * tmag).sum().clamp_min(1e-8)
+            out[v] = num / torch.sqrt(e_i * e_t)
+        else:
+            raise ValueError(v)
+    crop = lambda s: s[: H - h + 1, : W - w + 1]  # noqa: E731  (drop circular wrap)
+    return {k: crop(s) for k, s in out.items()}, crop(valid_frac)
+
+
+def peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k: int = MAX_PEAKS):
+    """Greedy NMS over local maxima -> list of (y, x) top-left positions, best first."""
+    S = torch.where(ok, S, torch.full_like(S, -1e9))
+    r = max(1, int(nms_px))
+    row_max = F.max_pool2d(S[None, None], (1, 2 * r + 1), stride=1, padding=(0, r))
+    mx = F.max_pool2d(row_max, (2 * r + 1, 1), stride=1, padding=(r, 0))[0, 0]
+    cand = torch.nonzero((S == mx) & ok)
+    if cand.numel() == 0:
+        return []
+    vals = S[cand[:, 0], cand[:, 1]]
+    order = torch.argsort(vals, descending=True)
+    cand = cand[order][: 20 * k].cpu().numpy()
+    kept = []
+    for y, x in cand:
+        if all((y - a) ** 2 + (x - b) ** 2 > nms_px * nms_px for a, b in kept):
+            kept.append((int(y), int(x)))
+            if len(kept) >= k:
+                break
+    return kept
 
 
 def main(argv=None):
+    from cre.vendor.mapsrc import MapSet
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--split", default="test", choices=["tune", "test"])
     ap.add_argument("--variants", default="raw,grad,orient")
