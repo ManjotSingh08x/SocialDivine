@@ -284,7 +284,50 @@ class Localiser:
             return r["ok"] and r["inliers"] >= settings.STRONG_INLIERS
 
         B = max(1, int(settings.XOFTR_BATCH))
-        if B == 1:  # one candidate at a time (the validated path)
+        if self.matcher2 is not None and settings.FINE_SCHEDULE == "two_pass":
+            m2_thr = settings.MIN_INLIERS_DISK if settings.MATCHER2 == "disk_lg" else settings.MIN_INLIERS2
+            pass1_end = settings.DEADLINE_S - settings.FALLBACK_RESERVE_S
+            crops, slow2 = {}, 0.0
+            # pass 1: MATCHER2 on every candidate in coarse order; the first accept answers the frame
+            for k, (lat_t, lon_t, score) in enumerate(cands):
+                if time.time() - t0 + slow2 > pass1_end or self.cancel.is_set():
+                    info["stopped_at"] = k
+                    break
+                t = time.time()
+                sat, smask = self.maps.render(lat_t, lon_t, g_m, wc, hc)
+                self._mark("render", t)
+                if smask.mean() < 0.2:
+                    slow2 = max(slow2, time.time() - t)
+                    continue
+                if k < settings.FALLBACK_TOPK:
+                    crops[k] = (lat_t, lon_t, score, sat, smask)
+                t_m2 = time.time()
+                p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
+                r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc,
+                                           min_inliers=m2_thr)
+                self._mark("m2", t_m2)
+                slow2 = max(slow2, time.time() - t)
+                tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
+                               round(r2.get("rot", 0.0), 1), r2.get("fail", ["nofit"]), r2.get("lat"), r2.get("lon")))
+                if r2["ok"]:
+                    best2 = dict(r2, rank=k, score=round(score, 4))
+                    break
+            # pass 2, only when pass 1 accepted nothing: MATCHER on the first FALLBACK_TOPK candidates (coarse order)
+            if best2 is None:
+                for k in sorted(crops):
+                    if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
+                        info["stopped_at1"] = k
+                        break
+                    lat_t, lon_t, score, sat, smask = crops[k]
+                    t = time.time()
+                    p0, p1, _ = self.matcher(qimg, qmask, sat, smask)
+                    r = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                    self._mark("m1", t)
+                    slowest = max(slowest, time.time() - t)
+                    if record(k, score, r):
+                        break
+            info["schedule"] = "two_pass"
+        elif B == 1:  # one candidate at a time (the validated path; with MATCHER2: the interleaved cascade)
             for k, (lat_t, lon_t, score) in enumerate(cands):
                 if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
                     info["stopped_at"] = k
