@@ -16,7 +16,7 @@ import numpy as np
 from . import centring, geo, settings
 from .dsmac import interleave, make_dsmac
 from .mapsrc import MapSet, load_index
-from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
+from .models import MinimaMatcher, XoFTRMatcher, make_encoder, pick_device, seed_all, warmup
 from .rerank import make_reranker
 from .query import fnum, prepare
 
@@ -115,7 +115,13 @@ class Localiser:
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
         if settings.MATCHER2:
-            self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
+            if settings.MATCHER2 == "disk_lg":
+                from .disklg import DiskLG
+                self.matcher2 = DiskLG(settings.DISK_LG_WEIGHTS, settings.DISK_LG_CKPT, device=str(pick_device(device)),
+                                       max_kp=settings.DISK_LG_MAX_KP, impl=settings.DISK_LG_IMPL,
+                                       fp16=settings.DISK_LG_FP16)
+            else:
+                self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
             warmup(self.encoder, self.matcher2, log)
 
     # -- coarse ------------------------------------------------------------------
@@ -174,7 +180,8 @@ class Localiser:
         if self.matcher2 is not None:  # cascade: the second matcher first; an accept there skips MATCHER
             p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
             r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
-                                       min_inliers=settings.MIN_INLIERS2)
+                                       min_inliers=(settings.MIN_INLIERS_DISK if settings.MATCHER2 == "disk_lg"
+                                                    else settings.MIN_INLIERS2))
             if r2["ok"]:
                 return None, r2
             # the MATCHER pass of this candidate would start past the deadline: skip it (the SP+LG result stands)

@@ -20,6 +20,15 @@ MATCHER = os.environ.get("SD_MATCHER", "xoftr")
 MATCHER2 = os.environ.get("SD_MATCHER2", "sp_lg")  # 440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s
 SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
 MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
+# MATCHER2 = "disk_lg": DISK + LightGlue retrained on synthetic thermal <-> Cartosat pairs (Akul, fine_retrieval_exp,
+# run lg_disk_epipolar_v1 at 67 %: official DISK "epipolar" weights + retrained LightGlue; 180 tune frames 6.43 points at
+# 30 inliers vs 5.11 for official DISK-LG, safe threshold 80 = 6.55). Vendored in sd/disklg (no kornia / lightglue needed).
+DISK_LG_WEIGHTS = os.path.join(MODELS_DIR, "disklg", "epipolar-save.pth")
+DISK_LG_CKPT = os.path.join(MODELS_DIR, "disklg", "lg_disk_epipolar_v1_p67.pt")
+DISK_LG_MAX_KP = 2048
+DISK_LG_IMPL = "ref"                 # "ref" = kornia 0.9.2 / lightglue maths verbatim (bit-identical to Akul FreLG, 22/22 real pairs) | "fast" (1-ulp descriptor diffs: NOT identical)
+DISK_LG_FP16 = False                 # fp16 U-Net (only with "fast"); not the validated maths
+MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: the run's safe threshold (tune, wrong <= 0.5 %)
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
