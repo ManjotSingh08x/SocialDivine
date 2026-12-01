@@ -90,19 +90,22 @@ def _pad16(x):
 
 class FeatNet(nn.Module):
     def __init__(self, feature="disk", mode="frozen", max_kp=2048, aliked_threshold=0.2,
-                 subpixel=False, det_thr=None, fp16=False):
+                 subpixel=False, det_thr=None, fp16=False, disk_weights="depth"):
         super().__init__()
         import lightglue as L
         if feature not in FEATURES or mode not in MODES:
             raise ValueError(f"feature {feature} / mode {mode}")
         if feature == "sift" and mode != "frozen":
             raise ValueError("SIFT has no learnable weights: stage 1 does not apply (use mode=frozen, train only LG)")
+        if disk_weights not in ("depth", "epipolar"):
+            raise ValueError(f"disk_weights must be 'depth' or 'epipolar', got {disk_weights!r}")
         self.feature, self.mode, self.max_kp = feature, mode, int(max_kp)
         self.subpixel = bool(subpixel)
         self.det_thr = None if det_thr is None else float(det_thr)
         self.fp16 = bool(fp16)
+        self.disk_weights = str(disk_weights)
         if feature == "disk":
-            self.ext = L.DISK(max_num_keypoints=self.max_kp)
+            self.ext = L.DISK(max_num_keypoints=self.max_kp, weights=self.disk_weights)
         elif feature == "aliked":
             self.ext = L.ALIKED(max_num_keypoints=self.max_kp, detection_threshold=aliked_threshold)
         else:
@@ -303,16 +306,19 @@ def drop_invalid(f, mask):
 
 
 def save(path, net, extra=None):
-    torch.save({"feature": net.feature, "mode": net.mode, "max_kp": net.max_kp, "state": net.trainable_state(),
-                **(extra or {})}, path)
+    torch.save({"feature": net.feature, "mode": net.mode, "max_kp": net.max_kp,
+                "disk_weights": getattr(net, "disk_weights", "depth"),
+                "state": net.trainable_state(), **(extra or {})}, path)
 
 
-def load(path_or_feature, max_kp=2048, device="cpu", subpixel=False, det_thr=None, fp16=False):
+def load(path_or_feature, max_kp=2048, device="cpu", subpixel=False, det_thr=None, fp16=False, disk_weights="depth"):
     """Checkpoint path -> trained FeatNet; a bare feature name ("disk"/"aliked"/"sift") -> official frozen FeatNet."""
     if path_or_feature in FEATURES:
-        net = FeatNet(path_or_feature, "frozen", max_kp, subpixel=subpixel, det_thr=det_thr, fp16=fp16)
+        net = FeatNet(path_or_feature, "frozen", max_kp, subpixel=subpixel, det_thr=det_thr, fp16=fp16,
+                      disk_weights=disk_weights)
     else:
         ck = torch.load(path_or_feature, map_location="cpu", weights_only=False)
-        net = FeatNet(ck["feature"], ck["mode"], max_kp, subpixel=subpixel, det_thr=det_thr, fp16=fp16)
+        net = FeatNet(ck["feature"], ck["mode"], max_kp, subpixel=subpixel, det_thr=det_thr, fp16=fp16,
+                      disk_weights=ck.get("disk_weights", disk_weights))
         net.load_trainable_state(ck["state"])
     return net.to(device).eval()

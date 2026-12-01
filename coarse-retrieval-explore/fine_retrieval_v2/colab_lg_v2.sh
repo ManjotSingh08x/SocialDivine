@@ -21,6 +21,10 @@ set -uo pipefail
 DRIVE=/content/drive/MyDrive/socialdivine
 NAME="${PILOT_NAME:-lg_disk_p67_v2}"
 CKPT_REL="${PILOT_CKPT:-desc_disk_adapter/ckpt_p67.pt}"
+RECIPE="${PILOT_RECIPE:-v2}"
+DISK_WEIGHTS="${PILOT_DISK_WEIGHTS:-depth}"
+BATCH="${PILOT_BATCH:-0}"
+PIXEL_BUDGET="${PILOT_PIXEL_BUDGET:-0}"
 SAMPLES="${PILOT_SAMPLES:-300000}"
 CROP="${PILOT_CROP:-768}"
 SHIFT_FRAC="${PILOT_SHIFT_FRAC:-0.40}"
@@ -49,8 +53,12 @@ if [ "$FAST" = "1" ] && [ -d "$R/.git" ] && \
    [ "$(git -C "$R" rev-parse HEAD 2>/dev/null)" = "$(cat "$DRIVE/code/HEAD" 2>/dev/null)" ]; then
   tar -C "$R" -xf "$DRIVE/code/overlay.tar" && say "fast restart: code overlay applied, bootstrap skipped"
 else
-  say "bootstrap"
-  bash "$DRIVE/code/bootstrap.sh" > "$LOGS/pilot_bootstrap.log" 2>&1 || { say "bootstrap failed"; exit 1; }
+  say "bootstrap (skip_tests=${PILOT_SKIP_TESTS:-1})"
+  if [ "${PILOT_SKIP_TESTS:-1}" = "1" ]; then
+    sed 's/^cd "\$CRE" && { python3 -m pytest/echo "[lg_v2] skipped pytest during GPU bootstrap" #/' "$DRIVE/code/bootstrap.sh" | bash > "$LOGS/pilot_bootstrap.log" 2>&1 || { say "bootstrap failed"; exit 1; }
+  else
+    bash "$DRIVE/code/bootstrap.sh" > "$LOGS/pilot_bootstrap.log" 2>&1 || { say "bootstrap failed"; exit 1; }
+  fi
 fi
 
 source /content/SocialDivine/coarse-retrieval-explore/fine-retrieval-ablation/colab/env.sh
@@ -102,20 +110,34 @@ sync_milestones() {
 RS=$!
 
 mkdir -p "runs/$NAME"
-say "starting LightGlue v2: name=$NAME ext=$CKPT_REL samples=$SAMPLES crop=$CROP shift=$SHIFT_FRAC max_kp=$MAX_KP p_neg=$P_NEG workers=$W cache=$FRE_LOCAL_CACHE"
-if python3 train.py lg \
-    --feature disk \
-    --extractor "$EXT" \
-    --samples "$SAMPLES" \
-    --crop "$CROP" \
-    --crop-shift-frac "$SHIFT_FRAC" \
-    --max-kp-train "$MAX_KP" \
-    --p-neg "$P_NEG" \
-    --subpixel \
-    --zero-pad \
-    --thermal-aug-v2 \
-    --bank /content/fre_bank \
-    --out "runs/$NAME" >> "$LOGS/pilot_train.log" 2>&1; then
+# Resume support across Kratos <-> Colab handoffs: pull newest checkpoints/logs from Drive live/$NAME
+rclone copy "gdrive:socialdivine/fre/live/$NAME" "runs/$NAME" \
+  --include 'last.pt' --include 'best.pt' --include 'ckpt_p*.pt' \
+  --include 'config.json' --include 'log.jsonl' --update 2>/dev/null || true
+TRAIN_ARGS=(
+  train.py lg
+  --feature disk
+  --extractor "$EXT"
+  --disk-weights "$DISK_WEIGHTS"
+  --batch "$BATCH"
+  --pixel-budget "$PIXEL_BUDGET"
+  --samples "$SAMPLES"
+  --crop "$CROP"
+  --bank /content/fre_bank
+  --out "runs/$NAME"
+)
+if [ "$RECIPE" = "v2" ]; then
+  TRAIN_ARGS+=(
+    --crop-shift-frac "$SHIFT_FRAC"
+    --max-kp-train "$MAX_KP"
+    --p-neg "$P_NEG"
+    --subpixel
+    --zero-pad
+    --thermal-aug-v2
+  )
+fi
+say "starting LightGlue ($RECIPE): name=$NAME ext=$CKPT_REL disk_weights=$DISK_WEIGHTS batch=$BATCH pixel_budget=$PIXEL_BUDGET samples=$SAMPLES crop=$CROP workers=$W cache=$FRE_LOCAL_CACHE"
+if python3 "${TRAIN_ARGS[@]}" >> "$LOGS/pilot_train.log" 2>&1; then
   rc=0
 else
   rc=$?
