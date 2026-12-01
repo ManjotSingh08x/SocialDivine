@@ -6,7 +6,7 @@
 #   colab/upload.sh derived   # coarse.tar: coarse-retrieval output, standard lists, map_index.json (~110 MB)
 #   colab/upload.sh all       # both. Maps and drone frames are not uploaded: colab/fetch_gdrive.py copies them
 #                             # from the shared Drive folder; the pyramid and weights are rebuilt / downloaded on Colab.
-# Env: COLAB_HOST (default root@colab-gpu; a new runtime may register as colab-gpu-1, see `tailscale status`), DRIVE_ROOT (default /content/drive/MyDrive/socialdivine).
+# Env: COLAB_SESSION (a `colab` CLI session name; overrides COLAB_HOST), COLAB_HOST (default root@colab-gpu; a new runtime may register as colab-gpu-1, see `tailscale status`), DRIVE_ROOT (default /content/drive/MyDrive/socialdivine).
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 abl="$(dirname "$here")"; cre="$(dirname "$abl")"; repo="$(dirname "$cre")"
@@ -16,6 +16,15 @@ BRANCH="${BRANCH:-coarse-retreival-explore}"
 PACK="${PACK_DIR:-$HOME/.cache/socialdivine_colab_pack}"   # local staging outside the repo; safe to delete
 STAGE=/content/stage
 SSHOPT="-o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+if [ -n "${COLAB_SESSION:-}" ]; then   # a `colab` CLI session (colab new -s NAME): ssh / rsync through its proxy
+  mkdir -p "$HOME/.cache/socialdivine_colab_pack"
+  CFG="$HOME/.cache/socialdivine_colab_pack/ssh_config_$COLAB_SESSION"
+  # the runtime accepts one SSH connection at a time: every ssh / rsync call multiplexes over one master connection
+  printf 'Host colab-%s\n  User root\n  ProxyCommand colab ssh --proxy-mode -s %s\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  ControlMaster auto\n  ControlPath ~/.cache/socialdivine_colab_pack/cm-%%h\n  ControlPersist 30m\n  ServerAliveInterval 30\n' \
+    "$COLAB_SESSION" "$COLAB_SESSION" > "$CFG"
+  HOST="colab-$COLAB_SESSION"
+  SSHOPT="-F $CFG -o BatchMode=yes -o ConnectTimeout=60 -o LogLevel=ERROR"
+fi
 SSH=(ssh $SSHOPT "$HOST")          # Colab host keys change with every runtime
 mkdir -p "$PACK/code" "$PACK/data" "$PACK/maps"
 
@@ -36,8 +45,8 @@ put() {
 do_code() {
   git -C "$repo" bundle create "$PACK/code/SocialDivine.bundle" "$BRANCH"          # read-only for the repo
   # uncommitted work on top of the bundle: modified tracked files + untracked, non-ignored files (code only)
-  ( cd "$repo" && { git diff --name-only HEAD; git ls-files -o --exclude-standard; } | sort -u \
-      | grep -v '\.ipynb$' | while read -r p; do [ -f "$p" ] && echo "$p"; done > "$PACK/code/overlay.list" )
+  ( cd "$repo" && { { git diff --name-only HEAD; git ls-files -o --exclude-standard; } | sort -u \
+      | { grep -v '\.ipynb$' || true; } | while IFS= read -r p; do if [ -f "$p" ]; then echo "$p"; fi; done; } > "$PACK/code/overlay.list" || true )
   # (notebooks are left out: saved outputs can hold imagery, and Colab only runs scripts)
   tar -C "$repo" -cf "$PACK/code/overlay.tar" -T "$PACK/code/overlay.list"
   git -C "$repo" rev-parse "$BRANCH" > "$PACK/code/HEAD"

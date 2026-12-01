@@ -32,7 +32,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "no GPU (
 
 # 1. code: bundle (exact branch commit) + overlay (uncommitted laptop work). Re-applied every run (laptop is the source).
 if [ ! -d "$REPO/.git" ]; then git clone -q -b "$BRANCH" "$DRIVE/code/SocialDivine.bundle" "$REPO"; fi
-git -C "$REPO" fetch -q "$DRIVE/code/SocialDivine.bundle" "$BRANCH" && git -C "$REPO" checkout -q -B "$BRANCH" FETCH_HEAD
+git -C "$REPO" fetch -q "$DRIVE/code/SocialDivine.bundle" "$BRANCH" && git -C "$REPO" checkout -q -f -B "$BRANCH" FETCH_HEAD
 tar -C "$REPO" -xf "$DRIVE/code/overlay.tar"
 echo "code at $(git -C "$REPO" rev-parse --short HEAD) + overlay ($(tar -tf "$DRIVE/code/overlay.tar" | wc -l) files)"
 
@@ -46,6 +46,11 @@ link_to_drive() {   # <repo dir> <drive dir>
 link_to_drive "$ABL/results" "$DRIVE/results/ablation"
 link_to_drive "$ABL/frozen" "$DRIVE/frozen"
 link_to_drive "$ABL/weights" "$DRIVE/weights"
+FRE="$CRE/fine_retrieval_exp"                     # DISK training + 9.1 sweep (fine_retrieval_exp/README.md)
+link_to_drive "$FRE/runs" "$DRIVE/fre/runs"       # sites.json, val pairs, desc_* / lg_* checkpoints + log.jsonl
+link_to_drive "$FRE/results" "$DRIVE/fre/results" # per-frame caches, gates, reports, charts
+link_to_drive "$FRE/frozen" "$DRIVE/fre/frozen"   # tune-frozen choices (bring back to git)
+mkdir -p "$DRIVE/fre/bank" "$DRIVE/logs"          # pair bank mirror (the working copy is on local disk: /content/fre_bank)
 
 # 3. python deps (keep Colab's CUDA torch; gdown for the shared folder, rasterio for the pyramid)
 pip install -q -r "$ABL/colab/requirements-colab.txt"
@@ -53,7 +58,16 @@ pip install -q -r "$ABL/colab/requirements-colab.txt"
 # 4. originals: team's shared Drive folder -> MyDrive/socialdivine (Google to Google, CRC-verified) -> local disk
 python3 "$ABL/colab/fetch_gdrive.py" --drive "$DRIVE"
 mkdir -p "$DER/pyramid" "$DER/models/splg" "$DER/drone"
-[ -d "$DRONE/frames" ] || { [ -d "$DER/drone/d1/frames" ] && mkdir -p "$(dirname "$DRONE")" && cp -r "$DER/drone/d1" "$DRONE"; } || true
+# many small files: through the FUSE mount one by one takes ~45 min; rclone in parallel (when the VM has the gdrive
+# remote, i.e. Drive was mounted by drive_mount.sh) takes ~1 min
+RREM="gdrive:${DRIVE#/content/drive/MyDrive/}"
+fast_copy() {   # <drive dir> <local dir>
+  if command -v rclone >/dev/null && rclone listremotes 2>/dev/null | grep -q '^gdrive:$'; then
+    rclone copy "$RREM/${1#$DRIVE/}" "$2" --transfers 32 --checkers 32 && return 0
+  fi
+  cp -r "$1"/. "$2"/
+}
+[ -d "$DRONE/frames" ] || { [ -d "$DER/drone/d1/frames" ] && mkdir -p "$DRONE.part" && fast_copy "$DER/drone/d1" "$DRONE.part" && mv "$DRONE.part" "$DRONE"; } || true
 python3 "$ABL/colab/unpack_inputs.py" --drive "$DRIVE" --repo "$REPO"
 
 # 5. laptop-only derived files (coarse-retrieval output, standard lists, map_index.json): `colab/upload.sh derived`
@@ -66,6 +80,7 @@ fi
 
 # 6. derived: restore from Drive, verify against the laptop's sha256, rebuild / download what is missing, save back
 mkdir -p "$PROC/pyramid" "$PROC/models/splg"
+[ -n "$(ls -A "$PROC/pyramid" 2>/dev/null)" ] || fast_copy "$DER/pyramid" "$PROC/pyramid" 2>/dev/null || true
 cp -rn "$DER/pyramid"/. "$PROC/pyramid"/ 2>/dev/null || true
 cp -rn "$DER/models/splg"/. "$PROC/models/splg"/ 2>/dev/null || true
 bash "$CRE/fine_match_candidates/setup_weights.sh" --minima          # skips files already present
@@ -79,7 +94,7 @@ save_back() {      # <local dir> <drive dir>: copy files Drive lacks or holds at
 }
 save_back "$PROC/pyramid" "$DER/pyramid"
 save_back "$PROC/models/splg" "$DER/models/splg"
-[ -d "$DER/drone/d1/frames" ] || { cp -r "$DRONE" "$DER/drone/d1.part" && mv "$DER/drone/d1.part" "$DER/drone/d1" && echo "saved to Drive: $DER/drone/d1"; }
+[ -d "$DER/drone/d1/frames" ] || { rm -rf "$DER/drone/d1.part"; cp -r "$DRONE" "$DER/drone/d1.part" && mv "$DER/drone/d1.part" "$DER/drone/d1" && echo "saved to Drive: $DER/drone/d1"; }
 date -u +"%Y-%m-%dT%H:%M:%SZ verified against colab/manifest.json" > "$DER/VERIFIED"
 
 # 7. env + tests
@@ -90,5 +105,6 @@ date -u +"%Y-%m-%dT%H:%M:%SZ verified against colab/manifest.json" > "$DER/VERIF
   echo "export TORCH_HOME=\"$ABL/weights/torch\"      # lightglue (T7) weights cached on Drive"
 } > "$ABL/colab/env.sh"
 source "$ABL/colab/env.sh"
-cd "$CRE" && python3 -m pytest -q fine_sweep/tests fine-retrieval-ablation/tests 2>&1 | tail -2
+# tests are a report, not a gate: one numerically flaky test must not stop a runtime's work (seen 2026-11-30)
+cd "$CRE" && { python3 -m pytest -q fine_sweep/tests fine-retrieval-ablation/tests fine_retrieval_exp/tests 2>&1 | tail -3 || echo "WARNING: some tests failed (see above); continuing"; }
 echo "ready: source $ABL/colab/env.sh"
