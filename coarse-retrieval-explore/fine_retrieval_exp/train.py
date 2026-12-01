@@ -110,6 +110,7 @@ def save_cfg(out, a):
         legacy_defaults = {
             "crop_shift_frac": 0.125, "wide_meta_err": False, "p_neg": 0.0,
             "subpixel": False, "zero_pad": False, "thermal_aug_v2": False,
+            "disk_weights": "depth",
         }
         diff = {k: (old.get(k), v) for k, v in cfg.items()
                 if old.get(k) != v
@@ -436,6 +437,8 @@ def spawn_milestone_eval(a, kind, ck, pct, log):
         cmd += ["--extractor", a.extractor]
         if getattr(a, "subpixel", False):
             cmd += ["--subpixel"]
+    if getattr(a, "disk_weights", "depth") != "depth":
+        cmd += ["--disk-weights", a.disk_weights]
     lf = open(os.path.join(os.path.dirname(ck), f"milestone_p{pct}.log"), "a")
     subprocess.Popen(cmd, cwd=HERE, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
     log(event="milestone_eval_started", pct=pct, cmd=" ".join(cmd))
@@ -560,7 +563,8 @@ def cmd_desc(a):
     save_cfg(out, a)
     torch.manual_seed(a.seed)
     device = pick_device(a.device)
-    net = feats.FeatNet(a.feature, a.mode, a.max_kp_train).to(device).train()
+    net = feats.FeatNet(a.feature, a.mode, a.max_kp_train,
+                        disk_weights=getattr(a, "disk_weights", "depth")).to(device).train()
     params = net.trainable_parameters()
     log = JLog(out)
     vp = val_pairs(a)
@@ -674,7 +678,7 @@ def cmd_lg(a):
     torch.manual_seed(a.seed)
     device = pick_device(a.device)
     ext = feats.load(a.feature if a.extractor == "official" else a.extractor, a.max_kp_train, device,
-                     subpixel=getattr(a, "subpixel", False))
+                     subpixel=getattr(a, "subpixel", False), disk_weights=getattr(a, "disk_weights", "depth"))
     if ext.feature != a.feature:
         raise SystemExit(f"--feature {a.feature} but the extractor checkpoint is {ext.feature}")
     lg = lgtrain.make_lg(a.feature, device=device, flash=a.flash).train()   # fused masked attention (SDPA)
@@ -718,7 +722,8 @@ def cmd_lg(a):
         return {**v, "_score": v["val_answer_ok"] + 1e-3 * v["val_prec"]}
 
     def save_best(info, path=None):
-        torch.save({"lg": lg.state_dict(), "feature": a.feature, "extractor": a.extractor, "step": info["seen"],
+        torch.save({"lg": lg.state_dict(), "feature": a.feature, "extractor": a.extractor,
+                    "disk_weights": getattr(a, "disk_weights", "depth"), "step": info["seen"],
                     **info}, path or os.path.join(out, "best.pt"))
 
     train_stage(a, out, "lg", _Net(lg, "lg"), params, stage_fn, val_fn, save_best, vp, log)
@@ -800,6 +805,8 @@ def main(argv=None):
                        help="zero-pad batched extractor inputs (matches single-image _pad16 instead of replicate)")
         p.add_argument("--thermal-aug-v2", action="store_true",
                        help="enable edge-preserving thermal-domain GPU augmentation v2 on bank queries")
+        p.add_argument("--disk-weights", choices=("depth", "epipolar"), default="depth",
+                       help="DISK pretrained weights ('depth' or 'epipolar')")
         p.add_argument("--ckpt-every", type=float, default=0.05,
                        help="resumable checkpoint (last.pt, overwritten) every this fraction of the budget + FRE_SYNC_CMD")
         p.add_argument("--workers", type=int, default=-1, help="DataLoader workers (-1: from the hardware)")

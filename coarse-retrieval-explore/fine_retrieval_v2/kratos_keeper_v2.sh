@@ -80,6 +80,56 @@ find_session_endpoint() {
   return 1
 }
 
+handoff_from_kratos() {
+  local name="$1"
+  [ "$name" = "lg_disk_official_v2" ] || return 0
+  local fre_dir
+  fre_dir="$(cd -- "$HERE/../fine_retrieval_exp" && pwd)"
+  local run_dir="$fre_dir/runs/$name"
+  date -u +%FT%TZ > "$PACK/handed_off_$name"
+
+  if tmux has-session -t lg_v2_kratos 2>/dev/null; then
+    say "[$name] Colab GPU granted! Gracefully stopping Kratos interim session lg_v2_kratos for checkpoint handoff..."
+    local pane_pid
+    pane_pid=$(tmux list-panes -t lg_v2_kratos -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)
+    if [ -n "$pane_pid" ]; then
+      # Signal child python/script processes cleanly by exact PID (never pkill -f)
+      local child_pids
+      child_pids=$(ps --ppid "$pane_pid" -o pid= 2>/dev/null || true)
+      for cp in $child_pids; do
+        local gkids
+        gkids=$(ps --ppid "$cp" -o pid= 2>/dev/null || true)
+        for gk in $gkids; do kill -TERM "$gk" 2>/dev/null || true; done
+        kill -TERM "$cp" 2>/dev/null || true
+      done
+      kill -TERM "$pane_pid" 2>/dev/null || true
+      for _ in $(seq 15); do
+        tmux has-session -t lg_v2_kratos 2>/dev/null || break
+        sleep 1
+      done
+    fi
+    tmux kill-session -t lg_v2_kratos 2>/dev/null || true
+    say "[$name] Kratos lg_v2_kratos stopped cleanly"
+  fi
+
+  # Clear OWNER lock locally and on Drive so Colab claims immediately without 45-min stale wait
+  rm -f "$run_dir/OWNER"
+  timeout 30 rclone deletefile "gdrive:socialdivine/fre/runs/$name/OWNER" 2>/dev/null || true
+  timeout 30 rclone deletefile "gdrive:socialdivine/fre/live/$name/OWNER" 2>/dev/null || true
+
+  # Flush Kratos's newest checkpoints (last.pt, best.pt, ckpt_p*.pt, log.jsonl, config.json) to Drive
+  if [ -d "$run_dir" ]; then
+    say "[$name] syncing Kratos checkpoints to Drive (live/ & runs/) before Colab resumes..."
+    timeout 240 rclone copy "$run_dir" "gdrive:socialdivine/fre/live/$name" \
+      --include 'last.pt' --include 'best.pt' --include 'ckpt_p*.pt' \
+      --include 'config.json' --include 'log.jsonl' --exclude '*.tmp*' 2>/dev/null || true
+    timeout 240 rclone copy "$run_dir" "gdrive:socialdivine/fre/runs/$name" \
+      --include 'last.pt' --include 'best.pt' --include 'ckpt_p*.pt' \
+      --include 'config.json' --include 'log.jsonl' --exclude '*.tmp*' 2>/dev/null || true
+    say "[$name] handoff sync to Drive complete"
+  fi
+}
+
 relaunch_job() {
   local sess_name="$1"
   local ckpt="$2"
@@ -93,7 +143,7 @@ relaunch_job() {
 
   say "[$name] relaunch #$attempt starting: session=$sess_name recipe=$recipe ckpt=$ckpt samples=$samples"
 
-  until [ "$ckpt" = "official" ] || rclone lsf "gdrive:socialdivine/fre/live/$ckpt" >/dev/null 2>&1; do
+  until [ "$ckpt" = "official" ] || timeout 30 rclone lsf "gdrive:socialdivine/fre/live/$ckpt" >/dev/null 2>&1; do
     say "[$name] waiting for $ckpt on Drive"
     sleep 120
   done
@@ -103,8 +153,16 @@ relaunch_job() {
 
   local gpu_opts=("H100" "A100 --high-mem" "A100" "G4")
   until have_cmd; do
+    if is_genuinely_done "$name"; then
+      say "[$name] completed on Kratos while waiting for Colab GPU; skipping Colab acquisition"
+      return 0
+    fi
     local g out
     for g in "${gpu_opts[@]}"; do
+      if is_genuinely_done "$name"; then
+        say "[$name] completed on Kratos while waiting for Colab GPU; skipping Colab acquisition"
+        return 0
+      fi
       # shellcheck disable=SC2086
       out=$(timeout 400 colab new -s "$sess_name" --gpu $g </dev/null 2>&1 | tail -1)
       if have_cmd; then
@@ -119,6 +177,9 @@ relaunch_job() {
     fi
     sleep "$RETRY_S"
   done
+
+  # Stop Kratos interim trainer (if running) and flush its latest checkpoint to Drive before Colab starts
+  handoff_from_kratos "$name"
 
   local new_ep
   new_ep=$(colab sessions </dev/null 2>/dev/null | awk -v s="[$sess_name]" '$1 == s { print $2; exit }')
@@ -188,6 +249,11 @@ while true; do
     if has_done_marker "$NAME" && ! has_done_event "$NAME"; then
       warn_cnt=$((warn_cnt + 1))
       say "WARNING PREMATURE_DONE [$NAME]: PILOT_DONE_$NAME exists on Drive WITHOUT event='done' in log.jsonl! Holding relaunch until stale marker is inspected/cleared."
+      continue
+    fi
+
+    if [ -f "$PACK/external_owner_$NAME" ]; then
+      alive_cnt=$((alive_cnt + 1))
       continue
     fi
 
