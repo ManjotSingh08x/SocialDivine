@@ -37,6 +37,12 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 FINE_SCHEDULE = "two_pass"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
+# Pass 2 decision = Akul's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
+# the candidate with the most inliers among those passing every non-inlier check with >= FALLBACK_MIN_INLIERS, and only
+# if top-1 / max(1, top-2) inliers over the evaluated crops >= FALLBACK_MIN_RATIO (rejects tied distractors: his stress
+# test 0/38 false positives with no right tile in the top 4).
+FALLBACK_MIN_INLIERS = 25
+FALLBACK_MIN_RATIO = 1.4
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 

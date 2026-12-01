@@ -69,6 +69,23 @@ def nms_topk(scores, e, n, tile_m, k):
     return np.array(picked, dtype=np.int64)
 
 
+def fallback_pick(results, min_inliers, min_ratio):
+    """= fine_retrieval_exp/cascade.py select_stage2_xoftr on evaluate_matches results (coarse order): among the
+    results that pass every check except the inlier count (whose threshold is min_inliers here) and have a position,
+    the one with the most inliers (first on ties); None unless top-1 / max(1, top-2) inliers over ALL results (valid or
+    not) >= min_ratio. Returns (index or None, ratio)."""
+    inls = [float(r.get("inliers") or 0) for r in results]
+    valid = [i for i, r in enumerate(results)
+             if r.get("lat") is not None and "fail" in r and not [f for f in r["fail"] if f != "inliers"]
+             and inls[i] >= float(min_inliers)]
+    if not valid:
+        return None, float("nan")
+    best = max(valid, key=lambda i: (inls[i], -i))
+    srt = sorted(inls, reverse=True)
+    ratio = srt[0] / max(1.0, srt[1] if len(srt) > 1 else 0.0)
+    return (best if ratio >= float(min_ratio) else None), ratio
+
+
 class Localiser:
     _tl, _t0 = None, 0.0
 
@@ -313,8 +330,10 @@ class Localiser:
                 if r2["ok"]:
                     best2 = dict(r2, rank=k, score=round(score, 4))
                     break
-            # pass 2, only when pass 1 accepted nothing: MATCHER on the first FALLBACK_TOPK candidates (coarse order)
-            if best2 is None:
+            # pass 2, only when pass 1 accepted nothing: MATCHER on the first FALLBACK_TOPK candidates (coarse order),
+            # all of them (no early stop), then Akul's ratio-gated max-inliers pick (fallback_pick)
+            if best2 is None and crops:
+                res2 = []
                 for k in sorted(crops):
                     if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
                         info["stopped_at1"] = k
@@ -325,8 +344,17 @@ class Localiser:
                     r = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
                     self._mark("m1", t)
                     slowest = max(slowest, time.time() - t)
-                    if record(k, score, r):
-                        break
+                    r.update(rank=k, score=round(score, 4))
+                    res2.append(r)
+                    tried.append((k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3),
+                                  round(r.get("rot", 0.0), 1), r.get("fail", ["nofit"]), r.get("lat"), r.get("lon")))
+                pick, r12 = fallback_pick(res2, settings.FALLBACK_MIN_INLIERS, settings.FALLBACK_MIN_RATIO)
+                info["fallback_ratio"] = round(r12, 3)
+                if pick is not None:
+                    best = dict(res2[pick], ok=True, fail=[])
+                    info["by"] = settings.MATCHER + "_fallback"
+                elif res2:
+                    best = dict(max(res2, key=lambda r: r["inliers"]), ok=False)
             info["schedule"] = "two_pass"
         elif B == 1:  # one candidate at a time (the validated path; with MATCHER2: the interleaved cascade)
             for k, (lat_t, lon_t, score) in enumerate(cands):
