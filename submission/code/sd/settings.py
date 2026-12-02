@@ -17,7 +17,9 @@ MATCHER = os.environ.get("SD_MATCHER", "xoftr")
 # Optional second matcher run per candidate before MATCHER ("" = off). sp_lg finds a different set of frames than the
 # fine-tuned XoFTR (440 held-out frames: 50 frames XoFTR misses), so each candidate goes through MATCHER2 first (fast),
 # and through MATCHER only when MATCHER2 did not accept it. MIN_INLIERS2: its own threshold (different inlier scale).
-MATCHER2 = os.environ.get("SD_MATCHER2", "sp_lg")  # 440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s
+MATCHER2 = os.environ.get("SD_MATCHER2", "disk_lg")  # Akul epipolar DISK + LightGlue p67 (FINE_SCHEDULE akul_final). Orin harness:
+                                     # real400 2915 pts / syn800 7747 (was sp_lg 1974 / 6548). "sp_lg" = previous default
+                                     # (440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s)
 SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
 MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
 # MATCHER2 = "disk_lg": DISK + LightGlue retrained on synthetic thermal <-> Cartosat pairs (Akul, fine_retrieval_exp,
@@ -148,7 +150,8 @@ RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only 
 # for each of: GPU float64 CFOG, CPU CFOG pipelined, GPU share 0.5, all with RERANK_PC_FAST; tests/test_rerank_gpu.py).
 RERANK_CFOG_GPU = True               # tiles' CFOG features batched in torch on the GPU (sd/rerank.cfog_features_torch);
                                      # False: in the RERANK_WORKERS CPU threads (numpy / OpenCV, the reference)
-RERANK_CFOG_GPU_SHARE = 0.5          # with RERANK_CFOG_GPU: fraction of each batch whose features run on the GPU, the
+RERANK_CFOG_GPU_SHARE = 0.75         # Orin A/B (40 real400 frames, identical order for every option): 0.75 fastest exact,
+                                     # rerank 3.07 s mean / 4.69 s max. with RERANK_CFOG_GPU: fraction of each batch whose features run on the GPU, the
                                      # rest in the CPU threads; one NCC per batch either way. The Orin's GPU has almost
                                      # no float64: 1.0 left it GPU-bound (rr_smoke5: pc 2.3 s + cfog 2.4 s per 128
                                      # tiles); 0.5 is the estimated balance (A/B 0.25 / 0.5 / 0.75 / 1.0 / CPU there)
