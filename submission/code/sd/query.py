@@ -124,4 +124,7 @@ def prepare(meta, image_path):
             "preview_gsd": preview_gsd,
             # footprint centre relative to the nadir: retrieval finds the footprint, not the UAV
             "centre_offset_m": ((e_min + e_max) / 2, (n_min + n_max) / 2),
-            "agl": agl}
+            "agl": agl,
+            # undistorted raw frame, its valid mask and K: the T-tier schedules (sd/ttiers.py) build their other
+            # restorations (flat-field + CLAHE / DDE) from them; unused otherwise
+            "und": und, "und_valid": valid, "K": K}

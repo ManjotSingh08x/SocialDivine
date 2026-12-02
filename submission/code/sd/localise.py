@@ -16,7 +16,7 @@ import numpy as np
 from . import centring, geo, settings
 from .dsmac import interleave, make_dsmac
 from .mapsrc import MapSet, load_index
-from .models import MinimaMatcher, XoFTRMatcher, make_encoder, seed_all, warmup
+from .models import MinimaMatcher, XoFTRMatcher, make_encoder, pick_device, seed_all, warmup
 from .rerank import make_reranker
 from .query import fnum, prepare
 
@@ -69,9 +69,80 @@ def nms_topk(scores, e, n, tile_m, k):
     return np.array(picked, dtype=np.int64)
 
 
+def match_geom(qi, g, margin, upsample, long_side, gsd_margin=None):
+    """Matching resolution, satellite crop size, query resize and nadir pixel for crop margin `margin` (tiles per
+    side), match upsample and crop long-side cap: = coarse-retrieval-explore/fine_match_candidates/geometry.py
+    match_geometry with those settings, or fine_sweep/live.py gsd_margin_geometry (g_m as if the margin were
+    gsd_margin, crop sized with margin) when gsd_margin is given. Returns (g_m, wc, hc, rw, rh, quav)."""
+    ho, wo = qi["shape"]
+    gq = qi["gsd"]
+
+    def g_of(m):
+        margin_m = m * settings.TILE_PX * g
+        wc_m, hc_m = wo * gq + 2 * margin_m, ho * gq + 2 * margin_m
+        return max(gq / upsample, max(wc_m, hc_m) / long_side)
+
+    g_m = g_of(margin if gsd_margin is None else gsd_margin)
+    margin_m = margin * settings.TILE_PX * g
+    wc_m, hc_m = wo * gq + 2 * margin_m, ho * gq + 2 * margin_m
+    wc, hc = int(round(wc_m / g_m)), int(round(hc_m / g_m))
+    rw, rh = max(16, int(round(wo * gq / g_m))), max(16, int(round(ho * gq / g_m)))
+    ux, uy = qi["uav_px"]
+    if gsd_margin is None:
+        sx, sy = rw / wo, rh / ho
+        quav = ((ux + 0.5) * sx - 0.5, (uy + 0.5) * sy - 0.5)
+    else:
+        quav = ((ux + 0.5) * rw / wo - 0.5, (uy + 0.5) * rh / ho - 0.5)
+    return g_m, wc, hc, rw, rh, quav
+
+
+def tier2_pick(results, thr, min_ratio):
+    """= fine_retrieval_exp/cascade.py select_stage1_tier2 on evaluate_matches results (coarse order): among results
+    with a position that pass every check but the inlier count and have >= thr inliers, the one with the most inliers
+    (first on ties); answered only if it is also the top-1 over ALL results (no position = 0 inliers) and
+    top-1 / max(1, top-2) >= min_ratio. Returns (index or None, ratio)."""
+    inls = [float(r.get("inliers") or 0) for r in results]
+    fin = [r.get("lat") is not None for r in results]
+    valid = [i for i, r in enumerate(results)
+             if fin[i] and "fail" in r and not [f for f in r["fail"] if f != "inliers"] and inls[i] >= float(thr)]
+    if not valid:
+        return None, float("nan")
+    j = max(valid, key=lambda i: (inls[i], -i))
+    srt = sorted((inls[i] if fin[i] else 0.0 for i in range(len(results))), reverse=True)
+    top1 = srt[0]
+    top2 = srt[1] if len(srt) > 1 else 0.0
+    ratio = top1 / max(1.0, top2)
+    return (j if inls[j] == top1 and ratio >= float(min_ratio) else None), ratio
+
+
+def fallback_pick(results, min_inliers, min_ratio):
+    """= fine_retrieval_exp/cascade.py select_stage2_xoftr on evaluate_matches results (coarse order): among the
+    results that pass every check except the inlier count (whose threshold is min_inliers here) and have a position,
+    the one with the most inliers (first on ties); None unless top-1 / max(1, top-2) inliers over ALL results (valid or
+    not) >= min_ratio. Returns (index or None, ratio)."""
+    inls = [float(r.get("inliers") or 0) for r in results]
+    valid = [i for i, r in enumerate(results)
+             if r.get("lat") is not None and "fail" in r and not [f for f in r["fail"] if f != "inliers"]
+             and inls[i] >= float(min_inliers)]
+    if not valid:
+        return None, float("nan")
+    best = max(valid, key=lambda i: (inls[i], -i))
+    srt = sorted(inls, reverse=True)
+    ratio = srt[0] / max(1.0, srt[1] if len(srt) > 1 else 0.0)
+    return (best if ratio >= float(min_ratio) else None), ratio
+
+
 class Localiser:
+    _tl, _t0 = None, 0.0
+
+    def _mark(self, stage, start):
+        if self._tl is not None:
+            self._tl.append((stage, round(start - self._t0, 3), round(time.time() - self._t0, 3)))
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
+        if settings.BLAS_THREADS:
+            from . import blas
+            blas.set_threads(settings.BLAS_THREADS)
         t = time.time()
         pre = preprocess_dir or settings.PREPROCESS_DIR
         self.index = load_index(pre)
@@ -114,9 +185,31 @@ class Localiser:
         self.dsmac = make_dsmac(self.maps, device, self.cancel)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
-        if settings.MATCHER2:
-            self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
+        self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
+        if settings.MATCHER2 or self.ttier:
+            if settings.MATCHER2 == "disk_lg" or self.ttier:
+                from .disklg import DiskLG
+                ckpt = (os.path.join(settings.MODELS_DIR, "disklg", settings.T_TIER_CKPT[settings.FINE_SCHEDULE])
+                        if self.ttier else settings.DISK_LG_CKPT)
+                self.matcher2 = DiskLG(settings.DISK_LG_WEIGHTS, ckpt, device=str(pick_device(device)),
+                                       max_kp=settings.DISK_LG_MAX_KP, impl=settings.DISK_LG_IMPL,
+                                       fp16=settings.DISK_LG_FP16)
+                log(f"DISK+LG {os.path.basename(ckpt)}")
+            else:
+                self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
             warmup(self.encoder, self.matcher2, log)
+        self.pnp = None
+        if settings.FINE_SCHEDULE == "akul_final" and settings.PNP:
+            from .pnp import PnPRefiner
+            self.pnp = PnPRefiner(log)
+        self.tdem = None
+        if self.ttier:
+            self.tdem = self._t_dem()
+            if settings.T_FAST_TIER and (settings.T_TIER_CKPT[settings.T_FAST_TIER]
+                                         != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
+                raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
+            if settings.MIN_INLIER_RATIO > 0:
+                raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
 
     # -- coarse ------------------------------------------------------------------
     def query_descriptor(self, preview, valid=None):
@@ -126,8 +219,9 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc, info=None):
-        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on.
+    def candidates(self, q, lat_sc, lon_sc, info=None, k=None):
+        """(level, [(lat, lon, cosine)]): the top k (default TOP_K) after NMS, reranked from the top RERANK_N when
+        RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
         that of its nearest indexed tile)."""
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
@@ -139,12 +233,17 @@ class Localiser:
         near = np.flatnonzero(e * e + n * n <= radius * radius)
         if near.size == 0:
             return g, []
+        t_enc = time.time()
         qt = self.query_descriptor(q["preview"], q["preview_valid"])
+        self._mark("encode", t_enc)
+        t_srch = time.time()
         scores = toks[near].astype(np.float32) @ qt
-        pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
+        k = k or settings.TOP_K
+        pool = max(k, settings.RERANK_N) if self.reranker is not None else k
         picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+        self._mark("search", t_srch)
         if self.dsmac is not None:
             t = time.time()
             pk, dinfo = self.dsmac(q, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE)
@@ -155,40 +254,55 @@ class Localiser:
                 nearest = [int(np.argmin((en - a) ** 2 + (nn - b) ** 2)) for a, b in zip(pe, pn)]
                 pk = [(la, lo, float(scores[j])) for (la, lo, _), j in zip(pk, nearest)]
             cands, src = interleave(cands, pk, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
+            self._mark("dsmac", t)
             cands = cands[:pool]
             if info is not None:
                 info.update(dinfo, dsmac_s=round(time.time() - t, 3),
                             dsmac_in_pool=sum(s == "d" for s in src[:pool]))
         if self.reranker is not None:
+            t_rr = time.time()
             cands, rinfo = self.reranker(q, g, cands)
+            self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
-        return g, cands[:settings.TOP_K]
+        return g, cands[:k]
 
     # -- fine ---------------------------------------------------------------------
     def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, t0=None):
+        t_r = time.time()
         sat, smask = self.maps.render(lat_c, lon_c, g_m, wc, hc)
+        self._mark("render", t_r)
         if smask.mean() < 0.2:
             return None, None
         r2 = None
         if self.matcher2 is not None:  # cascade: the second matcher first; an accept there skips MATCHER
+            t_m2 = time.time()
             p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
             r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc,
-                                       min_inliers=settings.MIN_INLIERS2)
+                                       min_inliers=(settings.MIN_INLIERS_DISK if settings.MATCHER2 == "disk_lg"
+                                                    else settings.MIN_INLIERS2))
+            self._mark("m2", t_m2)
             if r2["ok"]:
                 return None, r2
             # the MATCHER pass of this candidate would start past the deadline: skip it (the SP+LG result stands)
             if self.cancel.is_set() or (t0 is not None and time.time() - t0 > settings.DEADLINE_S):
                 return None, r2
+        t_m1 = time.time()
         p0, p1, conf = self.matcher(qimg, qmask, sat, smask)
-        return self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc), r2
+        r1 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc)
+        self._mark("m1", t_m1)
+        return r1, r2
 
-    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, min_inliers=None):
-        """Filtering, homography, UAV position and acceptance checks for one candidate's matches."""
+    def evaluate_matches(self, p0, p1, qmask, smask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, min_inliers=None,
+                         keep_inliers=False):
+        """Filtering, homography, UAV position and acceptance checks for one candidate's matches. keep_inliers: the
+        homography inliers are kept as res["_p0"], res["_p1"] (for PnP; never logged)."""
         keep = valid_points(p0, qmask, settings.VALID_MARGIN_PX) & valid_points(p1, smask, settings.VALID_MARGIN_PX)
         p0, p1 = p0[keep], p1[keep]
         H, inl = homography(p0, p1)
         res = {"matches": int(len(p0)), "inliers": int(inl.sum()), "ok": False}
+        if keep_inliers and H is not None:
+            res["_p0"], res["_p1"] = p0[inl], p1[inl]
         if H is None:
             return res
         A = H[:2, :2]
@@ -214,13 +328,205 @@ class Localiser:
         res["ok"] = not res["fail"]
         return res
 
+    # -- fine: FINE_SCHEDULE "akul_final" -------------------------------------------------------------------------
+    def _geom(self, q, g, geom):
+        qi = q["info"]
+        ho, wo = qi["shape"]
+        g_m, wc, hc, rw, rh, quav = match_geom(qi, g, **geom)
+        qimg = cv2.resize(q["image"], (rw, rh), interpolation=cv2.INTER_AREA if rw <= wo else cv2.INTER_LINEAR)
+        qmask = cv2.resize(q["valid"].astype(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST) > 0
+        return {"g_m": g_m, "wc": wc, "hc": hc, "rw": rw, "rh": rh, "quav": quav, "qimg": qimg, "qmask": qmask}
+
+    def _try(self, G, lat_c, lon_c, matcher, thr, lat_sc, lon_sc, stage, **kw):
+        """Render the crop centred on (lat_c, lon_c) at geometry G, match, evaluate (None: crop < MIN_CROP_VALID)."""
+        t = time.time()
+        sat, smask = self.maps.render(lat_c, lon_c, G["g_m"], G["wc"], G["hc"])
+        self._mark("render", t)
+        if smask.mean() < 0.2:
+            return None
+        t = time.time()
+        p0, p1, _ = matcher(G["qimg"], G["qmask"], sat, smask, **kw)
+        r = self.evaluate_matches(p0, p1, G["qmask"], smask, G["quav"], G["g_m"], lat_c, lon_c, G["wc"], G["hc"],
+                                  lat_sc, lon_sc, min_inliers=thr, keep_inliers=True)
+        self._mark(stage, t)
+        r["_crop"] = (G, lat_c, lon_c)
+        return r
+
+    @staticmethod
+    def _tup(k, r):
+        return (k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3), round(r.get("rot", 0.0), 1),
+                r.get("fail", ["nofit"]), r.get("lat"), r.get("lon"))
+
+    def fine_akul(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
+        """Stage 1 DISK+LG (AKUL_S1_GEOM) first accept over the top AKUL_S1_K -> tier 2 -> stage 2 up15_subpx on the
+        top AKUL_S2_K (AKUL_S2_GEOM) first accept -> tier 2 -> stage 3 XoFTR on the top AKUL_S3_K (AKUL_S3_GEOM),
+        fallback_pick; then (any answer) the REFIT crop and PnP. Returns the answer dict (ok=True) or the best
+        rejected result, without the private keys."""
+        disk, thr = self.matcher2, settings.MIN_INLIERS_DISK
+        ans, by, tried2, tried_up, tried = None, None, [], [], []
+
+        def late(slow, end):
+            return time.time() - t0 + slow > end or self.cancel.is_set()
+
+        # stage 1
+        G1 = self._geom(q, g, settings.AKUL_S1_GEOM)
+        res1, slow = [], 0.0
+        for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.AKUL_S1_K]):
+            if late(slow, settings.DEADLINE_S - settings.AKUL_RESERVE_S):
+                info["stopped_at"] = k
+                break
+            t = time.time()
+            r = self._try(G1, lat_t, lon_t, disk, thr, lat_sc, lon_sc, "m2")
+            if r is None:
+                continue
+            if res1:  # the first candidate also extracts the query features once
+                slow = max(slow, time.time() - t)
+            r["rank"] = k
+            res1.append(r)
+            tried2.append(self._tup(k, r))
+            if r["ok"]:
+                ans, by = r, "disk_lg"
+                break
+        if ans is None and res1:
+            j, ratio = tier2_pick(res1, settings.AKUL_TIER2_THR, settings.AKUL_TIER2_MIN_RATIO)
+            info["tier2_ratio"] = None if ratio != ratio else round(ratio, 3)
+            if j is not None:
+                ans, by = dict(res1[j], ok=True, fail=[]), "disk_lg_t2"
+        # stage 2: up15_subpx
+        if ans is None and settings.AKUL_S2:
+            G2 = self._geom(q, g, settings.AKUL_S2_GEOM)
+            res2, slow2 = [], 0.0
+            for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.AKUL_S2_K]):
+                if late(slow2, settings.DEADLINE_S - settings.AKUL_S3_RESERVE_S):
+                    info["stopped_at_up"] = k
+                    break
+                t = time.time()
+                r = self._try(G2, lat_t, lon_t, disk, thr, lat_sc, lon_sc, "up", subpx=True)
+                if r is None:
+                    continue
+                if res2:
+                    slow2 = max(slow2, time.time() - t)
+                r["rank"] = k
+                res2.append(r)
+                tried_up.append(self._tup(k, r))
+                if r["ok"]:
+                    ans, by = r, "disk_lg_up15"
+                    break
+            if ans is None and res2:
+                j, ratio = tier2_pick(res2, settings.AKUL_TIER2_THR, settings.AKUL_TIER2_MIN_RATIO)
+                if j is not None:
+                    ans, by = dict(res2[j], ok=True, fail=[]), "disk_lg_up15_t2"
+        # stage 3: XoFTR on the coarse top 4
+        rejected = max(res1, key=lambda r: r["inliers"]) if res1 else None
+        if ans is None:
+            G3 = self._geom(q, g, settings.AKUL_S3_GEOM)
+            res3, slow3 = [], 0.0
+            for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.AKUL_S3_K]):
+                if late(slow3, settings.DEADLINE_S):
+                    info["stopped_at1"] = k
+                    break
+                t = time.time()
+                r = self._try(G3, lat_t, lon_t, self.matcher, settings.FALLBACK_MIN_INLIERS, lat_sc, lon_sc, "m1")
+                if r is None:
+                    continue
+                slow3 = max(slow3, time.time() - t)
+                r["rank"] = k
+                res3.append(r)
+                tried.append(self._tup(k, r))
+            pick, r12 = fallback_pick(res3, settings.FALLBACK_MIN_INLIERS, settings.FALLBACK_MIN_RATIO)
+            info["fallback_ratio"] = None if r12 != r12 else round(r12, 3)
+            if pick is not None:
+                ans, by = dict(res3[pick], ok=True, fail=[]), settings.MATCHER + "_fallback"
+        info.update(tried2=tried2, tried_up=tried_up, tried=tried, schedule="akul_final")
+        if ans is None:
+            return {k: v for k, v in rejected.items() if not k.startswith("_")} if rejected else None
+        info["by"] = by
+        final = ans
+        # Manjot T2: tight crop centred on the estimate, stage-1 matcher; replaces the estimate if it passes
+        # (Manjot ref_set = stage1 / stage2_up15 / stage3_xoftr answers; rescues are not refitted)
+        if settings.REFIT and not by.endswith("_t2") and not late(slow, settings.DEADLINE_S):
+            GR = self._geom(q, g, settings.REFIT_GEOM)
+            r = self._try(GR, ans["lat"], ans["lon"], disk, settings.REFIT_MIN_INLIERS, lat_sc, lon_sc, "refit")
+            info["refit"] = None if r is None else (r["inliers"], r.get("fail", ["nofit"]))
+            if r is not None and r["ok"]:
+                final = r
+                info["refit_shift_m"] = round(float(geo.haversine_m(r["lat"], r["lon"], ans["lat"], ans["lon"])), 2)
+        out = {k: v for k, v in ans.items() if not k.startswith("_")}
+        out.update(lat=final["lat"], lon=final["lon"], ok=True)
+        # Manjot T6: PnP on the final crop's inliers, below PNP_MAX_ALT_M
+        if self.pnp is not None and q["agl"] < settings.PNP_MAX_ALT_M and "_p0" in final:
+            t = time.time()
+            G, lat_c, lon_c = final["_crop"]
+            try:
+                pr = self.pnp(meta, q["info"], G["rw"], G["rh"], final["_p0"], final["_p1"], G["g_m"], G["wc"],
+                              G["hc"], lat_c, lon_c, final["lat"], final["lon"])
+                info["pnp"] = (bool(pr.used_pnp), pr.reason, round(float(pr.shift_vs_homog_m), 2))
+                if pr.used_pnp:
+                    out.update(lat=float(pr.est_lat), lon=float(pr.est_lon))
+            except Exception as e:  # PnP is a refinement: never lose the homography answer
+                info["pnp"] = (False, f"error {type(e).__name__}: {e}", 0.0)
+            self._mark("pnp", t)
+        return out
+
+    # -- fine: FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) ---------------------------------------------------------
+    @staticmethod
+    def _t_dem():
+        """His DemSampler(Copernicus tile, bbox=T_DEM_BBOX); a flat 0 m ground without the file (logged)."""
+        from .pnp_pose import DemSampler
+        path = settings.PNP_DEM
+        if path and os.path.isfile(path):
+            dem = DemSampler(path, bbox=settings.T_DEM_BBOX)
+            log(f"T tiers: DEM {os.path.basename(path)} {dem.arr.shape}")
+            return dem
+        log(f"T tiers: no DEM ({path}): flat ground at 0 m")
+
+        class _Flat:
+            def sample(self, lats, lons):
+                a = np.zeros(np.broadcast(np.asarray(lats), np.asarray(lons)).shape)
+                return float(a) if a.ndim == 0 else a
+        return _Flat()
+
+    def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
+        """Manjot's cascade_v2 tier FINE_SCHEDULE on our candidates (coarse order). Returns his output dict."""
+        from . import ttiers
+        name = settings.FINE_SCHEDULE
+        budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
+        fast = settings.T_FAST_TIER
+        cfg_fast = ttiers.tier_cfg(settings.T_TIERS[fast]) if fast else None
+        if fast and settings.T_FAST_MIN_LEFT_S and budget.left() < settings.T_FAST_MIN_LEFT_S:
+            name = fast   # too little time left after the coarse stage: the fast tier for the whole fine stage
+        env = {"matcher": self.matcher2, "maps": self.maps, "dem": self.tdem, "evaluate": self.evaluate_matches}
+        out = ttiers.run_on_list(env, q, meta, g, lat_sc, lon_sc, [(c[0], c[1]) for c in cands],
+                                 ttiers.tier_cfg(settings.T_TIERS[name]), {}, budget=budget, mark=self._mark,
+                                 cfg_fast=cfg_fast if name != fast else None,
+                                 fast_left_s2=settings.T_FAST_MIN_LEFT_S2_S)
+        info["t"] = {"tier": name, "fast": "all" if name != settings.FINE_SCHEDULE else out.get("fast"),
+                     "stage": out["stage"], "cand_idx": out["cand_idx"], "inliers": int(out["inliers"]),
+                     "reproj_px": out["reproj_px"], "ops": out["ops"],
+                     "orin_model_s": round(ttiers.calibrated_orin_nx_15w_s(out["ops"]), 3),
+                     "refused": out.get("refused"), "s1": out.get("s1"), "cost": budget.cost}
+        info["schedule"] = settings.FINE_SCHEDULE
+        if out["answered"]:
+            info["by"] = f"{name}:{out['stage']}"
+        return out
+
     def localise(self, image_path, meta, t0=None):
         """Returns (status, lat, lon, confidence, info). status is 'match' or 'no_match'."""
         t0 = t0 or time.time()
+        self._tl, self._t0 = [("start", round(time.time() - t0, 3), round(time.time() - t0, 3))], t0
         lat_sc, lon_sc = fnum(meta, "lat_sc"), fnum(meta, "lon_sc")
+        t_p = time.time()
         q = prepare(meta, image_path)
-        info = {}
-        g, cands = self.candidates(q, lat_sc, lon_sc, info)
+        self._mark("prepare", t_p)
+        info = {"tl": self._tl}
+        k = None
+        if self.ttier:   # T9 / T10 also try coarse ranks s1_k + 1 .. s2b_k_tail_max (#17-20)
+            c = settings.T_TIERS[settings.FINE_SCHEDULE]
+            k = max(settings.TOP_K, c["s1_k"], c["s2b_k_tail_max"] if c["s2b_enabled"] else 0)
+            if settings.T_FAST_TIER:
+                f = settings.T_TIERS[settings.T_FAST_TIER]
+                k = max(k, f["s1_k"], f["s2b_k_tail_max"] if f["s2b_enabled"] else 0)
+        g, cands = self.candidates(q, lat_sc, lon_sc, info, k)
         info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
         if not cands:
             return "no_match", lat_sc, lon_sc, 0.0, info
@@ -230,6 +536,23 @@ class Localiser:
         info["ret"] = (round(float(rlat), 7), round(float(rlon), 7), round(cands[0][2], 4))
         if not settings.FINE_MATCHING:
             return "match", float(rlat), float(rlon), max(0.0, min(1.0, cands[0][2])), info
+
+        if self.ttier:
+            out = self.fine_t(meta, q, g, cands, lat_sc, lon_sc, t0, info)
+            if out["answered"]:
+                conf = min(1.0, float(out["inliers"]) / settings.STRONG_INLIERS)
+                return "match", float(out["est_lat"]), float(out["est_lon"]), conf, info
+            return "no_match", float(rlat), float(rlon), 0.0, info
+
+        if settings.MATCHER2 == "disk_lg" and settings.FINE_SCHEDULE == "akul_final":
+            best = self.fine_akul(meta, q, g, cands, lat_sc, lon_sc, t0, info)
+            info["best"] = best
+            conf = min(1.0, best["inliers"] / settings.STRONG_INLIERS) if best else 0.0
+            if best is not None and "lat" in best and best["ok"]:
+                return "match", best["lat"], best["lon"], conf, info
+            if best is not None and "lat" in best:
+                return "no_match", best["lat"], best["lon"], conf, info
+            return "no_match", float(rlat), float(rlon), 0.0, info
 
         # common matching resolution: the satellite crop (query extent + margin) fits MATCH_LONG_SIDE
         qi = q["info"]
@@ -255,7 +578,62 @@ class Localiser:
             return r["ok"] and r["inliers"] >= settings.STRONG_INLIERS
 
         B = max(1, int(settings.XOFTR_BATCH))
-        if B == 1:  # one candidate at a time (the validated path)
+        if self.matcher2 is not None and settings.FINE_SCHEDULE == "two_pass":
+            m2_thr = settings.MIN_INLIERS_DISK if settings.MATCHER2 == "disk_lg" else settings.MIN_INLIERS2
+            pass1_end = settings.DEADLINE_S - settings.FALLBACK_RESERVE_S
+            crops, slow2 = {}, 0.0
+            # pass 1: MATCHER2 on every candidate in coarse order; the first accept answers the frame
+            for k, (lat_t, lon_t, score) in enumerate(cands):
+                if time.time() - t0 + slow2 > pass1_end or self.cancel.is_set():
+                    info["stopped_at"] = k
+                    break
+                t = time.time()
+                sat, smask = self.maps.render(lat_t, lon_t, g_m, wc, hc)
+                self._mark("render", t)
+                if smask.mean() < 0.2:
+                    slow2 = max(slow2, time.time() - t)
+                    continue
+                if k < settings.FALLBACK_TOPK:
+                    crops[k] = (lat_t, lon_t, score, sat, smask)
+                t_m2 = time.time()
+                p0, p1, _ = self.matcher2(qimg, qmask, sat, smask)
+                r2 = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc,
+                                           min_inliers=m2_thr)
+                self._mark("m2", t_m2)
+                if tried2:  # the first candidate also extracts the query features once: not a per-candidate cost
+                    slow2 = max(slow2, time.time() - t)
+                tried2.append((k, r2["inliers"], round(r2.get("ratio", 0.0), 3), round(r2.get("scale", 0.0), 3),
+                               round(r2.get("rot", 0.0), 1), r2.get("fail", ["nofit"]), r2.get("lat"), r2.get("lon")))
+                if r2["ok"]:
+                    best2 = dict(r2, rank=k, score=round(score, 4))
+                    break
+            # pass 2, only when pass 1 accepted nothing: MATCHER on the first FALLBACK_TOPK candidates (coarse order),
+            # all of them (no early stop), then Akul's ratio-gated max-inliers pick (fallback_pick)
+            if best2 is None and crops:
+                res2 = []
+                for k in sorted(crops):
+                    if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
+                        info["stopped_at1"] = k
+                        break
+                    lat_t, lon_t, score, sat, smask = crops[k]
+                    t = time.time()
+                    p0, p1, _ = self.matcher(qimg, qmask, sat, smask)
+                    r = self.evaluate_matches(p0, p1, qmask, smask, quav, g_m, lat_t, lon_t, wc, hc, lat_sc, lon_sc)
+                    self._mark("m1", t)
+                    slowest = max(slowest, time.time() - t)
+                    r.update(rank=k, score=round(score, 4))
+                    res2.append(r)
+                    tried.append((k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3),
+                                  round(r.get("rot", 0.0), 1), r.get("fail", ["nofit"]), r.get("lat"), r.get("lon")))
+                pick, r12 = fallback_pick(res2, settings.FALLBACK_MIN_INLIERS, settings.FALLBACK_MIN_RATIO)
+                info["fallback_ratio"] = round(r12, 3)
+                if pick is not None:
+                    best = dict(res2[pick], ok=True, fail=[])
+                    info["by"] = settings.MATCHER + "_fallback"
+                elif res2:
+                    best = dict(max(res2, key=lambda r: r["inliers"]), ok=False)
+            info["schedule"] = "two_pass"
+        elif B == 1:  # one candidate at a time (the validated path; with MATCHER2: the interleaved cascade)
             for k, (lat_t, lon_t, score) in enumerate(cands):
                 if time.time() - t0 + slowest > settings.DEADLINE_S or self.cancel.is_set():
                     info["stopped_at"] = k

@@ -1,0 +1,10 @@
+{
+ "id": "x5_caevl_dinov3_all",
+ "aspect": "squash",
+ "scorer": {
+  "type": "ext",
+  "name": "caevl_dinov3_all",
+  "centre": true
+ },
+ "notes": "CAEVL DINOv3 ViT-L/16 with the supplied all-scenes VICRegL LoRA"
+}

@@ -132,12 +132,15 @@ class FeatureStore:
 
 
 class StoreWriter:
-    def __init__(self, store_dir: str, data: np.ndarray, manifest: dict, rows_done: int):
+    def __init__(self, store_dir: str, data: np.memmap, manifest: dict, rows_done: int):
         self.dir = store_dir
-        self.data = data
+        self.path = data.filename
+        self.offset = data.offset
         self.manifest = manifest
         self.rows_done = int(rows_done)
         self.rows = int(data.shape[0])
+        self.row_shape = data.shape[1:]
+        self.row_bytes = int(np.prod(self.row_shape)) * data.dtype.itemsize
 
     def write(self, start: int, block: np.ndarray) -> None:
         """Write rows [start, start+len(block)). Rewrites of already-done rows are allowed; gaps are not."""
@@ -148,16 +151,23 @@ class StoreWriter:
             raise ValueError(f"write at {start} leaves a gap (rows_done={self.rows_done})")
         if start + n > self.rows:
             raise ValueError(f"write [{start}, {start + n}) exceeds {self.rows} rows")
-        self.data[start:start + n] = block.astype(np.float16)
-        self.data.flush()
+        block = np.broadcast_to(block, (n, *self.row_shape)).astype(np.float16)
+        # A write to an unallocated mmap page can raise SIGBUS on a full filesystem.
+        # File I/O reports the error before the progress marker advances.
+        try:
+            with open(self.path, "r+b") as f:
+                f.seek(self.offset + start * self.row_bytes)
+                f.write(block.tobytes())
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as exc:
+            raise OSError(exc.errno, f"writing feature rows [{start}, {start + n}): {exc.strerror}", self.path) from exc
         self.rows_done = max(self.rows_done, start + n)
         _write_json(os.path.join(self.dir, "progress.json"), {"rows_done": self.rows_done})
 
     def close(self) -> None:
         if self.rows_done != self.rows:
             raise ValueError(f"close with rows_done={self.rows_done} of {self.rows}")
-        self.data.flush()
-        del self.data
         self.manifest["complete"] = True
         _write_json(os.path.join(self.dir, "manifest.json"), self.manifest)
         prog = os.path.join(self.dir, "progress.json")
