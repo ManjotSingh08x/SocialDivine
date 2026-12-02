@@ -185,12 +185,16 @@ class Localiser:
         self.dsmac = make_dsmac(self.maps, device, self.cancel)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
-        if settings.MATCHER2:
-            if settings.MATCHER2 == "disk_lg":
+        self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
+        if settings.MATCHER2 or self.ttier:
+            if settings.MATCHER2 == "disk_lg" or self.ttier:
                 from .disklg import DiskLG
-                self.matcher2 = DiskLG(settings.DISK_LG_WEIGHTS, settings.DISK_LG_CKPT, device=str(pick_device(device)),
+                ckpt = (os.path.join(settings.MODELS_DIR, "disklg", settings.T_TIER_CKPT[settings.FINE_SCHEDULE])
+                        if self.ttier else settings.DISK_LG_CKPT)
+                self.matcher2 = DiskLG(settings.DISK_LG_WEIGHTS, ckpt, device=str(pick_device(device)),
                                        max_kp=settings.DISK_LG_MAX_KP, impl=settings.DISK_LG_IMPL,
                                        fp16=settings.DISK_LG_FP16)
+                log(f"DISK+LG {os.path.basename(ckpt)}")
             else:
                 self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
             warmup(self.encoder, self.matcher2, log)
@@ -198,6 +202,14 @@ class Localiser:
         if settings.FINE_SCHEDULE == "akul_final" and settings.PNP:
             from .pnp import PnPRefiner
             self.pnp = PnPRefiner(log)
+        self.tdem = None
+        if self.ttier:
+            self.tdem = self._t_dem()
+            if settings.T_FAST_TIER and (settings.T_TIER_CKPT[settings.T_FAST_TIER]
+                                         != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
+                raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
+            if settings.MIN_INLIER_RATIO > 0:
+                raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
 
     # -- coarse ------------------------------------------------------------------
     def query_descriptor(self, preview, valid=None):
@@ -207,8 +219,9 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc, info=None):
-        """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on.
+    def candidates(self, q, lat_sc, lon_sc, info=None, k=None):
+        """(level, [(lat, lon, cosine)]): the top k (default TOP_K) after NMS, reranked from the top RERANK_N when
+        RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
         that of its nearest indexed tile)."""
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
@@ -225,7 +238,8 @@ class Localiser:
         self._mark("encode", t_enc)
         t_srch = time.time()
         scores = toks[near].astype(np.float32) @ qt
-        pool = max(settings.TOP_K, settings.RERANK_N) if self.reranker is not None else settings.TOP_K
+        k = k or settings.TOP_K
+        pool = max(k, settings.RERANK_N) if self.reranker is not None else k
         picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
@@ -251,7 +265,7 @@ class Localiser:
             self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
-        return g, cands[:settings.TOP_K]
+        return g, cands[:k]
 
     # -- fine ---------------------------------------------------------------------
     def match_candidate(self, qimg, qmask, quav, g_m, lat_c, lon_c, wc, hc, lat_sc, lon_sc, t0=None):
@@ -454,6 +468,48 @@ class Localiser:
             self._mark("pnp", t)
         return out
 
+    # -- fine: FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) ---------------------------------------------------------
+    @staticmethod
+    def _t_dem():
+        """His DemSampler(Copernicus tile, bbox=T_DEM_BBOX); a flat 0 m ground without the file (logged)."""
+        from .pnp_pose import DemSampler
+        path = settings.PNP_DEM
+        if path and os.path.isfile(path):
+            dem = DemSampler(path, bbox=settings.T_DEM_BBOX)
+            log(f"T tiers: DEM {os.path.basename(path)} {dem.arr.shape}")
+            return dem
+        log(f"T tiers: no DEM ({path}): flat ground at 0 m")
+
+        class _Flat:
+            def sample(self, lats, lons):
+                a = np.zeros(np.broadcast(np.asarray(lats), np.asarray(lons)).shape)
+                return float(a) if a.ndim == 0 else a
+        return _Flat()
+
+    def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
+        """Manjot's cascade_v2 tier FINE_SCHEDULE on our candidates (coarse order). Returns his output dict."""
+        from . import ttiers
+        name = settings.FINE_SCHEDULE
+        budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
+        fast = settings.T_FAST_TIER
+        cfg_fast = ttiers.tier_cfg(settings.T_TIERS[fast]) if fast else None
+        if fast and settings.T_FAST_MIN_LEFT_S and budget.left() < settings.T_FAST_MIN_LEFT_S:
+            name = fast   # too little time left after the coarse stage: the fast tier for the whole fine stage
+        env = {"matcher": self.matcher2, "maps": self.maps, "dem": self.tdem, "evaluate": self.evaluate_matches}
+        out = ttiers.run_on_list(env, q, meta, g, lat_sc, lon_sc, [(c[0], c[1]) for c in cands],
+                                 ttiers.tier_cfg(settings.T_TIERS[name]), {}, budget=budget, mark=self._mark,
+                                 cfg_fast=cfg_fast if name != fast else None,
+                                 fast_left_s2=settings.T_FAST_MIN_LEFT_S2_S)
+        info["t"] = {"tier": name, "fast": "all" if name != settings.FINE_SCHEDULE else out.get("fast"),
+                     "stage": out["stage"], "cand_idx": out["cand_idx"], "inliers": int(out["inliers"]),
+                     "reproj_px": out["reproj_px"], "ops": out["ops"],
+                     "orin_model_s": round(ttiers.calibrated_orin_nx_15w_s(out["ops"]), 3),
+                     "refused": out.get("refused"), "s1": out.get("s1"), "cost": budget.cost}
+        info["schedule"] = settings.FINE_SCHEDULE
+        if out["answered"]:
+            info["by"] = f"{name}:{out['stage']}"
+        return out
+
     def localise(self, image_path, meta, t0=None):
         """Returns (status, lat, lon, confidence, info). status is 'match' or 'no_match'."""
         t0 = t0 or time.time()
@@ -463,7 +519,14 @@ class Localiser:
         q = prepare(meta, image_path)
         self._mark("prepare", t_p)
         info = {"tl": self._tl}
-        g, cands = self.candidates(q, lat_sc, lon_sc, info)
+        k = None
+        if self.ttier:   # T9 / T10 also try coarse ranks s1_k + 1 .. s2b_k_tail_max (#17-20)
+            c = settings.T_TIERS[settings.FINE_SCHEDULE]
+            k = max(settings.TOP_K, c["s1_k"], c["s2b_k_tail_max"] if c["s2b_enabled"] else 0)
+            if settings.T_FAST_TIER:
+                f = settings.T_TIERS[settings.T_FAST_TIER]
+                k = max(k, f["s1_k"], f["s2b_k_tail_max"] if f["s2b_enabled"] else 0)
+        g, cands = self.candidates(q, lat_sc, lon_sc, info, k)
         info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
         if not cands:
             return "no_match", lat_sc, lon_sc, 0.0, info
@@ -473,6 +536,13 @@ class Localiser:
         info["ret"] = (round(float(rlat), 7), round(float(rlon), 7), round(cands[0][2], 4))
         if not settings.FINE_MATCHING:
             return "match", float(rlat), float(rlon), max(0.0, min(1.0, cands[0][2])), info
+
+        if self.ttier:
+            out = self.fine_t(meta, q, g, cands, lat_sc, lon_sc, t0, info)
+            if out["answered"]:
+                conf = min(1.0, float(out["inliers"]) / settings.STRONG_INLIERS)
+                return "match", float(out["est_lat"]), float(out["est_lon"]), conf, info
+            return "no_match", float(rlat), float(rlon), 0.0, info
 
         if settings.MATCHER2 == "disk_lg" and settings.FINE_SCHEDULE == "akul_final":
             best = self.fine_akul(meta, q, g, cands, lat_sc, lon_sc, t0, info)
