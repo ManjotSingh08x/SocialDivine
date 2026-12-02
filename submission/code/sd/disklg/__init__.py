@@ -56,6 +56,45 @@ def drop_invalid(f, mask):
     return out
 
 
+def refine_keypoints_parabolic(heatmap, kps):
+    """= coarse-retrieval-explore/fine_retrieval_exp/fre/feats.py refine_keypoints_parabolic (copied verbatim).
+
+    3x3 separable parabolic sub-pixel peak refinement on a 2D detection heatmap.
+    heatmap: (H, W) float tensor; kps: (N, 2) float tensor (x, y).
+    Interior keypoints (1 <= x <= W-2, 1 <= y <= H-2) with concave neighbourhood
+    (l - 2c + r < -1e-6) are shifted by 0.5*(l-r)/(l-2c+r) clamped to [-0.5, 0.5]
+    per axis; boundary/non-concave points keep zero offset. Clamped to [0, W-1] x [0, H-1].
+    """
+    h = heatmap.float()
+    kps = kps.float()
+    if kps.numel() == 0:
+        return kps.clone()
+    H, W = h.shape
+    if H < 3 or W < 3:
+        return torch.stack([kps[:, 0].clamp(0.0, float(max(W - 1, 0))),
+                            kps[:, 1].clamp(0.0, float(max(H - 1, 0)))], dim=-1)
+    xi = kps[:, 0].round().long()
+    yi = kps[:, 1].round().long()
+    interior = (xi >= 1) & (xi <= W - 2) & (yi >= 1) & (yi <= H - 2)
+    xc = xi.clamp(1, W - 2)
+    yc = yi.clamp(1, H - 2)
+    c = h[yc, xc]
+    l = h[yc, xc - 1]
+    r = h[yc, xc + 1]
+    u = h[yc - 1, xc]
+    d = h[yc + 1, xc]
+    denom_x = l - 2.0 * c + r
+    denom_y = u - 2.0 * c + d
+    vx = interior & (denom_x < -1e-6)
+    vy = interior & (denom_y < -1e-6)
+    safe_dx = torch.where(vx, denom_x, torch.full_like(denom_x, -1.0))
+    safe_dy = torch.where(vy, denom_y, torch.full_like(denom_y, -1.0))
+    dx = torch.where(vx, (0.5 * (l - r) / safe_dx).clamp(-0.5, 0.5), torch.zeros_like(c))
+    dy = torch.where(vy, (0.5 * (u - d) / safe_dy).clamp(-0.5, 0.5), torch.zeros_like(c))
+    out = kps + torch.stack([dx, dy], dim=-1)
+    return torch.stack([out[:, 0].clamp(0.0, float(W - 1)), out[:, 1].clamp(0.0, float(H - 1))], dim=-1)
+
+
 class _GraphedUnet:
     """CUDA-graph replay of a module for one input shape at a time (the last shape seen is kept)."""
 
@@ -106,6 +145,11 @@ class DiskLG:
         self.lg.load_state_dict(sd["lg"] if "lg" in sd else sd)  # strict: every tensor must be the trained one
         self.lg = self.lg.to(self.device).eval()
         self.ckpt_meta = {k: v for k, v in sd.items() if not isinstance(v, dict)} if isinstance(sd, dict) else {}
+        # stage-2 'up15_subpx' matcher (FINAL_JETSON_PIPELINE.md): same weights, all 9 layers (adaptive=False)
+        conf_full = dict(conf, depth_confidence=-1, width_confidence=-1)
+        self.lg_full = LightGlue(features=None, **conf_full)
+        self.lg_full.load_state_dict(sd["lg"] if "lg" in sd else sd)
+        self.lg_full = self.lg_full.to(self.device).eval()
         self._unet = self.disk.unet
         if "fp16" in flags:
             self._unet16 = self.disk.unet.half().to(memory_format=torch.channels_last)
@@ -159,6 +203,35 @@ class DiskLG:
         f["keypoints"] = (f["keypoints"] + 0.5) / torch.ones(2, device=x.device)[None] - 0.5
         return drop_invalid(f, mask)
 
+    @torch.no_grad()
+    def extract_subpx(self, img, mask):
+        """= fre.feats.FeatNet("disk", "frozen", subpixel=True).extract (fp32): fill -> zero-pad to /16 -> DISK
+        heatmap_and_dense_descriptors -> crop -> heatmap_to_keypoints (nms 5, threshold 0) -> parabolic sub-pixel
+        refinement -> descriptors bilinearly sampled (align_corners=True) at the refined points, L2-normalised ->
+        drop_invalid. Keypoint scores = detection log-probabilities, as in the reference."""
+        x = self._image(img, mask)
+        H, W = img.shape
+        ph, pw = (-H) % 16, (-W) % 16
+        xp = F.pad(x, (0, pw, 0, ph)) if ph or pw else x
+        heat, desc = self.disk.heatmap_and_dense_descriptors(xp)
+        heat, desc = heat[..., :H, :W], desc[..., :H, :W]
+        det = heat.float()
+        k = heatmap_to_keypoints(det, n=self.max_kp, window_size=self.nms_window, score_threshold=self.det_thr)[0]
+        xy = k.xys.float()
+        if len(xy) > 0:
+            xy = refine_keypoints_parabolic(det[0, 0], xy)
+        sc = k.detection_logp.float()
+        if len(xy) == 0:
+            d = desc.new_zeros((0, 128))
+        else:
+            wh = torch.tensor([W - 1, H - 1], device=xy.device, dtype=torch.float32)
+            kn = 2 * xy.float() / wh - 1
+            d = F.grid_sample(desc[0:1].float(), kn[None, None], mode="bilinear", align_corners=True)
+            d = F.normalize(d[0, :, 0].T, dim=-1)
+        f = {"keypoints": xy[None], "keypoint_scores": sc[None], "descriptors": d[None],
+             "image_size": torch.tensor([[W, H]], device=x.device, dtype=torch.float32)}
+        return drop_invalid(f, mask)
+
     def extract(self, img, mask, crop=False):
         if self.flags == {"ref"}:
             return self.extract_ref(img, mask)
@@ -172,18 +245,19 @@ class DiskLG:
             torch.cuda.synchronize(self.device)
 
     @torch.no_grad()
-    def __call__(self, img0, mask0, img1, mask1):
-        """(query, satellite crop) -> (p0 (N,2), p1 (N,2), scores (N,)) in each image's pixel coordinates."""
+    def __call__(self, img0, mask0, img1, mask1, subpx=False):
+        """(query, satellite crop) -> (p0 (N,2), p1 (N,2), scores (N,)) in each image's pixel coordinates.
+        subpx=True: Akul's stage-2 variant (sub-pixel keypoints + LightGlue with all 9 layers)."""
         t = time.perf_counter()
         a = np.ascontiguousarray(img0, np.float32)
-        key = (a.shape, hashlib.blake2b(a.tobytes() + np.packbits(mask0).tobytes(), digest_size=16).digest())
+        key = (a.shape, bool(subpx), hashlib.blake2b(a.tobytes() + np.packbits(mask0).tobytes(), digest_size=16).digest())
         if self._q is None or self._q[0] != key:
-            self._q = (key, self.extract(img0, mask0))
+            self._q = (key, self.extract_subpx(img0, mask0) if subpx else self.extract(img0, mask0))
         q = self._q[1]
-        s = self.extract(img1, mask1, crop=True)
+        s = self.extract_subpx(img1, mask1) if subpx else self.extract(img1, mask1, crop=True)
         self._sync()
         t1 = time.perf_counter()
-        r = self.lg({"image0": q, "image1": s})
+        r = (self.lg_full if subpx else self.lg)({"image0": q, "image1": s})
         mt = r["matches"][0]
         p0 = q["keypoints"][0][mt[:, 0]].cpu().numpy().astype(np.float64)
         p1 = s["keypoints"][0][mt[:, 1]].cpu().numpy().astype(np.float64)
