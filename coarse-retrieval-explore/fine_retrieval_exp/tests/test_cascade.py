@@ -6,7 +6,6 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cascade import (
-    B_INSIDE,
     CascadeConfig,
     decide_from_caches,
     run_live_cascade,
@@ -101,24 +100,19 @@ def test_live_cascade_fail_fast_and_top4_slicing():
     assert math.isclose(d2.top1_top2_ratio, 38.0 / 14.0)
 
 
-def test_stage1_tier2_b_inside_and_ratio_gate():
-    # High-inlier B_INSIDE (fail=8, inliers=127) rescued at 0ms when all fail stage1_thr
-    z_b8 = _make_cache([0, 0, 127, 0], fail=[0, 0, B_INSIDE, 0])
-    d = select_stage1_tier2(z_b8, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100)
-    assert d is not None and d.stage == "stage1_b_inside" and d.cand_index == 2 and d.inliers == 127
-
-    # Below 100 inliers B_INSIDE must NOT be rescued
-    z_b8_low = _make_cache([0, 85, 0], fail=[0, B_INSIDE, 0])
-    assert select_stage1_tier2(z_b8_low, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100) is None
+def test_stage1_tier2_strict_gates_and_ratio():
+    # Non-inlier geometric failures (e.g. B_INSIDE fail=8) must ALWAYS be rejected even at high inliers
+    z_b8 = _make_cache([0, 0, 127, 0], fail=[0, 0, 8, 0])
+    assert select_stage1_tier2(z_b8, k_cap=16, thr=40, min_ratio=2.0) is None
 
     # Clean Tier-1b ratio rescue (54 vs 10 -> 5.4x >= 2.0)
     z_t2 = _make_cache([10, 54, 8, 0])
-    d2 = select_stage1_tier2(z_t2, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100)
+    d2 = select_stage1_tier2(z_t2, k_cap=16, thr=40, min_ratio=2.0)
     assert d2 is not None and d2.stage == "stage1_tier2" and d2.cand_index == 1 and d2.inliers == 54
 
     # Tied distractors (55 vs 40 -> 1.375x < 2.0) must be rejected
     z_tie = _make_cache([40, 55, 10])
-    assert select_stage1_tier2(z_tie, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100) is None
+    assert select_stage1_tier2(z_tie, k_cap=16, thr=40, min_ratio=2.0) is None
 
 
 def test_smart_fallback_selection_strictly_caps_to_4_and_promotes_matches():
@@ -129,8 +123,15 @@ def test_smart_fallback_selection_strictly_caps_to_4_and_promotes_matches():
     assert len(idxs) == 4
     assert idxs == [11, 7, 0, 1]
 
-    # End-to-end live cascade maps winning cand_index back to original index 11
-    cfg = CascadeConfig(stage1_k=16, stage1_thr=80, fallback_k=4, fallback_thr=25, fallback_min_ratio=1.4)
+    # End-to-end live cascade maps winning cand_index back to original index 11 when smart_fallback_selection=True
+    cfg = CascadeConfig(
+        stage1_k=16,
+        stage1_thr=80,
+        fallback_k=4,
+        fallback_thr=25,
+        fallback_min_ratio=1.4,
+        smart_fallback_selection=True,
+    )
     cands = list(range(32))
     fb_seen = []
 
