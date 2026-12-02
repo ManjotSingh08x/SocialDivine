@@ -18,19 +18,121 @@ fine_tuning/caevl README (CAEVL + centring, top 128, test 320 frames): funnel R@
 congruency) run batched in torch (GPU when available), CFOG features and RIFT keypoints / descriptors / matching
 run in RERANK_WORKERS threads. Candidates not scored within RERANK_BUDGET_S
 keep their cosine and count as the pool's lowest CFOG / RIFT.
+
+Speed-ups that leave the output unchanged (tests/test_rerank_gpu.py, scripts/rerank_equiv.py):
+  RERANK_CFOG_GPU        (CUDA) tiles' CFOG features batched in torch, float64 like numpy (cfog_features_torch);
+                         RERANK_CFOG_GPU_SHARE of each batch on the GPU, the rest in the CPU threads
+  RERANK_CFOG_PIPELINE   CPU features as soon as a batch is rendered, NCC of a batch while the threads do the next
+  RERANK_PC_FAST         phase congruency without the per-image float64 quantile, filter re-upload and A transfer
+  RERANK_RENDER_THREADS  tiles rendered in threads, each with its own map handles, one batch ahead
+  BLAS_THREADS           (sd/blas.py, Localiser) single-threaded OpenBLAS: its locked pool serialised the render's
+                         tiny grid products across threads
+  the CFOG robust z (median / MAD over all shifts) is no longer computed: the fusion never used it.
 """
 import math
+import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import handcrafted as hc
 from . import settings
 
 P = dict(cfog_orients=9, cfog_sigma=1.5, rift_scales=4, rift_orients=6, rift_patch=48, rift_tol=3.0, min_overlap=0.5)
+
+
+def _tensor(a):
+    if isinstance(a, torch.Tensor):
+        return a
+    a = np.ascontiguousarray(a)
+    return torch.from_numpy(a.astype(np.float32) if a.dtype == bool else a)
+
+
+def _masked_median(x, mask):
+    """Per-row median of x[row][mask[row]] as np.median (mean of the two middle values); NaN if empty. (B, N)."""
+    xs = torch.where(mask, x, torch.full_like(x, math.inf)).sort(1).values
+    n = mask.sum(1)
+    lo = ((n - 1).clamp(min=0) // 2).unsqueeze(1)
+    hi = (n // 2).clamp(max=x.shape[1] - 1).unsqueeze(1)
+    med = (xs.gather(1, lo) + xs.gather(1, hi)).squeeze(1) / 2
+    return torch.where(n > 0, med, torch.full_like(med, math.nan))
+
+
+_GAUSS = {}
+
+
+def _gauss_kernel(sigma, device, dtype):
+    """cv2.GaussianBlur(src, (0, 0), sigma)'s kernel for float32 / float64 images: ksize round(8 sigma + 1) | 1."""
+    key = (sigma, str(device), dtype)
+    if key not in _GAUSS:
+        ks = int(round(sigma * 4 * 2 + 1)) | 1
+        k = cv2.getGaussianKernel(ks, sigma, cv2.CV_64F if dtype == torch.float64 else cv2.CV_32F).ravel()
+        _GAUSS[key] = torch.from_numpy(k.copy()).to(device, dtype)
+    return _GAUSS[key]
+
+
+def cfog_features_torch(grays, valids, device, n_orient=9, sigma=1.5, soft=0.05, dtype=torch.float64):
+    """_cfog_features_torch in chunks within RERANK_GPU_CHUNK_MB (its (B*C, 1, H, W+12) padded channels)."""
+    B, H, W = np.shape(grays)
+    c = _chunk(n_orient * H * (W + 16) * torch.finfo(dtype).bits // 8, device)
+    if B <= c:
+        return _cfog_features_torch(grays, valids, device, n_orient, sigma, soft, dtype)
+    parts = [_cfog_features_torch(grays[a:a + c], valids[a:a + c], device, n_orient, sigma, soft, dtype)
+             for a in range(0, B, c)]
+    return torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts])
+
+
+@torch.inference_mode()
+def _cfog_features_torch(grays, valids, device, n_orient=9, sigma=1.5, soft=0.05, dtype=torch.float64):
+    """hc.cfog_features for a batch of same-size images: grays (B, H, W) float32, valids (B, H, W) bool (numpy)
+    -> ((B, C, H, W) float32 tensor, inner (B, H, W) bool tensor) on `device`.
+
+    The same operations in the same order, in float64 like numpy (its cos(theta) float64 * float32 gradient promotes
+    the channels to float64 until the final float32 cast): fill value = numpy mean of the valid pixels (on the CPU),
+    central differences with 1 px reflected border (= filter2D [-1, 0, 1], BORDER_REFLECT), |cos gx + sin gy|,
+    separable Gaussian (cv2's kernel, reflect-101 border), circular [1/4, 1/2, 1/4] over orientations, channel norm
+    summed in numpy's order, median over the inner mask (9x9 erosion, image border not eroded, as cv2.erode).
+    Only the blur's float64 rounding differs (cv2 sums the taps with SIMD fused multiply-adds: ~1e-16 relative); on
+    CUDA it never reached the float32 output on the dev frames (scripts/rerank_equiv.py: all values bit-identical).
+    float32 (dtype) is ~1.5x faster but no longer bit-identical."""
+    grays = np.asarray(grays, np.float32)
+    valids = np.asarray(valids, bool)
+    fill = np.empty_like(grays)
+    for b in range(len(grays)):
+        v = valids[b]
+        fill[b] = np.where(v, grays[b], float(grays[b][v].mean()) if v.any() else 0.0)
+    x = torch.from_numpy(fill).to(device)
+    v = torch.from_numpy(valids).to(device)
+    B, H, W = x.shape
+    xp = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+    gx = (xp[:, 1:-1, 2:] - xp[:, 1:-1, :-2]).to(dtype)[:, None]
+    gy = (xp[:, 2:, 1:-1] - xp[:, :-2, 1:-1]).to(dtype)[:, None]
+    th = np.arange(n_orient) * np.pi / n_orient
+    c = torch.from_numpy(np.cos(th)).to(device, dtype)[None, :, None, None]
+    s = torch.from_numpy(np.sin(th)).to(device, dtype)[None, :, None, None]
+    ch = (c * gx + s * gy).abs().reshape(B * n_orient, 1, H, W)
+    k = _gauss_kernel(sigma, device, dtype)
+    r = len(k) // 2
+    ch = F.conv2d(F.pad(ch, (r, r, 0, 0), mode="reflect"), k.view(1, 1, 1, -1))
+    ch = F.conv2d(F.pad(ch, (0, 0, r, r), mode="reflect"), k.view(1, 1, -1, 1)).reshape(B, n_orient, H, W)
+    ch = 0.25 * torch.roll(ch, 1, 1) + 0.5 * ch + 0.25 * torch.roll(ch, -1, 1)
+    sq = ch * ch
+    norm = sq[:, 0]
+    for i in range(1, n_orient):                      # numpy's axis-0 sum: one channel after the other
+        norm = norm + sq[:, i]
+    norm = torch.sqrt(norm)
+    e = int(math.ceil(2 * sigma)) + 1
+    inner = F.max_pool2d((~v).to(torch.float32)[:, None], 2 * e + 1, 1, e)[:, 0] == 0
+    med = _masked_median(norm.reshape(B, -1), inner.reshape(B, -1))
+    ref = torch.where(torch.isnan(med), torch.ones_like(med), med)[:, None, None]
+    ch = ch / (norm + soft * ref + 1e-12)[:, None]
+    ch = torch.where(inner[:, None], ch, torch.zeros_like(ch))
+    return ch.to(torch.float32), inner
 
 
 def query_at_level(q, g):
@@ -73,8 +175,8 @@ class TorchNCC:
     @torch.inference_mode()
     def scores(self, T, Mt):
         """(B, h+H-1, w+W-1) NCC per shift (-inf where the overlap is too small) and the ok mask."""
-        T = torch.from_numpy(np.ascontiguousarray(T)).to(self.device, self.dtype)
-        Mt = torch.from_numpy(np.ascontiguousarray(Mt.astype(np.float32))).to(self.device, self.dtype)
+        T = _tensor(T).to(self.device, self.dtype)
+        Mt = _tensor(Mt).to(self.device, self.dtype)
         Tm = T * Mt[:, None]
         FMt = self._r(Mt)
         sTQ = torch.fft.irfft2((self._r(Tm) * torch.conj(self.FQ)[None]).sum(1), s=(self.Hs, self.Ws))
@@ -93,6 +195,17 @@ class TorchNCC:
                             torch.full_like(num, -math.inf))
         return score, ok
 
+    def peak(self, T, Mt):
+        """(B,) float64 numpy: NCC peak per tile (the score's float32 max, as peaks()), NaN when no shift has
+        enough overlap. peaks() without the robust z, which the fusion does not use."""
+        c = _chunk(self.C * self.Hs * (self.Ws // 2 + 1) * 8, self.device)       # the (B, C, Hs, Ws/2+1) complex64 tile spectra
+        out = []
+        for a in range(0, len(T), c):
+            score, ok = self.scores(T[a:a + c], Mt[a:a + c])
+            pk = score.flatten(1).amax(1).double()
+            out.append(torch.where(ok.flatten(1).any(1), pk, torch.full_like(pk, math.nan)).cpu().numpy())
+        return np.concatenate(out)
+
     def peaks(self, T, Mt):
         """[(peak, robust z of the peak)] per tile, as hc.cfog_match (NaN when no shift has enough overlap)."""
         score, ok = self.scores(T, Mt)
@@ -109,14 +222,73 @@ class TorchNCC:
         return out
 
 
+_FILT = OrderedDict()   # (rows, cols, ...) -> filters; LRU of 2: the tile size and the current frame's query size
+                        # (query sizes differ per frame: an unbounded cache grew the GPU memory ~6.5 MB per frame)
+
+
+def _log_gabor_filters(rows, cols, nscale, norient, mult, device):
+    """(O, S, H, W) float32 log-Gabor filters on `device`, cached (the same values phase_congruency_torch builds)."""
+    key = (rows, cols, nscale, norient, mult, str(device))
+    if key in _FILT:
+        _FILT.move_to_end(key)
+        return _FILT[key]
+    radial, angular = hc.log_gabor_bank(rows, cols, nscale, norient, mult=mult)
+    _FILT[key] = torch.from_numpy(np.stack([[(radial[s] * angular[o]).astype(np.float32) for s in range(nscale)]
+                                            for o in range(norient)])).to(device)
+    while len(_FILT) > 2:
+        _FILT.popitem(last=False)
+    return _FILT[key]
+
+
+def _chunk(per_item_bytes, device):
+    """Items per GPU call so that no single tensor of per_item_bytes per item exceeds RERANK_GPU_CHUNK_MB (Orin:
+    NvMap fails large allocations when memory is fragmented). On CUDA the per-item results do not depend on the
+    chunking (tests, scripts/rerank_equiv.py); torch's CPU reductions do, so CPU devices are not chunked."""
+    if torch.device(device).type != "cuda":
+        return 1 << 30
+    return max(1, int(settings.RERANK_GPU_CHUNK_MB * 2 ** 20 // max(1, per_item_bytes)))
+
+
+def _median_like_quantile(x, mask):
+    """torch.quantile(x[r][mask[r]].double(), 0.5) for every row r of x (..., N) float32 at once, bit for bit: the two
+    middle values found by a float32 sort (float32 -> float64 is exact and monotonic, so they are the values the
+    float64 sort would pick), then quantile's own rank / lerp arithmetic in float64. mask (..., N) bool, rows with
+    no True must not occur. -> float64 (...)."""
+    xs = torch.where(mask, x, torch.full_like(x, math.inf)).sort(-1).values
+    n = mask.sum(-1, keepdim=True).double().expand(*xs.shape[:-1], 1)
+    rank = 0.5 * (n - 1)
+    below, above = rank.long(), rank.ceil().long()
+    return torch.lerp(xs.gather(-1, below).double(), xs.gather(-1, above).double(), rank - below.double())[..., 0]
+
+
+def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6,
+                           fast=False):
+    """_phase_congruency_torch in chunks: its largest tensor, the (B, O, S, H, W) complex64 filter responses, stays
+    within RERANK_GPU_CHUNK_MB (16 tiles of 256 px: 192 MiB in one piece)."""
+    c = _chunk(norient * nscale * grays.shape[1] * grays.shape[2] * 8, device)
+    out = []
+    for a in range(0, len(grays), c):
+        out += _phase_congruency_torch(grays[a:a + c], valids[a:a + c], device, nscale, norient, k, cutoff, g, mult,
+                                       fast)
+    return out
+
+
 @torch.inference_mode()
-def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6):
-    """hc.phase_congruency for a batch of same-size images (B, H, W) in torch: [(M, m, A)] as numpy float32."""
+def _phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6,
+                            fast=False):
+    """hc.phase_congruency for a batch of same-size images (B, H, W) in torch: [(M, m, A)] as numpy float32.
+
+    fast (RERANK_PC_FAST): the same values with less overhead: cached filters, the noise median of all images in one
+    float32 sort (_median_like_quantile) instead of a float64 torch.quantile per image, and the maximum-index map
+    A.argmax(0) (first maximum, as numpy) on the GPU: [(M, m, mim uint8)], which hc.rift_from_pc accepts for A."""
     eps = 1e-4
     B, rows, cols = grays.shape
-    radial, angular = hc.log_gabor_bank(rows, cols, nscale, norient, mult=mult)
-    filt = torch.from_numpy(np.stack([[(radial[s] * angular[o]).astype(np.float32) for s in range(nscale)]
-                                      for o in range(norient)])).to(device)               # (O, S, H, W)
+    if fast:
+        filt = _log_gabor_filters(rows, cols, nscale, norient, mult, device)
+    else:
+        radial, angular = hc.log_gabor_bank(rows, cols, nscale, norient, mult=mult)
+        filt = torch.from_numpy(np.stack([[(radial[s] * angular[o]).astype(np.float32) for s in range(nscale)]
+                                          for o in range(norient)])).to(device)           # (O, S, H, W)
     x = torch.from_numpy(np.ascontiguousarray(grays, np.float32)).to(device)
     v = torch.from_numpy(np.ascontiguousarray(valids, bool)).to(device)
     nv = v.flatten(1).sum(1)
@@ -126,10 +298,15 @@ def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cu
     an = eo.abs()
     sumAn, maxAn = an.sum(2), an.amax(2)
     sumE, sumO = eo.real.sum(2), eo.imag.sum(2)
-    tau = torch.empty(B, norient, device=device)
-    for b in range(B):                     # noise level from the smallest scale, over valid pixels (all if none)
-        sel = an[b, :, 0][:, v[b]] if bool(v[b].any()) else an[b, :, 0].flatten(1)
-        tau[b] = torch.quantile(sel.double(), 0.5, dim=1).float() / math.sqrt(math.log(4))
+    if fast:                               # noise level from the smallest scale, over valid pixels (all if none)
+        vm = v.flatten(1)
+        vm = torch.where(vm.any(1, keepdim=True), vm, torch.ones_like(vm))
+        tau = _median_like_quantile(an[:, :, 0].flatten(2), vm[:, None]).float() / math.sqrt(math.log(4))
+    else:
+        tau = torch.empty(B, norient, device=device)
+        for b in range(B):
+            sel = an[b, :, 0][:, v[b]] if bool(v[b].any()) else an[b, :, 0].flatten(1)
+            tau[b] = torch.quantile(sel.double(), 0.5, dim=1).float() / math.sqrt(math.log(4))
     xe = torch.sqrt(sumE ** 2 + sumO ** 2) + eps
     me, mo = (sumE / xe)[:, :, None], (sumO / xe)[:, :, None]
     e, od = eo.real, eo.imag
@@ -147,7 +324,8 @@ def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cu
     covxy = (pc ** 2 * c * s_).sum(1) * (4 / norient)
     denom = torch.sqrt(covxy ** 2 + (covx - covy) ** 2) + eps
     M, m = (covy + covx + denom) / 2, (covy + covx - denom) / 2
-    M, m, A = M.cpu().numpy(), m.cpu().numpy(), sumAn.cpu().numpy()
+    A = sumAn.argmax(1).to(torch.uint8) if fast else sumAn
+    M, m, A = M.cpu().numpy(), m.cpu().numpy(), A.cpu().numpy()
     return [(M[b], m[b], A[b]) for b in range(B)]
 
 
@@ -185,14 +363,27 @@ class HandcraftedReranker:
         if len(self.weights) != len(self.signals):
             raise ValueError(f"RERANK_WEIGHTS {self.weights} does not match RERANK_SIGNALS {self.signals}")
         self.pool = ThreadPoolExecutor(max(1, int(settings.RERANK_WORKERS)))
+        self.cfog_gpu = bool(settings.RERANK_CFOG_GPU) and self.device.type == "cuda"
+        # tiles rendered in RERANK_RENDER_THREADS threads, each with its own map handles (MapSet.clone); 0 = on the
+        # calling thread with `maps` (also for map sets that cannot be cloned)
+        nr = int(settings.RERANK_RENDER_THREADS) if hasattr(maps, "clone") else 0
+        self.rpool = ThreadPoolExecutor(nr) if nr > 0 else None
+        self._local = threading.local()
 
     def _pc(self, grays, valids):
-        return phase_congruency_torch(grays, valids, self.device, P["rift_scales"], P["rift_orients"])
+        return phase_congruency_torch(grays, valids, self.device, P["rift_scales"], P["rift_orients"],
+                                      fast=bool(settings.RERANK_PC_FAST))
 
-    def _tile(self, lat, lon, g):
+    def _tile(self, lat, lon, g, maps=None):
         T = settings.TILE_PX
-        im, m = self.maps.render(lat, lon, g, T, T)
+        im, m = (maps or self.maps).render(lat, lon, g, T, T)
         return (np.rint(im * 255) / 255).astype(np.float32), hc.clean_mask(m.astype(bool), 7, 3)
+
+    def _tile_thread(self, lat, lon, g):
+        maps = getattr(self._local, "maps", None)
+        if maps is None:
+            maps = self._local.maps = self.maps.clone()
+        return self._tile(lat, lon, g, maps)
 
     def __call__(self, q, g, cands):
         """(cands reordered, info). cands: [(lat, lon, cosine)] in cosine order, as Localiser.candidates."""
@@ -208,11 +399,13 @@ class HandcraftedReranker:
         pq = dq = None
         if use_rift:
             pq, dq = hc.rift_from_pc(qimg, qv, *self._pc(qimg[None], qv[None])[0], P["rift_orients"], P["rift_patch"])
-        # rendered batch by batch, just before the batch is scored, so tiles the budget never reaches cost nothing;
-        # rendering stays on this thread: rasterio dataset handles are not thread-safe
+        # rendered batch by batch, just before the batch is scored (render threads: one batch ahead), so tiles the
+        # budget never reaches cost nothing; rasterio dataset handles are not thread-safe: one set per render thread
         tiles = [None] * n
         B = max(1, int(settings.RERANK_BATCH))
-        feats, rift = [None] * n, np.full(n, math.nan)
+        feats, rift, cfog = [None] * n, np.full(n, math.nan), np.full(n, math.nan)
+        gpu_cfog = use_cfog and self.cfog_gpu
+        tm = dict.fromkeys(("render", "pc", "cfog", "wait"), 0.0)   # main-thread seconds per stage
 
         stop = lambda: time.time() > t_end or (self.cancel is not None and self.cancel.is_set())  # noqa: E731
 
@@ -220,44 +413,112 @@ class HandcraftedReranker:
             if stop():
                 return i, None, math.nan
             tg, tv = tiles[i]
-            feat = hc.cfog_features(tg, tv, P["cfog_orients"], P["cfog_sigma"]) if use_cfog else None
+            feat = hc.cfog_features(tg, tv, P["cfog_orients"], P["cfog_sigma"]) if cpu_split else None
             inl = math.nan
             if pc is not None:
                 pt, dt = hc.rift_from_pc(tg, tv, *pc, P["rift_orients"], P["rift_patch"])
                 inl = float(hc.rift_match(pq, dq, pt, dt, P["rift_tol"])[0])
             return i, feat, inl
 
-        futs = []
+        def cfog_work(i):
+            if stop():
+                return None
+            return hc.cfog_features(*tiles[i], P["cfog_orients"], P["cfog_sigma"])
+
+        def ncc_batch(idx):        # NCC on the GPU for the tiles of idx whose CPU features exist
+            done = [i for i in idx if feats[i] is not None]
+            if done:
+                cfog[done] = ncc.peak(np.stack([feats[i][0] for i in done]), np.stack([feats[i][1] for i in done]))
+
+        # Where each batch's CFOG features are computed:
+        #   RERANK_CFOG_GPU, share 1      all on the GPU (cfog_features_torch), NCC right away
+        #   RERANK_CFOG_GPU, 0 < share < 1  the first share of the batch on the GPU, the rest as CPU thread tasks;
+        #                                 one NCC call for the whole batch once the CPU part is done (next batch)
+        #   CPU, RERANK_CFOG_PIPELINE     all as CPU thread tasks right after the render, NCC per batch as above
+        #   CPU, no pipeline (as before)  inside the RIFT task, NCC of everything at the end
+        # The NCC always sees the same batches of RERANK_BATCH tiles, so the peaks do not depend on the split.
+        share = min(1.0, max(0.0, float(settings.RERANK_CFOG_GPU_SHARE))) if gpu_cfog else 0.0
+        pipe = use_cfog and (share < 1.0) and (gpu_cfog or bool(settings.RERANK_CFOG_PIPELINE))
+        cpu_split = use_cfog and not gpu_cfog and not pipe
+        futs, ncc, cfut, pending = [], None, {}, []
+        dt_feat = getattr(torch, settings.RERANK_CFOG_DTYPE)
+
+        def drain(batches):
+            t = time.time()
+            for idx, ng, Tf, tin in batches:
+                for i in idx[ng:]:
+                    feats[i] = cfut.pop(i).result()
+                cpu = [i for i in idx[ng:] if feats[i] is not None]
+                Ts, Ms = ([Tf], [tin]) if ng else ([], [])
+                if cpu:
+                    Ts.append(torch.from_numpy(np.stack([feats[i][0] for i in cpu])).to(self.device))
+                    Ms.append(torch.from_numpy(np.stack([feats[i][1] for i in cpu])).to(self.device))
+                if Ts:
+                    cfog[idx[:ng] + cpu] = ncc.peak(torch.cat(Ts), torch.cat(Ms))
+            tm["cfog"] += time.time() - t
+
+        rfut = {}
+
+        def prefetch(b):
+            for i in range(b, min(b + B, n)) if self.rpool is not None else ():
+                if i not in rfut:
+                    rfut[i] = self.rpool.submit(self._tile_thread, cands[i][0], cands[i][1], g)
+
+        prefetch(0)
         for b in range(0, n, B):   # phase congruency of a batch on the GPU while the CPU threads work on the last
             if stop():
                 break
             idx = list(range(b, min(b + B, n)))
+            t = time.time()
+            prefetch(b + B)
             for i in idx:
-                tiles[i] = self._tile(cands[i][0], cands[i][1], g)
-            pcs = self._pc(np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])) \
-                if use_rift else [None] * len(idx)
+                tiles[i] = rfut.pop(i).result() if i in rfut else self._tile(cands[i][0], cands[i][1], g)
+            grays, valids = np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])
+            tm["render"] += time.time() - t
+            if use_cfog and ncc is None:
+                ncc = TorchNCC(Qf, qin, *grays.shape[1:], self.device, P["min_overlap"])
+            ng = int(round(share * len(idx)))
+            if pipe:
+                cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
+            t = time.time()
+            pcs = self._pc(grays, valids) if use_rift else [None] * len(idx)
+            tm["pc"] += time.time() - t
             futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
+            Tf = tin = None
+            if ng:                 # CFOG features (+ NCC if all on the GPU) while the threads do the batch's RIFT
+                t = time.time()
+                Tf, tin = cfog_features_torch(grays[:ng], valids[:ng], self.device, P["cfog_orients"],
+                                              P["cfog_sigma"], dtype=dt_feat)
+                if not pipe:
+                    cfog[idx] = ncc.peak(Tf, tin)
+                tm["cfog"] += time.time() - t
+            if pipe:
+                drain(pending)
+                pending = [(idx, ng, Tf, tin)]
+        for f in rfut.values():
+            f.cancel()
+        drain(pending)
+        t = time.time()
         for f in futs:
             i, feat, inl = f.result()
-            feats[i], rift[i] = feat, inl
-        cfog = np.full(n, math.nan)
-        cfog_z = np.full(n, math.nan)
-        if use_cfog:
+            rift[i] = inl
+            if cpu_split:
+                feats[i] = feat
+        tm["wait"] += time.time() - t
+        if cpu_split:
+            t = time.time()
             done = [i for i in range(n) if feats[i] is not None]
-            if done:
-                H, W = feats[done[0]][0].shape[1:]
-                ncc = TorchNCC(Qf, qin, H, W, self.device, P["min_overlap"])
-                for b in range(0, len(done), B):
-                    idx = done[b:b + B]
-                    res = ncc.peaks(np.stack([feats[i][0] for i in idx]), np.stack([feats[i][1] for i in idx]))
-                    for i, (pk, z) in zip(idx, res):
-                        cfog[i], cfog_z[i] = pk, z
+            for b in range(0, len(done), B):
+                ncc_batch(done[b:b + B])
+            tm["cfog"] += time.time() - t
         sig = {"pipe": -np.log(np.arange(1, n + 1, dtype=np.float64)),
                "cos": np.array([c[2] for c in cands], np.float64), "cfog": cfog, "rift": rift}
+        self.last_signals = sig            # for scripts/rerank_equiv.py and the tests
         order, total = fuse([sig[s] for s in self.signals], self.weights)
         info = {"rerank_n": n, "rerank_s": round(time.time() - t0, 3),
                 "rerank_scored": int(np.isfinite(cfog).sum() if use_cfog else np.isfinite(rift).sum()),
-                "rerank_from": [int(i) for i in order[:settings.TOP_K]]}
+                "rerank_from": [int(i) for i in order[:settings.TOP_K]],
+                "rerank_t": {k: round(v, 3) for k, v in tm.items()}}
         return [cands[i] for i in order], info
 
 
