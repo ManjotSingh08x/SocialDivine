@@ -5,7 +5,16 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cascade import CascadeConfig, decide_from_caches, run_live_cascade, select_stage1, select_stage2_xoftr
+from cascade import (
+    B_INSIDE,
+    CascadeConfig,
+    decide_from_caches,
+    run_live_cascade,
+    select_smart_fallback_indices,
+    select_stage1,
+    select_stage1_tier2,
+    select_stage2_xoftr,
+)
 
 
 def _make_cache(inliers, fail=None, lat=27.0, lon=71.0):
@@ -90,3 +99,49 @@ def test_live_cascade_fail_fast_and_top4_slicing():
     assert s1_seen == list(range(16))
     assert fb_seen == [0, 1, 2, 3]
     assert math.isclose(d2.top1_top2_ratio, 38.0 / 14.0)
+
+
+def test_stage1_tier2_b_inside_and_ratio_gate():
+    # High-inlier B_INSIDE (fail=8, inliers=127) rescued at 0ms when all fail stage1_thr
+    z_b8 = _make_cache([0, 0, 127, 0], fail=[0, 0, B_INSIDE, 0])
+    d = select_stage1_tier2(z_b8, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100)
+    assert d is not None and d.stage == "stage1_b_inside" and d.cand_index == 2 and d.inliers == 127
+
+    # Below 100 inliers B_INSIDE must NOT be rescued
+    z_b8_low = _make_cache([0, 85, 0], fail=[0, B_INSIDE, 0])
+    assert select_stage1_tier2(z_b8_low, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100) is None
+
+    # Clean Tier-1b ratio rescue (54 vs 10 -> 5.4x >= 2.0)
+    z_t2 = _make_cache([10, 54, 8, 0])
+    d2 = select_stage1_tier2(z_t2, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100)
+    assert d2 is not None and d2.stage == "stage1_tier2" and d2.cand_index == 1 and d2.inliers == 54
+
+    # Tied distractors (55 vs 40 -> 1.375x < 2.0) must be rejected
+    z_tie = _make_cache([40, 55, 10])
+    assert select_stage1_tier2(z_tie, k_cap=16, thr=40, min_ratio=2.0, b_inside_thr=100) is None
+
+
+def test_smart_fallback_selection_strictly_caps_to_4_and_promotes_matches():
+    n_matches = [0] * 16
+    n_matches[11] = 14
+    n_matches[7] = 5
+    idxs = select_smart_fallback_indices(n_matches, k_cap=16, fallback_k=4)
+    assert len(idxs) == 4
+    assert idxs == [11, 7, 0, 1]
+
+    # End-to-end live cascade maps winning cand_index back to original index 11
+    cfg = CascadeConfig(stage1_k=16, stage1_thr=80, fallback_k=4, fallback_thr=25, fallback_min_ratio=1.4)
+    cands = list(range(32))
+    fb_seen = []
+
+    def s1_eval(c):
+        return {"fail": 0, "inliers": 0, "n_matches": 14 if c == 11 else 0, "est_lat": 27.0, "est_lon": 71.0}
+
+    def fb_eval(cs):
+        fb_seen.extend(cs)
+        return _make_cache([42, 10, 8, 5])  # index 0 in fb batch == original candidate 11
+
+    d = run_live_cascade(cands, s1_eval, fb_eval, cfg)
+    assert fb_seen == [11, 0, 1, 2]
+    assert len(fb_seen) == 4
+    assert d.answered and d.stage == "fallback_xoftr" and d.cand_index == 11 and d.inliers == 42
