@@ -9,3 +9,6 @@ einops==0.8.1
 kornia==0.4.1
 yacs==0.1.8
 loguru==0.7.3
+# FINE_SCHEDULE "t8" / "t9" / "t10" only (sd/render_compare_pnp.py: scipy.optimize.least_squares Huber MAP-PnP);
+# the default schedule never imports it. Wheels for cp310 aarch64 and numpy 1.26.
+scipy==1.13.1

@@ -7,11 +7,12 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 PY="$HERE/../.venv/bin/python"
-LOGS="$HERE/processed_data/logs"
-mkdir -p "$LOGS"
+PROCESSED=${CRE_PROCESSED:-"$HERE/processed_data"}
 cd "$HERE"
+LOGS="$PROCESSED/logs"
+mkdir -p "$LOGS"
 
-[ -f processed_data/tiles.npy ] || { echo "processed_data/tiles.npy missing: run scripts/build_tiles.py first" >&2; exit 1; }
+[ -f "$PROCESSED/tiles.npy" ] || { echo "$PROCESSED/tiles.npy missing: run scripts/build_tiles.py first" >&2; exit 1; }
 
 step() {  # step NAME CMD...
   local name=$1; shift

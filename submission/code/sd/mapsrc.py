@@ -64,6 +64,7 @@ class MapSource:
 
     def __init__(self, path, stretch=None, pyramid=None):
         self.path = path
+        self.pyramid_paths = dict(pyramid or {})
         self.ds = rasterio.open(path)
         self.bands = grey_bands(self.ds)
         self.nodata = self.ds.nodata
@@ -158,6 +159,16 @@ class MapSet:
 
     def __init__(self, sources):
         self.sources = sources
+
+    def clone(self):
+        """The same maps through new dataset handles (a rasterio handle must not be shared between threads); the
+        read-only pyramid memmaps are shared, not re-opened (file descriptors). Renders are identical to this set's."""
+        out = []
+        for s in self.sources:
+            c = MapSource(s.path, s.stretch)
+            c.pyramid, c.pyramid_paths = s.pyramid, s.pyramid_paths
+            out.append(c)
+        return MapSet(out)
 
     @classmethod
     def from_index(cls, index, map_dir=None, preprocess_dir=None):

@@ -17,9 +17,149 @@ MATCHER = os.environ.get("SD_MATCHER", "xoftr")
 # Optional second matcher run per candidate before MATCHER ("" = off). sp_lg finds a different set of frames than the
 # fine-tuned XoFTR (440 held-out frames: 50 frames XoFTR misses), so each candidate goes through MATCHER2 first (fast),
 # and through MATCHER only when MATCHER2 did not accept it. MIN_INLIERS2: its own threshold (different inlier scale).
-MATCHER2 = os.environ.get("SD_MATCHER2", "sp_lg")  # 440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s
+MATCHER2 = os.environ.get("SD_MATCHER2", "disk_lg")  # Akul epipolar DISK + LightGlue p67 (FINE_SCHEDULE akul_final). Orin harness:
+                                     # real400 2915 pts / syn800 7747 (was sp_lg 1974 / 6548). "sp_lg" = previous default
+                                     # (440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s)
 SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
 MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
+# MATCHER2 = "disk_lg": DISK + LightGlue retrained on synthetic thermal <-> Cartosat pairs (Akul, fine_retrieval_exp,
+# run lg_disk_epipolar_v1 at 67 %: official DISK "epipolar" weights + retrained LightGlue; 180 tune frames 6.43 points at
+# 30 inliers vs 5.11 for official DISK-LG, safe threshold 80 = 6.55). Vendored in sd/disklg (no kornia / lightglue needed).
+DISK_LG_WEIGHTS = os.path.join(MODELS_DIR, "disklg", "epipolar-save.pth")
+DISK_LG_CKPT = os.path.join(MODELS_DIR, "disklg", "lg_disk_epipolar_v1_p67.pt")
+DISK_LG_MAX_KP = 2048
+DISK_LG_IMPL = "ref"                 # "ref" = kornia 0.9.2 / lightglue maths verbatim (bit-identical to Akul FreLG, 22/22 real pairs) | "fast" (1-ulp descriptor diffs: NOT identical)
+DISK_LG_FP16 = False                 # fp16 U-Net (only with "fast"); not the validated maths
+MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: the run's safe threshold (tune, wrong <= 0.5 %)
+# Fine-stage schedule with MATCHER2 set. "two_pass" (default): pass 1 runs MATCHER2 (DISK+LG) on every candidate in
+# coarse order, the first accept answers; only if pass 1 accepted nothing, pass 2 runs MATCHER (XoFTR) on the first
+# FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
+# DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
+# candidate before the next one), kept for comparison only.
+FINE_SCHEDULE = "akul_final"          # | "t8" | "t9" | "t10" (T_TIERS below; DISK+LG only) | "two_pass" | "interleave"
+FALLBACK_TOPK = 4
+FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
+# Pass 2 decision = Akul's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
+# the candidate with the most inliers among those passing every non-inlier check with >= FALLBACK_MIN_INLIERS, and only
+# if top-1 / max(1, top-2) inliers over the evaluated crops >= FALLBACK_MIN_RATIO (rejects tied distractors: his stress
+# test 0/38 false positives with no right tile in the top 4).
+FALLBACK_MIN_INLIERS = 25
+FALLBACK_MIN_RATIO = 1.4
+
+# ---- FINE_SCHEDULE "akul_final": Akul's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
+# his test320 numbers were measured with (uncommitted /tmp/run_test320_rogue_final.py + score_ood_champion.py, cache
+# meta), + Manjot's fine_ret_cascade T2 nadir refit and T6 PnP. Geometry dicts: crop margin (tiles per side), match
+# upsample (g_m >= query GSD / upsample), long-side cap of the satellite crop, and gsd_margin (g_m computed as if the
+# margin were this; fine_sweep/live.gsd_margin_geometry) - the serve's MATCH_UPSAMPLE / CROP_MARGIN_TILES /
+# MATCH_LONG_SIDE(_LOW) do not apply to this schedule.
+AKUL_S1_K = 16                                                           # stage 1: DISK+LG first accept over the top 16
+AKUL_S1_GEOM = {"margin": 0.10, "upsample": 1.0, "long_side": 960}      # arm TEST320_p67 "m0.10" s0
+AKUL_TIER2_THR = 40                     # 0-ms tier 2 after a stage with no accept (cascade.select_stage1_tier2)
+AKUL_TIER2_MIN_RATIO = 2.0
+AKUL_S2 = True                          # stage 2 "up15_subpx": same weights, sub-pixel keypoints, 9 LG layers
+AKUL_S2_K = 4                           # coarse top 4, first accept at MIN_INLIERS_DISK, then tier 2 on those 4
+AKUL_S2_GEOM = {"margin": 0.10, "upsample": 1.5, "long_side": 960}      # crop re-rendered at gq / 1.5
+AKUL_S3_K = 4                           # stage 3: XoFTR on the coarse top 4, fallback_pick(FALLBACK_MIN_*)
+AKUL_S3_GEOM = {"margin": 0.05, "gsd_margin": 0.5, "upsample": 1.5, "long_side": 960}  # ablation T8_xoftr m0.05_g0.50
+AKUL_RESERVE_S = 6.5                    # stage 1 starts no candidate after DEADLINE_S - this (room for stages 2-3)
+AKUL_S3_RESERVE_S = 4.0                 # stage 2 starts no candidate after DEADLINE_S - this (room for stage 3)
+REFIT = True                            # Manjot T2: after any answer, one tight crop centred on the estimate
+REFIT_GEOM = {"margin": 0.05, "upsample": 1.0, "long_side": 960}        # stage-1 matcher, "m0.05", upsample 1.0
+REFIT_MIN_INLIERS = 60                  # replaces the estimate when every check passes with >= this many inliers
+PNP = True                              # Manjot T6: 6-DoF PnP on the final crop's inliers (sd/pnp.py)
+PNP_DEM = os.path.join(MODELS_DIR, "dem", "Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif")  # flat ground if missing
+PNP_DEM_BBOX = (71.38, 27.00, 71.56, 27.22)     # lon_min, lat_min, lon_max, lat_max (= his DemSampler window)
+PNP_MAX_ALT_M = 1200.0                  # PnP only below this AGL (his test320 bands: +1.0 to +1.1 below, -0.34 above)
+
+# ---- FINE_SCHEDULE "t8" | "t9" | "t10": Manjot's cascade_v2 tiers (fine_ret_cascade_integration/cascade_v2_engine.py,
+# 0f1532d; port in sd/ttiers.py) on OUR live coarse candidates. Stage 1 DISK+LG 1.0x raw over the top s1_k, each accept
+# vetoed by a satellite-on-DEM projection + 2-step stratified MAP-PnP ("3D sanity veto"), B_INSIDE post-check, then the
+# tier's fallbacks (T8: 1.5x flat-field/CLAHE on the top 4; T9/T10: 0.65x zoom-out (ff_clahe top 10, raw top 4) + tail
+# candidates #17-20; T10 also 4-corner shifted crops at 0.65x / 1.5x), each fallback accept verified by the
+# projection + PnP bounds (verify_*), the answer = the PnP camera position (1.5x, T9/T10 also polished at 2.0x).
+# One dict per tier, values copied exactly from frozen/t8_t9_t10_test320_manifest.json "frozen_configs" (keys = his
+# CascadeV2Config fields; tests/test_ttiers.py asserts equality). Change one key with overrides.json / SD_OVERRIDES,
+# e.g. {"T_TIERS.t9.verify_min_pnp_inliers": 150} (dotted key = one entry of a dict setting).
+# MATCHER2 / MIN_INLIERS_DISK / REFIT / PNP / AKUL_* / XoFTR do not apply to these schedules; DEADLINE_S does.
+T_TIERS = {
+    "t8": {"name": "T8", "crop_margin": 0.1, "match_long_side": 1440,
+           "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 0.0,
+           "s2_up15_k": 4, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
+           "s2a_enabled": False, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
+           "s2b_enabled": False, "s2b_k_tail_max": 16, "s2b_thr": 55,
+           "s2c_enabled": False, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
+           "s2d_enabled": False, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
+           "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 0.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
+           "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 2.2,
+           "rc_min_inliers_refine": 40,
+           "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
+           "s1_veto_alt_rel_tol": 0.2,
+           "verify_min_pnp_inliers": 100, "verify_max_reproj_px": 2.0, "verify_max_pol_px": 2.2,
+           "verify_min_grid_occ": 0.3125, "verify_alt_abs_tol_m": 50.0, "verify_alt_rel_tol": 0.25,
+           "verify_max_rot_deg": 10.0,
+           "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
+           "p1_inv_st": 600.0},
+    "t9": {"name": "T9", "crop_margin": 0.1, "match_long_side": 1440,
+           "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 0.0,
+           "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
+           "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
+           "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
+           "s2c_enabled": False, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
+           "s2d_enabled": False, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
+           "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
+           "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
+           "rc_min_inliers_refine": 40,
+           "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
+           "s1_veto_alt_rel_tol": 0.2,
+           "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
+           "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
+           "verify_max_rot_deg": 7.0,
+           "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
+           "p1_inv_st": 600.0},
+    "t10": {"name": "T10", "crop_margin": 0.1, "match_long_side": 1440,
+            "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 2.0,
+            "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
+            "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
+            "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
+            "s2c_enabled": True, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
+            "s2d_enabled": True, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
+            "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 2000.0, "rc_loss_f_scale": 1.0,
+            "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.8,
+            "rc_min_inliers_refine": 40,
+            "s1_veto_min_pnp_inliers": 120, "s1_veto_max_reproj_px": 1.65, "s1_veto_alt_abs_tol_m": 25.0,
+            "s1_veto_alt_rel_tol": 0.1,
+            "verify_min_pnp_inliers": 200, "verify_max_reproj_px": 1.48, "verify_max_pol_px": 1.6,
+            "verify_min_grid_occ": 0.4375, "verify_alt_abs_tol_m": 25.0, "verify_alt_rel_tol": 0.1,
+            "verify_max_rot_deg": 4.5,
+            # Pokhran self-supervised calibration (manifest t10_pokhran_calibration, full tune, zero GT): drone-specific
+            "boresight_pitch_deg": 0.525, "boresight_roll_deg": -0.212, "focal_scale": 0.9758, "takeoff_dem_m": None,
+            "p1_inv_st": 1500.0},
+}
+# Model per tier: DISK "epipolar" (DISK_LG_WEIGHTS) + this LightGlue checkpoint (models/disklg/), all 9 layers, run as
+# his harness ran it (fre FreLG fp16=True: DISK U-Net and LightGlue under CUDA fp16 autocast, keypoints / descriptor
+# sampling in fp32; T_DISK_AMP False = fp32). p100 = fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p100.pt,
+# sha256 0cb435ea... (manifest model_spec). "akul_final" keeps DISK_LG_CKPT (p67).
+T_TIER_CKPT = {"t8": "lg_disk_epipolar_v1_p100.pt", "t9": "lg_disk_epipolar_v1_p100.pt",
+               "t10": "lg_disk_epipolar_v1_p100.pt"}
+T_DISK_AMP = True
+T_DEM_BBOX = None                    # his DemSampler(dem, bbox=None): the whole Copernicus tile (PNP_DEM file)
+# His Orin NX 15 W op-count latency model (calibrated_orin_nx_15w_s) and its fixed limits (23.1 / 22.4 / 23.0 / 22.9 s
+# of modelled fine time) gate the verification / polish passes and the 4-corner loops, as frozen. True = keep them
+# (needed for decision-equality with his harness); they model the fine stage only, so the wall clock below applies too.
+T_OPS_BUDGET = True
+# Wall clock (DEADLINE_S): a candidate starts only if elapsed + its match + one projection pass fit by DEADLINE_S; a
+# mandatory veto / verification pass that does not fit rejects the candidate; an optional polish pass that does not
+# fit is skipped. Costs = the slowest measured so far in this frame, these priors (s) before the first measurement
+# (his Orin model: render 145 ms + DISK 65/131/161 + LG 70/93/93; projection pass 700 ms, at 2.0x 800 ms; x1.5).
+T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "rc": 1.05, "rc20": 1.2}
+# Fast fallback (off unless set): run tier T_FAST_TIER instead of FINE_SCHEDULE when the time left at the start of the
+# fine stage is below T_FAST_MIN_LEFT_S, and switch the stages after stage 1 (+ B_INSIDE) to T_FAST_TIER's (its
+# stage-2 blocks, verification bounds and polish) when the time left there is below T_FAST_MIN_LEFT_S2_S. Meant for
+# "t9" with "t8" as the fast path (his Orin model, worst-case fine time T9 13.9 s vs T8 7.9 s). The fast tier must use
+# the same checkpoint as FINE_SCHEDULE (one LightGlue in memory). None / 0 = that check is off.
+T_FAST_TIER = None                   # e.g. "t8"
+T_FAST_MIN_LEFT_S = 14.0
+T_FAST_MIN_LEFT_S2_S = 8.0
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
@@ -92,9 +232,62 @@ DSMAC_INTERLEAVE = 16
 DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chosen on tune100 (36 frames below 4.5 m/px): R@1/4/16/32
                                      # 0.667/0.806/0.889/0.917 vs 0.639/0.778/0.889/0.917 at 1.6, DSMAC 3.7 vs 8.1 s median (kratos);
                                      # test400 (145 frames): 0.683/0.821/0.890/0.910 vs 0.676/0.800/0.883/0.910, 3.5 vs 8.4 s
+# ---- coarse mode ---------------------------------------------------------
+# "default": the stage above (RETRIEVAL_ENCODER tokens.npy -> centred cosine -> NMS -> DSMAC il_16 -> sd/rerank.py).
+# "h_heldout": Akul/Manjot's H_heldout as run by coarse-retrieval-explore fusion_sweep/online_bench.py, pool
+# c2:dsmac, input mode B (sd/hh/, ported function by function): CAEVL + CNN-VLAD on the native-aspect preview at the
+# cover level, z-fused 0.75/0.25 centred cosines -> NMS -> 200 -> DSMAC (preview template, >= 3.2 m/px) il_8 -> 128
+# -> CFOG + phase congruency (GPU) + RIFT (CPU processes) -> zw(-log rank, CFOG peak, RIFT inliers). Reference test320
+# (kratos, their run): R@1 0.762, R@16 0.925 with the @B-fitted weights. Needs preprocess/tokens_hh_<variant>_*.npy
+# (code/preprocess --hh). The DINOv3/CAEVL tokens.npy, RERANK* and DSMAC_* settings are not used in this mode.
+COARSE = "default"
+HH_VARIANT = "heldout"               # CAEVL weights: "heldout" (trained without tiles of the dev search discs) | "all"
+HH_CAEVL_WEIGHTS = {"heldout": os.path.join(MODELS_DIR, "caevl", "caevl_heldout_vicregl.pt"),
+                    "all": os.path.join(MODELS_DIR, "caevl", "caevl_all_scenes_vicregl.pt")}   # all = caevl.pt
+HH_VLAD_DIR = {"heldout": os.path.join(MODELS_DIR, "caevl", "caevl_heldout_vicregl_conv3_c64"),
+               "all": os.path.join(MODELS_DIR, "caevl", "caevl_all_scenes_vicregl_conv3_c64")}
+HH_QUERY_MEANS = os.path.join(CODE_DIR, "sd", "hh", "query_means.json")   # tune-180 native@cover means, per variant
+HH_PART_WEIGHTS = (0.75, 0.25)       # CAEVL, CNN-VLAD (configs/caevl/frozen/c2_heldout.json)
+HH_LIST = 200                        # retrieval list after NMS (EVAL_MAX_K) and the interleave's NMS limit
+HH_POOL = 128                        # candidates reranked
+HH_DSMAC = True
+HH_IL = 8                            # il_8: DSMAC peaks interleaved with the retrieval list
+HH_DSMAC_MIN_GSD = 3.2               # Orin: 1.6 m/px needs ~6 GB below 300 m (OOM), 3.2: <= 1.8 GB, R@16 0.931 -> 0.925
+HH_RERANK = True
+HH_FUSION_WEIGHTS = (0.4, 0.3, 0.3)  # pipe / CFOG / RIFT, fitted on tune180 for c2:dsmac@B (frozen/online_weights.json);
+                                     # frozen H_heldout (fusion_sweep, cached pools): (0.4, 0.4, 0.2)
+HH_BATCH = 16                        # candidates per GPU CFOG / phase-congruency chunk
+HH_RENDER_WORKERS = 3                # processes rendering the candidates (0 = in-process)
+HH_RIFT_WORKERS = 3                  # processes for RIFT keypoints / descriptors / matching (0 = in-process)
+HH_MMAP = True                       # stores memory-mapped (False: loaded into RAM, 2 x 1.46 GB on the full map)
+HH_CHECK_WEIGHTS = True              # refuse a store built with another checkpoint (sha256 in hh_manifest.json)
+
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
+# Rerank speed-ups that do not change the order (scripts/rerank_equiv.py on test400, every candidate scored, against
+# the rerank before them: 400/400 frames the identical full order, all 36615 CFOG peaks and RIFT counts bit-identical,
+# for each of: GPU float64 CFOG, CPU CFOG pipelined, GPU share 0.5, all with RERANK_PC_FAST; tests/test_rerank_gpu.py).
+RERANK_CFOG_GPU = True               # tiles' CFOG features batched in torch on the GPU (sd/rerank.cfog_features_torch);
+                                     # False: in the RERANK_WORKERS CPU threads (numpy / OpenCV, the reference)
+RERANK_CFOG_GPU_SHARE = 0.75         # Orin A/B (40 real400 frames, identical order for every option): 0.75 fastest exact,
+                                     # rerank 3.07 s mean / 4.69 s max. with RERANK_CFOG_GPU: fraction of each batch whose features run on the GPU, the
+                                     # rest in the CPU threads; one NCC per batch either way. The Orin's GPU has almost
+                                     # no float64: 1.0 left it GPU-bound (rr_smoke5: pc 2.3 s + cfog 2.4 s per 128
+                                     # tiles); 0.5 is the estimated balance (A/B 0.25 / 0.5 / 0.75 / 1.0 / CPU there)
+RERANK_CFOG_DTYPE = "float64"        # GPU features: "float64" = bit-identical; "float32" is NOT: test400 368/400 full
+                                     # order, 399/400 top-16 order, 400/400 top-16 set, R@k equal, peak |diff| <= 2e-5
+RERANK_CFOG_PIPELINE = True          # CPU features as their own thread tasks right after the render and the NCC of a
+                                     # batch while the threads do the next (False: inside the RIFT task, NCC at the end)
+RERANK_PC_FAST = True                # phase congruency: cached filters, the noise medians from one float32 sort (exactly
+                                     # torch.quantile's float64 result), argmax map on the GPU: 24.6 -> 12.9 ms / batch
+RERANK_GPU_CHUNK_MB = 128            # largest single GPU tensor in the rerank's batched calls (sd/rerank._chunk); the
+                                     # Orin's NvMap fails big allocations (f1c6f38, real400: NVML assert, worker lost)
+RERANK_RENDER_THREADS = 4            # tiles rendered in this many threads, one batch ahead, each with its own map
+                                     # handles (MapSet.clone); 0 = on serve's thread, as before
+BLAS_THREADS = 1                     # OpenBLAS threads (sd/blas.py, set in Localiser.__init__; 0 = library default,
+                                     # all cores). Its one locked pool made the render's 17x17 grid product 2.5x slower
+                                     # when called from several threads (kratos: 16.6 -> 6.6 ms per tile render).
 
 # ---- query ---------------------------------------------------------------
 QUERY_PERCENTILES = (2.0, 98.0)
@@ -173,6 +366,7 @@ def _apply_overrides():
     """Optional overrides: code/overrides.json (frozen with the code) or SD_OVERRIDES (a JSON path).
 
     Used only to run ablation variants through the unchanged harness; the submission has no overrides file.
+    A dotted key ("T_TIERS.t9.verify_min_pnp_inliers") sets one entry of a dict setting; the entry must exist.
     """
     import json
 
@@ -181,9 +375,20 @@ def _apply_overrides():
         if path and os.path.isfile(path):
             with open(path) as f:
                 for k, v in json.load(f).items():
-                    if k not in g or k.startswith("_"):
+                    name, *sub = k.split(".")
+                    if name not in g or name.startswith("_"):
                         raise KeyError(f"unknown setting {k} in {path}")
-                    g[k] = tuple(v) if isinstance(g[k], tuple) else v
+                    if not sub:
+                        g[k] = tuple(v) if isinstance(g[k], tuple) else v
+                        continue
+                    d = g[name]
+                    for s in sub[:-1]:
+                        if not isinstance(d, dict) or s not in d:
+                            raise KeyError(f"unknown setting {k} in {path}")
+                        d = d[s]
+                    if not isinstance(d, dict) or sub[-1] not in d:
+                        raise KeyError(f"unknown setting {k} in {path}")
+                    d[sub[-1]] = tuple(v) if isinstance(d[sub[-1]], tuple) else v
 
 
 _apply_overrides()
