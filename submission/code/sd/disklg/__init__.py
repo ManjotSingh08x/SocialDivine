@@ -18,6 +18,7 @@ Implementations (settings.DISK_LG_IMPL, "+"-joined flags):
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import time
 
@@ -231,6 +232,63 @@ class DiskLG:
         f = {"keypoints": xy[None], "keypoint_scores": sc[None], "descriptors": d[None],
              "image_size": torch.tensor([[W, H]], device=x.device, dtype=torch.float32)}
         return drop_invalid(f, mask)
+
+    def _amp(self, amp):
+        if amp and self.device.type == "cuda":
+            return torch.amp.autocast("cuda", dtype=torch.float16)
+        return contextlib.nullcontext()
+
+    @torch.no_grad()
+    def featnet_extract(self, img, mask, subpixel=False, amp=False):
+        """= fre.feats.FeatNet("disk", "frozen", max_kp, subpixel=subpixel, fp16=amp).extract(img, mask) through its
+        dense -> detect -> describe branch (the branch FreLG(fp16=True) always takes; Manjot's cascade_v2 harness):
+        fill -> zero-pad to /16 -> DISK heatmap + dense descriptors (under CUDA fp16 autocast when amp) -> crop ->
+        heatmap_to_keypoints on the fp32 heatmap (nms 5, threshold 0) -> optional parabolic sub-pixel refinement ->
+        descriptors bilinearly sampled (align_corners=True) from the fp32-cast dense map (autocast as the reference),
+        L2-normalised -> drop_invalid. amp=False, subpixel=True is extract_subpx."""
+        x = self._image(img, mask)
+        H, W = img.shape
+        with self._amp(amp):
+            ph, pw = (-H) % 16, (-W) % 16
+            xp = F.pad(x, (0, pw, 0, ph)) if ph or pw else x
+            heat, desc = self.disk.heatmap_and_dense_descriptors(xp)
+            heat, desc = heat[..., :H, :W], desc[..., :H, :W]
+        det = heat.float()
+        k = heatmap_to_keypoints(det, n=self.max_kp, window_size=self.nms_window, score_threshold=self.det_thr)[0]
+        xy = k.xys.float()
+        if subpixel and len(xy) > 0:
+            xy = refine_keypoints_parabolic(det[0, 0], xy)
+        sc = k.detection_logp.float()
+        with self._amp(amp):
+            if len(xy) == 0:
+                d = desc.new_zeros((0, 128))
+            else:
+                wh = torch.tensor([W - 1, H - 1], device=xy.device, dtype=torch.float32)
+                kn = 2 * xy.float() / wh - 1
+                d = F.grid_sample(desc[0:1].float(), kn[None, None], mode="bilinear", align_corners=True)
+                d = F.normalize(d[0, :, 0].T, dim=-1)
+        f = {"keypoints": xy[None], "keypoint_scores": sc[None], "descriptors": d[None],
+             "image_size": torch.tensor([[W, H]], device=x.device, dtype=torch.float32)}
+        return drop_invalid(f, mask)
+
+    def match_feats(self, q, s, filter_threshold=0.1, amp=False):
+        """LightGlue (all 9 layers) on pre-extracted feature dicts = Manjot's cascade_v2_engine.match_preextracted_disk
+        on FreLG(adaptive=False, fp16=amp): filter_threshold set for this call, mixed precision (LightGlue's mp flag)
+        and an outer CUDA fp16 autocast when amp. -> {"p0", "p1", "scores"} (float64, float64, float32)."""
+        lg = self.lg_full
+        old_ft, old_mp = float(lg.conf.filter_threshold), lg.conf.mp
+        lg.conf.filter_threshold = float(filter_threshold)
+        lg.conf.mp = bool(amp)
+        try:
+            with torch.inference_mode(), self._amp(amp):
+                r = lg({"image0": q, "image1": s})
+            mt = r["matches"][0]
+            p0 = q["keypoints"][0][mt[:, 0]].cpu().numpy().astype(np.float64)
+            p1 = s["keypoints"][0][mt[:, 1]].cpu().numpy().astype(np.float64)
+            scores = r["scores"][0].cpu().numpy().astype(np.float32)
+            return {"p0": p0, "p1": p1, "scores": scores}
+        finally:
+            lg.conf.filter_threshold, lg.conf.mp = old_ft, old_mp
 
     def extract(self, img, mask, crop=False):
         if self.flags == {"ref"}:
