@@ -143,6 +143,16 @@ DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chose
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
+# Rerank speed-ups, none of which changes the order (scripts/rerank_equiv.py on test400, every candidate scored: 400/400
+# frames the identical full order; all 36615 CFOG peaks, RIFT counts and renders bit-identical; 4 of 3.8e9 CFOG feature
+# values 1 float32 ulp apart; tests/test_rerank_gpu.py). kratos (loaded): rerank mean 4.05 -> 1.13 s.
+RERANK_CFOG_GPU = True               # tiles' CFOG features batched in torch on the GPU, float64 as numpy
+                                     # (sd/rerank.cfog_features_torch); False: in the RERANK_WORKERS CPU threads
+RERANK_RENDER_THREADS = 4            # tiles rendered in this many threads, one batch ahead, each with its own map
+                                     # handles (MapSet.clone); 0 = on serve's thread, as before
+BLAS_THREADS = 1                     # OpenBLAS threads (sd/blas.py, set in Localiser.__init__; 0 = library default,
+                                     # all cores). Its one locked pool made the render's 17x17 grid product 2.5x slower
+                                     # when called from several threads (kratos: 16.6 -> 6.6 ms per tile render).
 
 # ---- query ---------------------------------------------------------------
 QUERY_PERCENTILES = (2.0, 98.0)

@@ -18,19 +18,107 @@ fine_tuning/caevl README (CAEVL + centring, top 128, test 320 frames): funnel R@
 congruency) run batched in torch (GPU when available), CFOG features and RIFT keypoints / descriptors / matching
 run in RERANK_WORKERS threads. Candidates not scored within RERANK_BUDGET_S
 keep their cosine and count as the pool's lowest CFOG / RIFT.
+
+Speed-ups that leave the output unchanged (tests/test_rerank_gpu.py, scripts/rerank_equiv.py):
+  RERANK_CFOG_GPU        (CUDA) tiles' CFOG features batched in torch, float64 like numpy (cfog_features_torch),
+                         straight into the NCC; the CPU threads only do RIFT keypoints / descriptors / matching
+  RERANK_RENDER_THREADS  tiles rendered in threads, each with its own map handles, one batch ahead
+  BLAS_THREADS           (sd/blas.py, Localiser) single-threaded OpenBLAS: its locked pool serialised the render's
+                         tiny grid products across threads
+  the CFOG robust z (median / MAD over all shifts) is no longer computed: the fusion never used it.
 """
 import math
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import handcrafted as hc
 from . import settings
 
 P = dict(cfog_orients=9, cfog_sigma=1.5, rift_scales=4, rift_orients=6, rift_patch=48, rift_tol=3.0, min_overlap=0.5)
+
+
+def _tensor(a):
+    if isinstance(a, torch.Tensor):
+        return a
+    a = np.ascontiguousarray(a)
+    return torch.from_numpy(a.astype(np.float32) if a.dtype == bool else a)
+
+
+def _masked_median(x, mask):
+    """Per-row median of x[row][mask[row]] as np.median (mean of the two middle values); NaN if empty. (B, N)."""
+    xs = torch.where(mask, x, torch.full_like(x, math.inf)).sort(1).values
+    n = mask.sum(1)
+    lo = ((n - 1).clamp(min=0) // 2).unsqueeze(1)
+    hi = (n // 2).clamp(max=x.shape[1] - 1).unsqueeze(1)
+    med = (xs.gather(1, lo) + xs.gather(1, hi)).squeeze(1) / 2
+    return torch.where(n > 0, med, torch.full_like(med, math.nan))
+
+
+_GAUSS = {}
+
+
+def _gauss_kernel(sigma, device, dtype):
+    """cv2.GaussianBlur(src, (0, 0), sigma)'s kernel for float32 / float64 images: ksize round(8 sigma + 1) | 1."""
+    key = (sigma, str(device), dtype)
+    if key not in _GAUSS:
+        ks = int(round(sigma * 4 * 2 + 1)) | 1
+        k = cv2.getGaussianKernel(ks, sigma, cv2.CV_64F if dtype == torch.float64 else cv2.CV_32F).ravel()
+        _GAUSS[key] = torch.from_numpy(k.copy()).to(device, dtype)
+    return _GAUSS[key]
+
+
+@torch.inference_mode()
+def cfog_features_torch(grays, valids, device, n_orient=9, sigma=1.5, soft=0.05, dtype=torch.float64):
+    """hc.cfog_features for a batch of same-size images: grays (B, H, W) float32, valids (B, H, W) bool (numpy)
+    -> ((B, C, H, W) float32 tensor, inner (B, H, W) bool tensor) on `device`.
+
+    The same operations in the same order, in float64 like numpy (its cos(theta) float64 * float32 gradient promotes
+    the channels to float64 until the final float32 cast): fill value = numpy mean of the valid pixels (on the CPU),
+    central differences with 1 px reflected border (= filter2D [-1, 0, 1], BORDER_REFLECT), |cos gx + sin gy|,
+    separable Gaussian (cv2's kernel, reflect-101 border), circular [1/4, 1/2, 1/4] over orientations, channel norm
+    summed in numpy's order, median over the inner mask (9x9 erosion, image border not eroded, as cv2.erode).
+    Only the blur's float64 rounding differs (cv2 sums the taps with SIMD fused multiply-adds: ~1e-16 relative); on
+    CUDA it never reached the float32 output on the dev frames (scripts/rerank_equiv.py: all values bit-identical).
+    float32 (dtype) is ~1.5x faster but no longer bit-identical."""
+    grays = np.asarray(grays, np.float32)
+    valids = np.asarray(valids, bool)
+    fill = np.empty_like(grays)
+    for b in range(len(grays)):
+        v = valids[b]
+        fill[b] = np.where(v, grays[b], float(grays[b][v].mean()) if v.any() else 0.0)
+    x = torch.from_numpy(fill).to(device)
+    v = torch.from_numpy(valids).to(device)
+    B, H, W = x.shape
+    xp = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+    gx = (xp[:, 1:-1, 2:] - xp[:, 1:-1, :-2]).to(dtype)[:, None]
+    gy = (xp[:, 2:, 1:-1] - xp[:, :-2, 1:-1]).to(dtype)[:, None]
+    th = np.arange(n_orient) * np.pi / n_orient
+    c = torch.from_numpy(np.cos(th)).to(device, dtype)[None, :, None, None]
+    s = torch.from_numpy(np.sin(th)).to(device, dtype)[None, :, None, None]
+    ch = (c * gx + s * gy).abs().reshape(B * n_orient, 1, H, W)
+    k = _gauss_kernel(sigma, device, dtype)
+    r = len(k) // 2
+    ch = F.conv2d(F.pad(ch, (r, r, 0, 0), mode="reflect"), k.view(1, 1, 1, -1))
+    ch = F.conv2d(F.pad(ch, (0, 0, r, r), mode="reflect"), k.view(1, 1, -1, 1)).reshape(B, n_orient, H, W)
+    ch = 0.25 * torch.roll(ch, 1, 1) + 0.5 * ch + 0.25 * torch.roll(ch, -1, 1)
+    sq = ch * ch
+    norm = sq[:, 0]
+    for i in range(1, n_orient):                      # numpy's axis-0 sum: one channel after the other
+        norm = norm + sq[:, i]
+    norm = torch.sqrt(norm)
+    e = int(math.ceil(2 * sigma)) + 1
+    inner = F.max_pool2d((~v).to(torch.float32)[:, None], 2 * e + 1, 1, e)[:, 0] == 0
+    med = _masked_median(norm.reshape(B, -1), inner.reshape(B, -1))
+    ref = torch.where(torch.isnan(med), torch.ones_like(med), med)[:, None, None]
+    ch = ch / (norm + soft * ref + 1e-12)[:, None]
+    ch = torch.where(inner[:, None], ch, torch.zeros_like(ch))
+    return ch.to(torch.float32), inner
 
 
 def query_at_level(q, g):
@@ -73,8 +161,8 @@ class TorchNCC:
     @torch.inference_mode()
     def scores(self, T, Mt):
         """(B, h+H-1, w+W-1) NCC per shift (-inf where the overlap is too small) and the ok mask."""
-        T = torch.from_numpy(np.ascontiguousarray(T)).to(self.device, self.dtype)
-        Mt = torch.from_numpy(np.ascontiguousarray(Mt.astype(np.float32))).to(self.device, self.dtype)
+        T = _tensor(T).to(self.device, self.dtype)
+        Mt = _tensor(Mt).to(self.device, self.dtype)
         Tm = T * Mt[:, None]
         FMt = self._r(Mt)
         sTQ = torch.fft.irfft2((self._r(Tm) * torch.conj(self.FQ)[None]).sum(1), s=(self.Hs, self.Ws))
@@ -92,6 +180,14 @@ class TorchNCC:
         score = torch.where(ok, num / torch.where(den > 1e-9, den, torch.ones_like(den)),
                             torch.full_like(num, -math.inf))
         return score, ok
+
+    def peak(self, T, Mt):
+        """(B,) float64 numpy: NCC peak per tile (the score's float32 max, as peaks()), NaN when no shift has
+        enough overlap. peaks() without the robust z, which the fusion does not use."""
+        score, ok = self.scores(T, Mt)
+        pk = score.flatten(1).amax(1).double()
+        pk = torch.where(ok.flatten(1).any(1), pk, torch.full_like(pk, math.nan))
+        return pk.cpu().numpy()
 
     def peaks(self, T, Mt):
         """[(peak, robust z of the peak)] per tile, as hc.cfog_match (NaN when no shift has enough overlap)."""
@@ -185,14 +281,26 @@ class HandcraftedReranker:
         if len(self.weights) != len(self.signals):
             raise ValueError(f"RERANK_WEIGHTS {self.weights} does not match RERANK_SIGNALS {self.signals}")
         self.pool = ThreadPoolExecutor(max(1, int(settings.RERANK_WORKERS)))
+        self.cfog_gpu = bool(settings.RERANK_CFOG_GPU) and self.device.type == "cuda"
+        # tiles rendered in RERANK_RENDER_THREADS threads, each with its own map handles (MapSet.clone); 0 = on the
+        # calling thread with `maps` (also for map sets that cannot be cloned)
+        nr = int(settings.RERANK_RENDER_THREADS) if hasattr(maps, "clone") else 0
+        self.rpool = ThreadPoolExecutor(nr) if nr > 0 else None
+        self._local = threading.local()
 
     def _pc(self, grays, valids):
         return phase_congruency_torch(grays, valids, self.device, P["rift_scales"], P["rift_orients"])
 
-    def _tile(self, lat, lon, g):
+    def _tile(self, lat, lon, g, maps=None):
         T = settings.TILE_PX
-        im, m = self.maps.render(lat, lon, g, T, T)
+        im, m = (maps or self.maps).render(lat, lon, g, T, T)
         return (np.rint(im * 255) / 255).astype(np.float32), hc.clean_mask(m.astype(bool), 7, 3)
+
+    def _tile_thread(self, lat, lon, g):
+        maps = getattr(self._local, "maps", None)
+        if maps is None:
+            maps = self._local.maps = self.maps.clone()
+        return self._tile(lat, lon, g, maps)
 
     def __call__(self, q, g, cands):
         """(cands reordered, info). cands: [(lat, lon, cosine)] in cosine order, as Localiser.candidates."""
@@ -208,11 +316,13 @@ class HandcraftedReranker:
         pq = dq = None
         if use_rift:
             pq, dq = hc.rift_from_pc(qimg, qv, *self._pc(qimg[None], qv[None])[0], P["rift_orients"], P["rift_patch"])
-        # rendered batch by batch, just before the batch is scored, so tiles the budget never reaches cost nothing;
-        # rendering stays on this thread: rasterio dataset handles are not thread-safe
+        # rendered batch by batch, just before the batch is scored (render threads: one batch ahead), so tiles the
+        # budget never reaches cost nothing; rasterio dataset handles are not thread-safe: one set per render thread
         tiles = [None] * n
         B = max(1, int(settings.RERANK_BATCH))
-        feats, rift = [None] * n, np.full(n, math.nan)
+        feats, rift, cfog = [None] * n, np.full(n, math.nan), np.full(n, math.nan)
+        gpu_cfog = use_cfog and self.cfog_gpu
+        tm = dict.fromkeys(("render", "pc", "cfog", "wait"), 0.0)   # main-thread seconds per stage
 
         stop = lambda: time.time() > t_end or (self.cancel is not None and self.cancel.is_set())  # noqa: E731
 
@@ -220,44 +330,68 @@ class HandcraftedReranker:
             if stop():
                 return i, None, math.nan
             tg, tv = tiles[i]
-            feat = hc.cfog_features(tg, tv, P["cfog_orients"], P["cfog_sigma"]) if use_cfog else None
+            feat = hc.cfog_features(tg, tv, P["cfog_orients"], P["cfog_sigma"]) if use_cfog and not gpu_cfog else None
             inl = math.nan
             if pc is not None:
                 pt, dt = hc.rift_from_pc(tg, tv, *pc, P["rift_orients"], P["rift_patch"])
                 inl = float(hc.rift_match(pq, dq, pt, dt, P["rift_tol"])[0])
             return i, feat, inl
 
-        futs = []
+        rfut = {}
+
+        def prefetch(b):
+            for i in range(b, min(b + B, n)) if self.rpool is not None else ():
+                if i not in rfut:
+                    rfut[i] = self.rpool.submit(self._tile_thread, cands[i][0], cands[i][1], g)
+
+        futs, ncc = [], None
+        prefetch(0)
         for b in range(0, n, B):   # phase congruency of a batch on the GPU while the CPU threads work on the last
             if stop():
                 break
             idx = list(range(b, min(b + B, n)))
+            t = time.time()
+            prefetch(b + B)
             for i in idx:
-                tiles[i] = self._tile(cands[i][0], cands[i][1], g)
-            pcs = self._pc(np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])) \
-                if use_rift else [None] * len(idx)
+                tiles[i] = rfut.pop(i).result() if i in rfut else self._tile(cands[i][0], cands[i][1], g)
+            grays, valids = np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])
+            tm["render"] += time.time() - t
+            t = time.time()
+            pcs = self._pc(grays, valids) if use_rift else [None] * len(idx)
+            tm["pc"] += time.time() - t
             futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
+            if gpu_cfog:           # CFOG features + NCC of this batch on the GPU while the threads do its RIFT
+                t = time.time()
+                Tf, tin = cfog_features_torch(grays, valids, self.device, P["cfog_orients"], P["cfog_sigma"])
+                if ncc is None:
+                    ncc = TorchNCC(Qf, qin, *Tf.shape[2:], self.device, P["min_overlap"])
+                cfog[idx] = ncc.peak(Tf, tin)
+                tm["cfog"] += time.time() - t
+        for f in rfut.values():
+            f.cancel()
+        t = time.time()
         for f in futs:
             i, feat, inl = f.result()
             feats[i], rift[i] = feat, inl
-        cfog = np.full(n, math.nan)
-        cfog_z = np.full(n, math.nan)
-        if use_cfog:
+        tm["wait"] += time.time() - t
+        if use_cfog and not gpu_cfog:
+            t = time.time()
             done = [i for i in range(n) if feats[i] is not None]
             if done:
                 H, W = feats[done[0]][0].shape[1:]
                 ncc = TorchNCC(Qf, qin, H, W, self.device, P["min_overlap"])
                 for b in range(0, len(done), B):
                     idx = done[b:b + B]
-                    res = ncc.peaks(np.stack([feats[i][0] for i in idx]), np.stack([feats[i][1] for i in idx]))
-                    for i, (pk, z) in zip(idx, res):
-                        cfog[i], cfog_z[i] = pk, z
+                    cfog[idx] = ncc.peak(np.stack([feats[i][0] for i in idx]), np.stack([feats[i][1] for i in idx]))
+            tm["cfog"] += time.time() - t
         sig = {"pipe": -np.log(np.arange(1, n + 1, dtype=np.float64)),
                "cos": np.array([c[2] for c in cands], np.float64), "cfog": cfog, "rift": rift}
+        self.last_signals = sig            # for scripts/rerank_equiv.py and the tests
         order, total = fuse([sig[s] for s in self.signals], self.weights)
         info = {"rerank_n": n, "rerank_s": round(time.time() - t0, 3),
                 "rerank_scored": int(np.isfinite(cfog).sum() if use_cfog else np.isfinite(rift).sum()),
-                "rerank_from": [int(i) for i in order[:settings.TOP_K]]}
+                "rerank_from": [int(i) for i in order[:settings.TOP_K]],
+                "rerank_t": {k: round(v, 3) for k, v in tm.items()}}
         return [cands[i] for i in order], info
 
 

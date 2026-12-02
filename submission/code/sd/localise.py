@@ -140,6 +140,9 @@ class Localiser:
             self._tl.append((stage, round(start - self._t0, 3), round(time.time() - self._t0, 3)))
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
+        if settings.BLAS_THREADS:
+            from . import blas
+            blas.set_threads(settings.BLAS_THREADS)
         t = time.time()
         pre = preprocess_dir or settings.PREPROCESS_DIR
         self.index = load_index(pre)
