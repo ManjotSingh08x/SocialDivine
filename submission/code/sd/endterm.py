@@ -21,6 +21,7 @@ import glob
 import io
 import os
 import sys
+import time
 
 NAME_COLUMNS = ("filename", "name", "image", "image_name", "file")
 OUT_HEADER = ["filename", "status", "lat", "lon", "confidence"]
@@ -72,11 +73,14 @@ class ResultFile:
         self.w.writerow(OUT_HEADER)
         self.names = []
         self.buf = ""
+        self.t = None    # when the previous row was answered (or READY): rows are served one after another
 
     def write(self, s):
         self.buf += s
         while "\n" in self.buf:
             line, self.buf = self.buf.split("\n", 1)
+            if line == "READY":
+                self.t = time.monotonic()
             if line.startswith("RESULT,"):
                 parts = next(csv.reader([line]))[1:]
                 parts = (parts + [""] * 5)[:5]
@@ -86,6 +90,11 @@ class ResultFile:
                 self.names.append(parts[0])
                 self.f.flush()
                 os.fsync(self.f.fileno())
+                now = time.monotonic()
+                if self.t is not None:   # per-image latency, read by endterm/e2e/score.py
+                    print(f"[endterm] row {len(self.names)} {parts[0]} {parts[1]} {now - self.t:.2f} s",
+                          file=sys.stderr, flush=True)
+                self.t = now
         return len(s)
 
     def flush(self):
