@@ -46,9 +46,9 @@ Abstain (0 pts — avoids -20 pt wrong-answer penalty)
 | Pipeline (180 Tune = 360 rows, 0 map loading) | **Points** | Δ vs Base | Answered | `≤1σ` | Wrong (/360) | `≥1200m` |
 |---|---:|---:|---:|---:|---:|---:|
 | `p67` (200k, `t80`, `k=16`) ONLY | 6.525 | — | 82.2% | 45.8% | **0.00% (0)** | 4.63 |
-| `p67(k16)` → `up15_subpx(t80)` | 6.792 | +0.267 | 85.6% | 47.5% | **0.00% (0)** | — |
-| `p67(k16)` → `up15_subpx(t60)` | 6.819 | +0.294 | 85.8% | 47.8% | **0.00% (0)** | — |
-| **`p67(k16) + t2` → `up15_subpx` → `XoFTR(k4, t25, r1.4)`** | **6.925** | **+0.400** | **88.3%** | **48.3%** | **0.00% (0)** | **5.36** |
+| **`p67(k16) + t2` → `up15_subpx(k=4) + t2` → `XoFTR(coarse[:4])`** | **6.803** | **+0.278** | **86.4%** | **47.8%** | **0.00% (0)** | — |
+| `p67(k16) + t2` → `up15_subpx(k=4) + t2` → `Smart-4 XoFTR` | 6.892 | +0.367 | 87.8% | 48.3% | **0.00% (0)** | — |
+| *(Reference: `up15_subpx` at `k=16` → `XoFTR(coarse[:4])`)* | *6.925* | *+0.400* | *88.3%* | *48.3%* | *0.00% (0)* | *5.36* |
 
 *(Coarse `hit@16` hard recall ceiling on tune is `93.9%` (`338/360`).)*
 
@@ -61,12 +61,25 @@ Abstain (0 pts — avoids -20 pt wrong-answer penalty)
 | `p67` (200k, `t80`, `k=16`) ONLY | 6.458 | — | 80.8% | 47.7% | **0.00% (0)** | 0 + 0 + 0 | 4.10 | ~1.6 s |
 | `p67(k16)` → `up15_subpx(t80, k=4)` | 6.542 | +0.084 | 82.2% | 48.1% | **0.00% (0)** | 9 + 0 + 0 | 4.37 | ~2.2 s |
 | `p67(k16)` → `up15_subpx(t80, k=4) + 0ms_t2` | 6.573 | +0.115 | 82.5% | 48.4% | **0.00% (0)** | 9 + 2 + 0 | 4.47 | ~2.2 s |
-| **`p67(k16)` → `up15_subpx(k=4) + t2` → `XoFTR(k=4)`** | **6.623** | **+0.165** | **83.1%** | **48.8%** | **0.00% (0)** | **9 + 2 + 4 = 15** | **4.64** | **~3.6 s** |
+| **`p67(k16)` → `up15_subpx(k=4) + t2` → `XoFTR(coarse[:4])`** | **6.623** | **+0.165** | **83.1%** | **48.8%** | **0.00% (0)** | **9 + 2 + 4 = 15** | **4.64** | **~3.6 s** |
 | *(Reference: Stage 2 `up15_subpx` at `k=16`)* | *6.642* | *+0.184* | *83.4%* | *48.8%* | *0.00% (0)* | *11 + 2 + 4 = 17* | *4.70* | *~5.5 s* |
 
 ---
 
-## 4. Code & Weights
+## 4. Why Safe `coarse[:4]` Beat `Smart-4 XoFTR` on OOD (`up_k = 4`, `t25`, `r1.4`)
+
+| XoFTR 4-Tile Selector | **180 Tune Pts** | Tune Wrong | **320 OOD Pts** | OOD Ans | OOD `≤1σ` | OOD Wrong (/640) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Safe `coarse[:4]` (`smart=False`, default)** | 6.803 | 0/360 | **6.623** | 83.1% | **48.8%** | **0/640 (0.00%)** |
+| `Smart-4` (`n_matches ≥ 1`) | **6.892** | 0/360 | 6.530 (-0.093) | 83.1% | 48.4% | 2/640 (`0a0672ad`, rank 9/11) |
+| `Smart-4` (`n_matches ≥ 5` or `≥ 10`) | 6.858 | 0/360 | 6.561 (-0.062) | **83.4%** | **48.8%** | 2/640 (`0a0672ad`, rank 9/11) |
+| `Smart-4` (`n_matches ≥ 15`) | 6.803 | 0/360 | **6.623** | 83.1% | **48.8%** | **0/640 (0.00%)** |
+
+On 320 held-out OOD frames, `Smart-4` promoted a rank-9/11 distractor (`0a0672ad`, `nm=10`) that XoFTR accepted at `inl=27, ratio=1.42` (`-20 × 2 = -40` pts). Keeping `smart_fallback_selection=False` (`coarse[:4]`) avoids that distractor exposure and achieves **`6.623 pts` with `0/640` wrong** (`select_smart_fallback_indices` remains available in `cascade.py` as an opt-in).
+
+---
+
+## 5. Code & Weights
 
 - **Code (`origin/fine_retrieval_exp`, commit `8258fd5`):** `coarse-retrieval-explore/fine_retrieval_exp/cascade.py` + `tests/test_cascade.py` (7/7 tests passing).
 - **Stage-1/2 Weights (Google Drive):** `gdrive:socialdivine/fre/runs/lg_disk_epipolar_v1/ckpt_p67.pt` (Kornia DISK `epipolar` + Stage-2 LightGlue, 200k samples).
