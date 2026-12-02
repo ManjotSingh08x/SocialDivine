@@ -25,21 +25,19 @@ import numpy as np
 
 
 B_INLIERS = 1
-B_INSIDE = 8
 
 
 @dataclass(frozen=True)
 class CascadeConfig:
-    """Operating point for Stage 1 (DISK+LG) -> Stage 1b (0ms 2-tier gate) -> Stage 2 (Smart-4 XoFTR)."""
+    """Operating point for Stage 1 (DISK+LG) -> Stage 1b (0ms ratio gate) -> Stage 2 (Smart-4 XoFTR)."""
     stage1_k: int = 16
-    stage1_thr: int = 80                 # 80 for lg_disk_epipolar_v1; 120 for lg_disk_pilot_p67
-    stage1_b_inside_thr: Optional[int] = 100  # Allow fail==B_INSIDE (nadir outside tile) when inliers >= 100
+    stage1_thr: int = 80                      # 80 for lg_disk_epipolar_v1; 120 for lg_disk_pilot_p67
     stage1_tier2_thr: Optional[int] = 40      # 0ms Tier-1b max_inliers threshold if all k=16 fail stage1_thr
     stage1_tier2_min_ratio: float = 2.0       # 0ms Tier-1b top1/top2 inlier ratio gate
     fallback_k: int = 4                       # Hard Jetson cap: strictly <= 4 tiles for XoFTR
     fallback_thr: int = 25
     fallback_min_ratio: float = 1.4
-    smart_fallback_selection: bool = True     # Promote tiles with Stage-1 n_matches > 0 into the <=4 XoFTR budget
+    smart_fallback_selection: bool = False    # Default False (safe coarse[:4] = 0/640 wrong on OOD); opt-in True for match-promoted 4 tiles
 
 
 @dataclass(frozen=True)
@@ -135,15 +133,14 @@ def select_stage1_tier2(
     k_cap: int = 16,
     thr: Optional[int] = 40,
     min_ratio: float = 2.0,
-    b_inside_thr: Optional[int] = 100,
 ) -> Optional[CascadeDecision]:
     """Zero-cost Stage-1b recovery over the already-evaluated top `k_cap` Stage-1 candidates.
 
-    1. High-inlier `B_INSIDE` (`fail == 8`) rescue: on high-altitude oblique frames the
-       drone nadir can project slightly outside the satellite tile even with >=100 clean
-       inliers and valid scale/rotation.
-    2. Ratio-gated lower threshold (`inliers >= thr` and `top1 / max(1, top2) >= min_ratio`).
+    Strictly enforces all non-inlier geometric gates ((fail & ~B_INLIERS) == 0, including
+    B_INSIDE) and accepts only when `inliers >= thr` and `top1 / max(1, top2) >= min_ratio`.
     """
+    if thr is None:
+        return None
     inliers_all = np.asarray(z["inliers"], dtype=np.float64)
     n = min(int(k_cap), len(inliers_all))
     if n <= 0:
@@ -154,39 +151,24 @@ def select_stage1_tier2(
     est_lon = np.asarray(z["est_lon"][:n], dtype=np.float64)
     finite = np.isfinite(est_lat) & np.isfinite(est_lon) & (np.abs(est_lat) <= 90.0) & (np.abs(est_lon) <= 180.0)
 
-    if b_inside_thr is not None:
-        f8 = finite & (fail == B_INSIDE) & (inls >= float(b_inside_thr))
-        hits8 = np.flatnonzero(f8)
-        if len(hits8) > 0:
-            j = int(hits8[int(np.argmax(inls[hits8]))])
+    ok = finite & (fail >= 0) & ((fail & ~B_INLIERS) == 0) & (inls >= float(thr))
+    hits = np.flatnonzero(ok)
+    if len(hits) > 0:
+        j = int(hits[int(np.argmax(inls[hits]))])
+        finite_inls = np.sort(np.where(finite, inls, 0.0))[::-1]
+        top1 = float(finite_inls[0]) if len(finite_inls) >= 1 else 0.0
+        top2 = float(finite_inls[1]) if len(finite_inls) >= 2 else 0.0
+        ratio = top1 / max(1.0, top2)
+        if float(inls[j]) == top1 and ratio >= float(min_ratio):
             return CascadeDecision(
                 answered=True,
-                stage="stage1_b_inside",
+                stage="stage1_tier2",
                 cand_index=j,
                 inliers=int(inls[j]),
                 est_lat=float(est_lat[j]),
                 est_lon=float(est_lon[j]),
+                top1_top2_ratio=ratio,
             )
-
-    if thr is not None:
-        ok = finite & (fail >= 0) & ((fail & ~B_INLIERS) == 0) & (inls >= float(thr))
-        hits = np.flatnonzero(ok)
-        if len(hits) > 0:
-            j = int(hits[int(np.argmax(inls[hits]))])
-            finite_inls = np.sort(np.where(finite, inls, 0.0))[::-1]
-            top1 = float(finite_inls[0]) if len(finite_inls) >= 1 else 0.0
-            top2 = float(finite_inls[1]) if len(finite_inls) >= 2 else 0.0
-            ratio = top1 / max(1.0, top2)
-            if float(inls[j]) == top1 and ratio >= float(min_ratio):
-                return CascadeDecision(
-                    answered=True,
-                    stage="stage1_tier2",
-                    cand_index=j,
-                    inliers=int(inls[j]),
-                    est_lat=float(est_lat[j]),
-                    est_lon=float(est_lon[j]),
-                    top1_top2_ratio=ratio,
-                )
     return None
 
 
@@ -242,7 +224,6 @@ def decide_from_caches(
         k_cap=cfg.stage1_k,
         thr=cfg.stage1_tier2_thr,
         min_ratio=cfg.stage1_tier2_min_ratio,
-        b_inside_thr=cfg.stage1_b_inside_thr,
     )
     if d1b is not None:
         return d1b
@@ -345,7 +326,6 @@ def run_live_cascade(
             k_cap=len(s1_results),
             thr=cfg.stage1_tier2_thr,
             min_ratio=cfg.stage1_tier2_min_ratio,
-            b_inside_thr=cfg.stage1_b_inside_thr,
         )
         if d1b is not None:
             return d1b
