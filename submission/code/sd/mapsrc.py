@@ -161,6 +161,11 @@ class MapSet:
     def __init__(self, sources):
         self.sources = sources
 
+    def drop_page_cache(self):
+        """Drop the map files' pages from the kernel's page cache (sd/hostmem.py, MAP_PAGECACHE_DROP)."""
+        from .hostmem import drop_file_cache
+        drop_file_cache([s.path for s in self.sources])
+
     def clone(self):
         """The same maps through new dataset handles (a rasterio handle must not be shared between threads); the
         read-only pyramid memmaps are shared, not re-opened (file descriptors). Renders are identical to this set's."""

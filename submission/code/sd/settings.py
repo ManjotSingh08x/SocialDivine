@@ -336,6 +336,11 @@ HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if not
                                      # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
                                      # frames. Orin syn400 had 4 late answers (33-38 s) without it
 
+# ---- host memory on the Orin (sd/hostmem.py; no setting here changes a computed value) ----------------------------
+MAP_PAGECACHE_DROP = True            # after each frame drop the map GeoTIFFs' cached pages (NvMap ENOMEM, stalls)
+NUMPY_HUGEPAGE = False               # numpy's MADV_HUGEPAGE on big arrays: direct compaction stalls of 10-20 s
+CUFFT_PLAN_CACHE_MAX = 32            # torch cuFFT plan cache (default 4096: grew with every frame's new sizes); None = keep
+
 # ---- diagnostics (sd/diag.py; logging only, answers do not depend on these) --------------------------------------
 DIAG = True                          # per-frame info["diag"]: memory / allocator / map-read timing / kernel counters
 DIAG_SLOW_READ_S = 0.5               # a map read slower than this is listed in info["diag"]["slow_reads"]
