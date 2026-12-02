@@ -27,14 +27,14 @@ Nothing is fitted to the released region beyond this. The CAEVL weights and the 
 the development region before release.
 
 ## Expected runtime and resources
-Measured on the development region (7 Cartosat-3 PAN scenes, about 25 GB of rasters, 711,775 tiles) — see the table.
+Development region: 7 Cartosat-3 PAN scenes, 72.9 GiB of raw rasters, 711,775 tiles.
 
 | | |
 |---|---|
 | GPU | any CUDA GPU with ≥ 8 GB memory (CAEVL is a small CNN) |
 | CPU / RAM | ≥ 8 cores, ≥ 32 GB RAM |
-| Disk | artefacts ≈ size of the raw rasters (lossless copy) + ≈ 2 GB per 700k tiles |
-| Wall-clock | FILLED_AFTER_MEASUREMENT |
+| Disk | lossless map copy about 1/3 of the raw rasters (72.9 -> 25.1 GiB) + about 2 GB per 700k tiles |
+| Wall-clock | lossless map copy 339 s on the dev region (H100 NVL host, outside Docker); full total being measured |
 
 The artefacts are plain files (GeoTIFF, `.npy`, `.npz`, JSON). Both containers load them as they are; neither needs a
 platform-specific file such as a TensorRT engine.
