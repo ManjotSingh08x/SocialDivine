@@ -126,6 +126,8 @@ def build_scorer(sc: dict, processed_dir: str, index: TileIndex):
     scorer = SCORER_TYPES[stype](**params)
     store = FeatureStore(processed_dir, scorer.store_name())
     _check_store(store, index)
+    if stype == "ext":
+        scorer.dim = store.shape[1]
     return scorer, store
 
 

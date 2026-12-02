@@ -27,7 +27,7 @@ import pandas as pd
 # camera x = image right, y = image down, z = optical axis  ->  body FRD (nominal nadir mount)
 R_BODY_FROM_CAM = np.array([[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]])
 M_PER_DEG_LAT = 111320.0
-MODEL_PX = 256  # north_up_preview.png is stretched to MODEL_PX x MODEL_PX (the size the DINOv3 model uses)
+MODEL_PX = 256  # north_up_preview.png is stretched to the encoder input size.
 
 
 def body_to_ned(yaw_deg, pitch_deg, roll_deg):
@@ -218,31 +218,39 @@ def preprocess(row, image_path, dem_path=None, agl_m=None, percentiles=(2., 98.)
             "meta": meta}
 
 
-def save(result, out):
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    np.save(out / "undistorted.npy", result["undistorted"])
-    np.save(out / "model_input.npy", result["normalised"][None])  # (1, H, W)
-    np.save(out / "rays_ned.npy", result["rays_ned"])  # (H, W, 3)
-    np.save(out / "source_pixel_map.npy", result["source_pixel_map"])  # (H, W, 2) = (u_in, v_in)
-    np.save(out / "north_up.npy", result["north_up"][None])  # (1, Ho, Wo)
-    cv2.imwrite(str(out / "valid_mask.png"), result["valid"].astype(np.uint8) * 255)
-    cv2.imwrite(str(out / "preview.png"), np.rint(result["normalised"] * 255).astype(np.uint8))
-    cv2.imwrite(str(out / "north_up_valid.png"), result["north_up_valid"].astype(np.uint8) * 255)
-    # model-facing preview: the whole north-up image stretched to MODEL_PX x MODEL_PX (no crop)
+def model_preview(result, size=MODEL_PX):
+    """Return the encoder preview, its aligned validity mask, and its ground scale."""
     preview = np.rint(result["north_up"] * 255).astype(np.uint8)
     ho, wo = preview.shape
-    interp = cv2.INTER_AREA if min(ho, wo) >= MODEL_PX else cv2.INTER_LINEAR
-    cv2.imwrite(str(out / "north_up_preview.png"), cv2.resize(preview, (MODEL_PX, MODEL_PX), interpolation=interp))
-    # what that PNG covers on the ground (north_up.npy and the "north_up" block keep the original resolution)
+    interp = cv2.INTER_AREA if min(ho, wo) >= size else cv2.INTER_LINEAR
+    preview = cv2.resize(preview, (size, size), interpolation=interp)
+    valid = cv2.resize(result["north_up_valid"].astype(np.uint8), (size, size),
+                       interpolation=cv2.INTER_NEAREST).astype(bool)
     gsd = result["meta"]["north_up"]["gsd_m_per_px"]
-    gx, gy = wo * gsd / MODEL_PX, ho * gsd / MODEL_PX
-    result["meta"]["north_up_preview"] = {
-        "file": "north_up_preview.png", "size_px": [MODEL_PX, MODEL_PX],
+    gx, gy = wo * gsd / size, ho * gsd / size
+    meta = {
+        "file": "north_up_preview.png", "mask_file": "north_up_preview_valid.png", "size_px": [size, size],
         "ground_extent_m": [wo * gsd, ho * gsd],  # [width (east-west), height (north-south)]
         "gsd_m_per_px_x": gx, "gsd_m_per_px_y": gy, "gsd_m_per_px": math.sqrt(gx * gy),
         "note": "north_up_preview.png is the whole north-up image stretched to a square, so one pixel here is "
                 "larger than north_up.gsd_m_per_px; gsd_m_per_px is the geometric mean of the x and y values."}
+    return preview, valid, meta
+
+
+def save(result, out):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    np.save(out / "undistorted.npy", result["undistorted"])
+    np.save(out / "model_input.npy", result["normalised"][None])
+    np.save(out / "rays_ned.npy", result["rays_ned"])
+    np.save(out / "source_pixel_map.npy", result["source_pixel_map"])
+    np.save(out / "north_up.npy", result["north_up"][None])
+    cv2.imwrite(str(out / "valid_mask.png"), result["valid"].astype(np.uint8) * 255)
+    cv2.imwrite(str(out / "preview.png"), np.rint(result["normalised"] * 255).astype(np.uint8))
+    cv2.imwrite(str(out / "north_up_valid.png"), result["north_up_valid"].astype(np.uint8) * 255)
+    preview, valid, result["meta"]["north_up_preview"] = model_preview(result)
+    cv2.imwrite(str(out / "north_up_preview.png"), preview)
+    cv2.imwrite(str(out / "north_up_preview_valid.png"), valid.astype(np.uint8) * 255)
     (out / "metadata.json").write_text(json.dumps(result["meta"], indent=2), encoding="utf-8")
 
 

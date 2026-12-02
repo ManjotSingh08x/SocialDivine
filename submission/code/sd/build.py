@@ -7,6 +7,8 @@ Output (all read-only during serve):
     tokens.npy        (N, D) float16 L2-normalised DINOv3 CLS tokens, same row order
     sat_means.npz     mean token per tile level (float32), for centred retrieval (sd/centring.py)
     preprocess.log
+    map/              (end-term, copy_map=True) lossless DEFLATE copy of every reference raster: same pixels, georef and
+                      nodata; the index points here, so the artefacts folder alone is enough to serve
 Deterministic: fixed tile grid, fixed sampling for the stretch, no randomness.
 """
 import glob
@@ -121,7 +123,42 @@ def tile_centres(maps, gsd):
     return out
 
 
-def run(map_dir=None, out_dir=None, device="auto"):
+def _copy_raster(job):
+    """Lossless copy of one raster: tiled 256, DEFLATE, horizontal predictor (same pixels, georef, nodata)."""
+    src, dst = job
+    t = time.time()
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with rasterio.open(src) as s:
+        p = s.profile.copy()
+        p.update(driver="GTiff", tiled=True, blockxsize=256, blockysize=256, compress="deflate", predictor=2,
+                 zlevel=6, BIGTIFF="YES")
+        with rasterio.open(dst + ".part", "w", **p) as d:
+            for r in range(0, s.height, 4096):
+                w = Window(0, r, s.width, min(4096, s.height - r))
+                d.write(s.read(window=w), window=w)
+    os.replace(dst + ".part", dst)
+    return os.path.basename(dst), time.time() - t, os.path.getsize(src), os.path.getsize(dst)
+
+
+def copy_rasters(map_dir, dst_dir, log=print):
+    """Lossless compressed copy of every raster under map_dir into dst_dir (same relative paths, .tif), in parallel."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    files = find_maps(map_dir)
+    if not files:
+        raise SystemExit(f"no georeferenced raster in {map_dir}")
+    jobs = [(os.path.join(map_dir, rel), os.path.join(dst_dir, os.path.splitext(rel)[0] + ".tif")) for rel in files]
+    t = time.time()
+    # spawn, not fork: the parent may already hold torch / GDAL threads
+    with ProcessPoolExecutor(max(1, min(len(jobs), os.cpu_count() or 1, 8)), mp_context=mp.get_context("spawn")) as ex:
+        for name, dt, a, b in ex.map(_copy_raster, jobs):
+            log(f"  map copy {name}: {a / 2**30:.2f} -> {b / 2**30:.2f} GiB ({dt:.0f} s)")
+    log(f"map copy: {len(jobs)} raster(s) in {time.time() - t:.0f} s")
+
+
+def run(map_dir=None, out_dir=None, device="auto", copy_map=False):
+    """copy_map: first write a lossless copy of the rasters into <out_dir>/map and build everything from it, so the
+    index refers to files inside out_dir (end-term: the containers get only the artefacts folder)."""
     from .models import make_encoder, seed_all  # torch only here, so the rest stays importable without it
 
     map_dir = map_dir or settings.MAP_DIR
@@ -129,13 +166,24 @@ def run(map_dir=None, out_dir=None, device="auto"):
     os.makedirs(out_dir, exist_ok=True)
     log = Log(os.path.join(out_dir, "preprocess.log"))
     t_all = time.time()
+    log(f"preprocess: raw reference {map_dir} -> artefacts {out_dir} (copy_map={copy_map})")
+    if copy_map:
+        copy_rasters(map_dir, os.path.join(out_dir, "map"), log)
+        map_dir = os.path.join(out_dir, "map")
     seed_all(settings.SEED)
     # GPU memory first: on Jetson, page cache from reading a large map can starve NvMap allocations
-    enc = make_encoder(device=device)
+    hh = None
+    if settings.COARSE == "h_heldout":   # sd/hh stores instead of tokens.npy (the default coarse stage's)
+        from .hh.build import Writer
+        from .models import pick_device
+        enc, hh = None, Writer([settings.HH_VARIANT], pick_device(device))
+    else:
+        enc = make_encoder(device=device)
     index = build_maps(map_dir, out_dir, log)
-    log(f"encoder {settings.RETRIEVAL_ENCODER} on {enc.device} ({enc.dtype})")
+    log(f"encoder {settings.RETRIEVAL_ENCODER} on {enc.device} ({enc.dtype})" if enc is not None else
+        f"coarse h_heldout: CAEVL + CNN-VLAD stores, variant {settings.HH_VARIANT}")
     maps = MapSet.from_index(index, map_dir, out_dir)
-    embed_tiles(index, maps, enc, out_dir, log)
+    embed_tiles(index, maps, enc, out_dir, log, hh=hh)
     log(f"done in {time.time() - t_all:.0f} s")
 
 
@@ -164,8 +212,10 @@ def build_maps(map_dir, out_dir, log=print):
     return index
 
 
-def embed_tiles(index, maps, enc, out_dir, log=print):
-    """Tile grid at every TILE_GSD_LEVELS level -> tiles.npy, tokens.npy, sat_means.npz, index.json."""
+def embed_tiles(index, maps, enc, out_dir, log=print, hh=None):
+    """Tile grid at every TILE_GSD_LEVELS level -> tiles.npy, tokens.npy, sat_means.npz, index.json.
+    hh (sd/hh/build.Writer): also the h_heldout stores from the same rendered tiles; enc None: no tokens.npy."""
+    t_all = time.time()
     rows, toks = [], []
     T = settings.TILE_PX
     for g in settings.TILE_GSD_LEVELS:
@@ -187,18 +237,25 @@ def embed_tiles(index, maps, enc, out_dir, log=print):
             if not sel:
                 continue
             t1 = time.time()
-            toks.append(enc(np.stack([s[3] for s in sel]), np.stack([s[4] for s in sel])).astype(np.float16))
+            if enc is not None:
+                toks.append(enc(np.stack([s[3] for s in sel]), np.stack([s[4] for s in sel])).astype(np.float16))
+            if hh is not None:
+                hh.add(np.stack([s[3] for s in sel]))
             t_embed += time.time() - t1
             rows += [(g, la, lo, fr) for la, lo, fr, _, _ in sel]
             kept += len(sel)
         log(f"level {g} m/px: {kept}/{len(centres)} tiles ({time.time() - t:.0f} s)")
     if not rows:
         raise SystemExit("no tiles with enough valid map")
-    tiles, tokens = np.array(rows, np.float64), np.concatenate(toks)
+    tiles = np.array(rows, np.float64)
     np.save(os.path.join(out_dir, "tiles.npy"), tiles)
-    np.save(os.path.join(out_dir, "tokens.npy"), tokens)
-    levels, _ = write_sat_means(out_dir, tiles, tokens)  # from the stored float16 tokens, as serve loads them
-    log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
+    if enc is not None:
+        tokens = np.concatenate(toks)
+        np.save(os.path.join(out_dir, "tokens.npy"), tokens)
+        levels, _ = write_sat_means(out_dir, tiles, tokens)  # from the stored float16 tokens, as serve loads them
+        log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
+    if hh is not None:
+        hh.save(out_dir, tiles, time.time() - t_all, log)
     with open(os.path.join(out_dir, "index.json"), "w") as f:
         json.dump(index, f, indent=1)
     log(f"{len(rows)} tiles")

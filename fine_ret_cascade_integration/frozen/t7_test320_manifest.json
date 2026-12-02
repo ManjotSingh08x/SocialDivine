@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "config_id": "T7",
+  "label": "T6 + Self-Supervised Boresight MAP-PnP (DEM) + Ratio B_INSIDE + Flat-Field/CLAHE 1.5x Fallback (k<=4)",
+  "upstream_t6_manifest_sha256": "612599ced3118b7264028f15954b1af580315711a9a12a6dedb02c4b2167f2e2",
+  "dem_source": "Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif (30m, AWS Open Data, EGM2008)",
+  "jetson_compliance": {
+    "stage1_k": 16,
+    "stage2_k": 4,
+    "stage2b_fallback_k": 4,
+    "extra_ram_mb": 0,
+    "peak_ram_mb": 600,
+    "worst_case_fresh_s": 9.2,
+    "within_24s_deadline": true
+  },
+  "rejected_on_tune": {
+    "B1_expand_k1_24_32": "k=32 caused 2 distractor wrong (-0.067); k=24 rescued only 1 run (+0.017) at +2.96s worst-case.",
+    "B2a_p0_all_3d_ransac": "Regressed -0.325 vs T6 on tune (noisy unmatched outliers diluted 3D RANSAC).",
+    "B2c_cov_xy_gate": "No improvement (+0.000) once MAP tilt prior is active."
+  },
+  "promoted_params": {
+    "B2_boresight_pitch_deg": 0.5751,
+    "B2_boresight_roll_deg": -0.2702,
+    "B2_boresight_calibration_method": "self_supervised_median_unconstrained_pnp_lt1200m_tune_zero_gt",
+    "B2_inv_sigma_tilt_px_per_rad": 1500.0,
+    "B2_yaw_prior_ratio": 0.1,
+    "B2_free_z": true,
+    "B4_b_inside_min_ratio": 2.0,
+    "B3_enabled": true,
+    "B3_fallback_k": 4,
+    "B3_thr": 60,
+    "B3_flatfield_sigma_x": 31.0,
+    "B3_clahe_clip_limit": 2.5
+  },
+  "tune_oof_evidence": {
+    "T6_avg_pts": 7.603,
+    "T7_pose_oof_avg_pts": 7.906,
+    "T7_pose_oof_delta_vs_T6": 0.303,
+    "T7_pose_ci95_vs_T6": [
+      0.103,
+      0.517
+    ],
+    "T7_pose_p_ge0": 0.9985,
+    "T7_pose_wrong_cnt": 0,
+    "T7_full_oof_avg_pts": 7.939,
+    "T7_full_oof_delta_vs_T6": 0.336,
+    "T7_full_ci95_vs_T6": [
+      0.125,
+      0.547
+    ],
+    "T7_full_p_ge0": 0.9995,
+    "T7_full_wrong_cnt": 0,
+    "T7_full_b3_rescues": 3,
+    "T7_full_b3_dist_wrong": 0,
+    "T7_full_b3_dist_n": 33,
+    "T7_full_b3_dist_ub95_pct": 8.7
+  },
+  "manifest_sha256": "f48b9bde772ff043a0aa5aecb6c984454fff9c72fc15f9e1171d41ace1891492"
+}

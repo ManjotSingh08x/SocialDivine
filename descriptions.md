@@ -36,6 +36,8 @@ The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `M
 | CAEVL (all scenes, stage 2, patience 15) | `caevl/caevl.pt` (= `caevl_all_scenes_vicregl.pt`) | `23181069705b` | `chayan@192.168.184.71:~/work/caevl/share/caevl_cnn_weights/` | team's own weights (CC BY 4.0 paper, re-implemented) |
 | CAEVL, other checkpoints | `caevl/` (stage-1 AE, held-out model; Chayan's 180-frame query means, reference only, no `encoder` key) | see `caevl/MANIFEST.json` | same | |
 | SP+LG fine-tuned | — | — | none yet; zero-shot SP+LG ships until one exists | |
+| DISK epipolar (official, frozen) | `disklg/epipolar-save.pth` | `6e0cf5df4aba` | kratos `~/disk_lg_weights`, Jetson `~/xo/models/disklg` | Apache-2.0 (cvlab-epfl/disk, via kornia) |
+| DISK-LightGlue retrained (Akul, run `lg_disk_epipolar_v1`, 67 % milestone) | `disklg/lg_disk_epipolar_v1_p67.pt` | `1a7a11913226` | kratos (Akul) `fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p67.pt`, Jetson `~/xo/models/disklg` | team's own weights (LightGlue code Apache-2.0) |
 
 ## Final numbers for this branch (`xeon-integrate`, 28 Nov)
 

@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
-# Test and unpack satellite-map zips from <repo>/refdata/incoming/ into refdata/satellite/cartosat3_pan/<zip name>/.
+# Test and unpack satellite-map zips from <repo>/data/ into data/satellite/cartosat3_pan/<zip name>/.
 # Skips zips already unpacked (marker file). A browser duplicate "<name>(1).zip" unpacks under <name>.
 # Download each scene ONCE: the Drive folder served byte-identical copies under different -00N suffixes
 # (e.g. 2684532111-002 = 2684532111-006); unpacking both would tile the same scene twice.
 set -uo pipefail
 CRE=$(cd "$(dirname "$0")/../.." && pwd)
-cd "$(dirname "$CRE")/refdata"
-dst=satellite/cartosat3_pan
+ROOT=$(dirname "$CRE")
+src=${CRE_SAT_ARCHIVES:-"$ROOT/data"}
+dst=${CRE_SAT:-"$ROOT/data/satellite/cartosat3_pan"}
 mkdir -p "$dst"
-for z in incoming/*.zip; do
+for z in "$src"/*.zip; do
   [ -e "$z" ] || continue
   name=$(basename "$z" .zip); name=${name%"(1)"}
   out="$dst/$name"
   if [ -f "$out/.unpacked" ]; then echo "skip   $name (already unpacked)"; continue; fi
   if ! unzip -tq "$z" >/dev/null 2>&1; then echo "BAD    $z (unzip -t failed: incomplete or corrupt)"; continue; fi
-  rm -rf "$out" && mkdir -p "$out" && unzip -q "$z" -d "$out" && touch "$out/.unpacked" && echo "ok     $name ($(du -sh "$out" | cut -f1))"
+  mkdir -p "$out" && unzip -oq "$z" -d "$out" && touch "$out/.unpacked" && echo "ok     $name ($(du -sh "$out" | cut -f1))"
 done
 echo "--- rasters with a CRS under $dst:"
-../.venv/bin/python - "$dst" <<"PY"
+"$ROOT/.venv/bin/python" - "$dst" <<"PY"
 import sys, glob, os, rasterio
 for p in sorted(glob.glob(os.path.join(sys.argv[1], "**", "*"), recursive=True)):
     if os.path.isfile(p) and p.lower().endswith((".tif", ".tiff", ".jp2", ".img", ".vrt")):

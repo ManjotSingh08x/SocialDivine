@@ -197,7 +197,7 @@ def test_report_renders(tmp_path):
     with open(tune / "results" / "parity.csv", "w") as f:
         f.write("check,value\ncfog_peak_maxabs,1e-5\n")
     rp.main(["--root", str(tune), "--reports-dir", str(tmp_path / "none")])
-    md = (tune / "results" / "RESULTS_fusion_sweep.md").read_text()
+    md = (tune / "RESULTS.md").read_text()
     for s in ("EXPERIMENTS.md", "Main table", "CNN-VLAD (H-I)", "pipeline score (H-J)", "not the Orin",
               "cfog_peak_maxabs", "Frozen choice", "median %"):
         assert s in md

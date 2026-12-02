@@ -1,0 +1,44 @@
+{
+ "arm": "T7_disk",
+ "margin": "m0.05_g0.50",
+ "inner": "lg_disk",
+ "settings": [
+  {
+   "ov": {},
+   "kw": {},
+   "x": {}
+  }
+ ],
+ "swapped": "SuperPoint -> DISK (with DISK-LightGlue)",
+ "variants": {
+  "arm_default": {
+   "cfg": "s0_t30",
+   "setting": 0,
+   "thr": 30
+  },
+  "safe": {
+   "cfg": "s0_t60",
+   "setting": 0,
+   "thr": 60
+  },
+  "best": {
+   "cfg": "s0_t30",
+   "setting": 0,
+   "thr": 30
+  }
+ },
+ "tune_points": {
+  "s0_t60": 5.152777777777778,
+  "s0_t40": 5.180555555555555,
+  "s0_t30": 5.263888888888889,
+  "s0_t25": 5.263888888888889,
+  "s0_t20": 5.152777777777778,
+  "s0_t15": 5.213888888888889,
+  "s0_t12": 5.213888888888889,
+  "s0_t8": 5.127777777777778
+ },
+ "tune_frames": 180,
+ "safe_tol": 0.15,
+ "objective": "mean points, first_accepted, H_heldout@32 + I_heldout@32",
+ "created": "2026-11-29 01:18:03"
+}
