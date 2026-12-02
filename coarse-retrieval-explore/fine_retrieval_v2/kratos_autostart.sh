@@ -27,3 +27,9 @@ fi
 if ! tmux has-session -t pilot_post 2>/dev/null; then
   tmux new -d -s pilot_post "bash '$HERE/kratos_post_pilot.sh'"
 fi
+
+# Resume Kratos interim training for lg_disk_official_v2 unless already handed off to Colab
+PACK="$HOME/.cache/socialdivine_colab_pack"
+if [ ! -f "$PACK/handed_off_lg_disk_official_v2" ] && ! tmux has-session -t lg_v2_kratos 2>/dev/null; then
+  tmux new -d -s lg_v2_kratos "bash '$HERE/kratos_train_official_v2.sh'"
+fi

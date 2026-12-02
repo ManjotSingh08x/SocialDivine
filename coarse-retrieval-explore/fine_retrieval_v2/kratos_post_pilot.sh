@@ -103,8 +103,6 @@ recover_milestone_on_kratos() {
     cd "$FRE"
     WORKERS=2 THREADS=2 "$PY" milestone_eval.py \
       --kind lg \
-      --run "$run" \
-      --feature disk \
       --extractor "$ext" \
       --ckpt "runs/$run/$ck" \
       --pct "$pct" \

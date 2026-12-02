@@ -85,10 +85,15 @@ def _write_csv_safe(df, path):
         df.to_csv(path, index=False)
 
 
-def register(arm, ext, lg, subpixel=False):
+def register(arm, ext, lg, subpixel=False, disk_weights="depth"):
     inner = f"fre|disk|{ext}|{lg}"
-    sets = exp._settings_with(subpixel=True) if subpixel else exp.SETTINGS
-    desc = f"milestone: extractor {ext}, LG {lg}" + (" (subpixel=True)" if subpixel else "")
+    extra = {}
+    if subpixel:
+        extra["subpixel"] = True
+    if disk_weights != "depth":
+        extra["disk_weights"] = disk_weights
+    sets = exp._settings_with(**extra) if extra else exp.SETTINGS
+    desc = f"milestone: extractor {ext}, LG {lg}" + (f" ({extra})" if extra else "")
     A.ARMS[arm] = (inner, sets, desc)
     A.ARM_DOCS[arm] = ("milestone checkpoint", "", "", "", "")
     return arm
@@ -330,6 +335,8 @@ def main(argv=None):
     ap.add_argument("--pct", type=int, required=True)
     ap.add_argument("--extractor", default="official", help="lg: 'official' or the stage-1 checkpoint")
     ap.add_argument("--subpixel", action="store_true", help="enable parabolic sub-pixel keypoint refinement")
+    ap.add_argument("--disk-weights", choices=("depth", "epipolar"), default="depth",
+                    help="DISK pretrained weights ('depth' or 'epipolar')")
     a = ap.parse_args(argv)
     os.makedirs(OUTDIR, exist_ok=True)
     t0 = time.time()
@@ -338,12 +345,13 @@ def main(argv=None):
     ck = os.path.abspath(a.ckpt)
     ref = "F_disk"                    # official DISK-LG; shares its m0.10 s0 caches with sweep.py step 1
     if a.kind == "desc":
-        register(arm, ck, "official", subpixel=a.subpixel)
+        register(arm, ck, "official", subpixel=a.subpixel, disk_weights=a.disk_weights)
     else:
         ext = "disk" if a.extractor in ("official", "disk") else os.path.abspath(a.extractor)
-        register(arm, ext, ck, subpixel=a.subpixel)
+        register(arm, ext, ck, subpixel=a.subpixel, disk_weights=a.disk_weights)
     res = {"arm": arm, "run": run, "kind": a.kind, "pct": a.pct, "ckpt": ck, "margin": MARGIN, "setting": SETTING,
-           "subpixel": bool(a.subpixel), "funnel": funnel(arm), "funnel_ref_F_disk": funnel(ref)}
+           "subpixel": bool(a.subpixel), "disk_weights": a.disk_weights,
+           "funnel": funnel(arm), "funnel_ref_F_disk": funnel(ref)}
     if a.kind == "lg":
         res["protocol"] = protocol(arm)
         rp = os.path.join(OUTDIR, "protocol_F_disk.json")
