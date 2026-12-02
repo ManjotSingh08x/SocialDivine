@@ -34,7 +34,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 # FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
 # DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
 # candidate before the next one), kept for comparison only.
-FINE_SCHEDULE = "two_pass"
+FINE_SCHEDULE = "akul_final"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
 # Pass 2 decision = Akul's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
@@ -43,6 +43,31 @@ FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (di
 # test 0/38 false positives with no right tile in the top 4).
 FALLBACK_MIN_INLIERS = 25
 FALLBACK_MIN_RATIO = 1.4
+
+# ---- FINE_SCHEDULE "akul_final": Akul's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
+# his test320 numbers were measured with (uncommitted /tmp/run_test320_rogue_final.py + score_ood_champion.py, cache
+# meta), + Manjot's fine_ret_cascade T2 nadir refit and T6 PnP. Geometry dicts: crop margin (tiles per side), match
+# upsample (g_m >= query GSD / upsample), long-side cap of the satellite crop, and gsd_margin (g_m computed as if the
+# margin were this; fine_sweep/live.gsd_margin_geometry) - the serve's MATCH_UPSAMPLE / CROP_MARGIN_TILES /
+# MATCH_LONG_SIDE(_LOW) do not apply to this schedule.
+AKUL_S1_K = 16                                                           # stage 1: DISK+LG first accept over the top 16
+AKUL_S1_GEOM = {"margin": 0.10, "upsample": 1.0, "long_side": 960}      # arm TEST320_p67 "m0.10" s0
+AKUL_TIER2_THR = 40                     # 0-ms tier 2 after a stage with no accept (cascade.select_stage1_tier2)
+AKUL_TIER2_MIN_RATIO = 2.0
+AKUL_S2 = True                          # stage 2 "up15_subpx": same weights, sub-pixel keypoints, 9 LG layers
+AKUL_S2_K = 4                           # coarse top 4, first accept at MIN_INLIERS_DISK, then tier 2 on those 4
+AKUL_S2_GEOM = {"margin": 0.10, "upsample": 1.5, "long_side": 960}      # crop re-rendered at gq / 1.5
+AKUL_S3_K = 4                           # stage 3: XoFTR on the coarse top 4, fallback_pick(FALLBACK_MIN_*)
+AKUL_S3_GEOM = {"margin": 0.05, "gsd_margin": 0.5, "upsample": 1.5, "long_side": 960}  # ablation T8_xoftr m0.05_g0.50
+AKUL_RESERVE_S = 6.5                    # stage 1 starts no candidate after DEADLINE_S - this (room for stages 2-3)
+AKUL_S3_RESERVE_S = 4.0                 # stage 2 starts no candidate after DEADLINE_S - this (room for stage 3)
+REFIT = True                            # Manjot T2: after any answer, one tight crop centred on the estimate
+REFIT_GEOM = {"margin": 0.05, "upsample": 1.0, "long_side": 960}        # stage-1 matcher, "m0.05", upsample 1.0
+REFIT_MIN_INLIERS = 60                  # replaces the estimate when every check passes with >= this many inliers
+PNP = True                              # Manjot T6: 6-DoF PnP on the final crop's inliers (sd/pnp.py)
+PNP_DEM = os.path.join(MODELS_DIR, "dem", "Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif")  # flat ground if missing
+PNP_DEM_BBOX = (71.38, 27.00, 71.56, 27.22)     # lon_min, lat_min, lon_max, lat_max (= his DemSampler window)
+PNP_MAX_ALT_M = 1200.0                  # PnP only below this AGL (his test320 bands: +1.0 to +1.1 below, -0.34 above)
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
