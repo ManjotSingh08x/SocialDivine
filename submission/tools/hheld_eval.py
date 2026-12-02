@@ -81,8 +81,11 @@ def main():
     done = set(open(done_p).read().split()) if os.path.exists(done_p) else set()
     todo = [f for f in frames if f["frame_id"] not in done]
     with open(os.path.join(a.out, "run.json"), "w") as f:
+        import cv2
+        import torch
         json.dump(dict(vars(a), settings={k: v for k, v in settings.snapshot().items() if k.startswith("HH_")
-                                          or k in ("COARSE", "MAP_DIR", "MODELS_DIR")}), f, indent=1, default=str)
+                                          or k in ("COARSE", "MAP_DIR", "MODELS_DIR")},
+                       cv2=cv2.__version__, numpy=np.__version__, torch=torch.__version__), f, indent=1, default=str)
     index = json.load(open(os.path.join(a.pre, "index.json")))
     tiles = np.load(os.path.join(a.pre, "tiles.npy"))
     maps = MapSet.from_index(index, None, a.pre)
