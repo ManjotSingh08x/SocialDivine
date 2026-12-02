@@ -3,7 +3,7 @@
     python -m pytest -q tests/test_rerank_gpu.py
 
   - cfog_features_torch == hc.cfog_features (float32 values; on CUDA bit-identical on these scenes)
-  - TorchNCC.peak == TorchNCC.peaks' peak, bit for bit
+  - TorchNCC.peak == TorchNCC.peaks' peak, bit for bit; phase_congruency_torch(fast=True) == fast=False
   - the reranker gives the same signals and order with CFOG on the GPU / renders in threads as without
   - OpenBLAS thread count does not change a render
   - with SD_RERANK_DUMP=dir of scripts/rerank_dump.py frames (and SD_MAP / SD_PREPROCESS): the same on real frames
@@ -107,14 +107,24 @@ class CloneMaps(FakeMaps):
 
 def run(rr, q, cands, gpu, nthreads, g=1.0):
     from concurrent.futures import ThreadPoolExecutor
-    rr.cfog_gpu = gpu
+    rr.cfog_gpu = bool(gpu) and rr.device.type == "cuda"
     rr.rpool = ThreadPoolExecutor(nthreads) if nthreads else None
     out, info = rr(q, g, cands)
     return out, info, {k: v.copy() for k, v in rr.last_signals.items()}
 
 
-@pytest.mark.parametrize("gpu", [False] + ([True] if CUDA else []))
-def test_reranker_same_order(monkeypatch, gpu):
+OLD = dict(RERANK_CFOG_GPU=False, RERANK_PC_FAST=False, RERANK_CFOG_PIPELINE=False, RERANK_CFOG_DTYPE="float64",
+           RERANK_CFOG_GPU_SHARE=1.0)
+VARIANTS = [dict(RERANK_CFOG_GPU=False, RERANK_PC_FAST=True, RERANK_CFOG_PIPELINE=True),
+            dict(RERANK_CFOG_GPU=False, RERANK_PC_FAST=True, RERANK_CFOG_PIPELINE=False)]
+if CUDA:
+    VARIANTS += [dict(RERANK_CFOG_GPU=True, RERANK_PC_FAST=False), dict(RERANK_CFOG_GPU=True, RERANK_PC_FAST=True),
+                 dict(RERANK_CFOG_GPU=True, RERANK_PC_FAST=True, RERANK_CFOG_GPU_SHARE=0.5),
+                 dict(RERANK_CFOG_GPU=True, RERANK_PC_FAST=True, RERANK_CFOG_GPU_SHARE=0.0)]
+
+
+@pytest.mark.parametrize("cfg", VARIANTS, ids=lambda c: ",".join(f"{k[7:]}={v}" for k, v in c.items()))
+def test_reranker_same_order(monkeypatch, cfg):
     monkeypatch.setattr(settings, "RERANK_BUDGET_S", 600.0)
     monkeypatch.setattr(settings, "RERANK_BATCH", 4)              # several batches: exercises the lookahead
     monkeypatch.setattr(settings, "TOP_K", 4)
@@ -122,14 +132,50 @@ def test_reranker_same_order(monkeypatch, gpu):
     qimg = thermal_crop(scenes[6], 40, 30)
     q = {"image": qimg, "valid": np.ones(qimg.shape, bool), "info": {"gsd": 1.0}}
     cands = [(float(i), 0.0, 0.5 - 0.01 * i) for i in range(11)]
-    rr = rerank.HandcraftedReranker(CloneMaps(scenes), torch.device("cuda" if gpu else "cpu"))
+    rr = rerank.HandcraftedReranker(CloneMaps(scenes), torch.device("cuda" if CUDA else "cpu"))
+    for k, v in OLD.items():
+        monkeypatch.setattr(settings, k, v)
     ref, rinfo, rsig = run(rr, q, cands, False, 0)
-    got, info, sig = run(rr, q, cands, gpu, 3)
+    for k, v in cfg.items():
+        monkeypatch.setattr(settings, k, v)
+    got, info, sig = run(rr, q, cands, settings.RERANK_CFOG_GPU, 3)
     assert ref[0][0] == 6.0
     assert got == ref and info["rerank_from"] == rinfo["rerank_from"]
     assert info["rerank_scored"] == rinfo["rerank_scored"] == 11
     for k in rsig:
         assert np.array_equal(sig[k], rsig[k], equal_nan=True), k
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_phase_congruency_fast_identical(device):
+    grays, valids = tiles_and_masks()
+    dev = torch.device(device)
+    ref = rerank.phase_congruency_torch(grays, valids, dev)
+    got = rerank.phase_congruency_torch(grays, valids, dev, fast=True)
+    for (M, m, A), (M2, m2, mim) in zip(ref, got):
+        assert np.array_equal(M, M2) and np.array_equal(m, m2)
+        assert mim.dtype == np.uint8 and np.array_equal(A.argmax(0), mim)
+
+
+def test_median_like_quantile():
+    torch.manual_seed(0)
+    for n in (1, 2, 7, 1000, 1001):
+        x = torch.rand(3, 6, n)
+        x[0, 0, : n // 2] = 0.25                                 # ties
+        m = torch.rand(3, n) > 0.4
+        m[:, 0] = True
+        ref = torch.stack([torch.quantile(x[b][:, m[b]].double(), 0.5, dim=1) for b in range(3)])
+        got = rerank._median_like_quantile(x, m[:, None])
+        assert torch.equal(ref, got)
+
+
+def test_rift_from_pc_takes_index_map():
+    tile = scene(0)
+    v = np.ones(tile.shape, bool)
+    M, m, A = hc.phase_congruency(tile, v)
+    p1, d1 = hc.rift_from_pc(tile, v, M, m, A)
+    p2, d2 = hc.rift_from_pc(tile, v, M, m, A.argmax(0).astype(np.uint8))
+    assert np.array_equal(p1, p2) and np.array_equal(d1, d2)
 
 
 def test_render_threads_off_without_clone(monkeypatch):
@@ -163,6 +209,7 @@ def test_blas_threads_roundtrip():
 
 
 DUMP = os.environ.get("SD_RERANK_DUMP")
+NEW = {k: getattr(settings, k) for k in OLD}         # serve's settings
 
 
 @needs_cuda
@@ -183,12 +230,16 @@ def test_real_frames_same_order(monkeypatch):
             cands = [tuple(map(float, c)) for c in d["cands"]]
             if b0:
                 blas.set_threads(b0)
+            for k, v in OLD.items():
+                monkeypatch.setattr(settings, k, v)
             rr.cfog_gpu, rr.rpool = False, None
             ref, _ = rr(q, float(d["g"]), cands)
             rsig = {k: v.copy() for k, v in rr.last_signals.items()}
             if b0:
                 blas.set_threads(1)
-            got, _, sig = run(rr, q, cands, True, 4, float(d["g"]))
+            for k, v in NEW.items():
+                monkeypatch.setattr(settings, k, v)
+            got, _, sig = run(rr, q, cands, NEW["RERANK_CFOG_GPU"], 4, float(d["g"]))
             assert got == ref, f
             for k in rsig:
                 assert np.array_equal(sig[k], rsig[k], equal_nan=True), (f, k)
