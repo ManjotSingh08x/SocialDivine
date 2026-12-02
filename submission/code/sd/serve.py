@@ -104,8 +104,11 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
         stdout.flush()
         log(f"{name}: {status} {time.time() - t0:.2f}s {info}")
         diag.frame_idle()
-        if settings.MAP_PAGECACHE_DROP and prev.done() and hasattr(getattr(loc, "maps", None), "drop_page_cache"):
-            loc.maps.drop_page_cache()             # after the answer: the next row is not waiting on this
+        if prev.done():                            # after the answer (the next row is not waiting on this), and
+            from .hostmem import after_frame       # never while a cancelled job still runs
+            done = after_frame(loc)
+            if done:
+                log(f"[hostmem] after {name} {done}")
         if fatal:
             log(f"{name}: CUDA state is not trustworthy after {fatal[0]!r}: exiting for a fresh worker")
             stdout.flush()
