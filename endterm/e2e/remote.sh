@@ -59,6 +59,7 @@ step "1. package"
 if bash "$S/endterm/make_package.sh" "$P" "$MODELS" > package.log 2>&1; then ok "package"; else
   tail -5 package.log; abort "package (package.log)"; fi
 CODE="$P/container_$PLAT/code"
+export SD_MODELS="$P/container_$PLAT/models"   # native runs; the images set it themselves
 
 if [ "$RUNNER" = docker ]; then
   step "2. image $TAG"

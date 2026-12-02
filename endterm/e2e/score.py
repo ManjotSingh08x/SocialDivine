@@ -9,7 +9,8 @@ Latency: from the `[endterm] row <i> <name> <status> <seconds> s` lines that cod
 must be answered within the deadline.
 Points (when metadata has lat_gtruth / lon_gtruth): error within 1 / 2 / 4 / 8 sigma -> 10 / 6 / 3 / 0, beyond 8 sigma
 -> -20 (a wrong answer), no_match -> 0, with sigma = sqrt(8^2 + (3 * GSD)^2) m and GSD = max(alt, 100) / cam_fx.
-Exit status 1 when the format or a latency check fails; the points are reported, not gated.
+Exit status 1 when the format or a latency check fails, or the solution never started (every row then comes from the
+supervisor's fallback); the points are reported, not gated.
 """
 import argparse
 import csv
@@ -73,13 +74,16 @@ def check_format(meta_rows, name_col, results):
 
 
 def latencies(log_path):
-    out = {}
+    """{image: seconds}, and the supervisor's own no_match answers (deadline, crash, no worker)."""
+    out, fallback, dead = {}, 0, False
     with open(log_path, errors="replace") as f:
         for line in f:
+            fallback += line.startswith("[supervisor] ") and ": no_match, " in line
+            dead |= line.startswith("[supervisor] no worker became ready")
             t = line.split()
             if len(t) == 7 and t[:2] == ["[endterm]", "row"] and t[6] == "s" and num(t[5]) is not None:
                 out[t[3]] = float(t[5])
-    return out
+    return out, fallback, dead
 
 
 def pct(xs, q):
@@ -101,7 +105,10 @@ def summarise(meta_path, results_path, log_path=None, deadline=30.0):
     s = {"images": len(meta_rows), "rows": len(rows), "match": sum(1 for r in rows if r[1:2] == ["match"])}
 
     if log_path:
-        lat = latencies(log_path)
+        lat, fallback, dead = latencies(log_path)
+        s["supervisor_no_match"] = fallback
+        if dead:
+            errors.append("no worker became ready: the solution never started, every row is a fallback no_match")
         times = [lat[r[0]] for r in rows if r and r[0] in lat]
         missing = len(rows) - len(times)
         if times:
