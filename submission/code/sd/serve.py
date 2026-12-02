@@ -45,7 +45,7 @@ def split_elapsed(line):
 
 
 def serve(loc, stdin, stdout, log, exit_fn=None):
-    from . import settings
+    from . import diag, settings
     exit_fn = exit_fn or os._exit             # tests pass a stand-in
     worker = ThreadPoolExecutor(1)
     prev = None
@@ -82,6 +82,7 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
                     fatal.append(e)
                 return "no_match", None, None, None, {}
 
+        diag.frame_start()
         prev = worker.submit(job)
         try:
             status, lat, lon, conf, info = prev.result(timeout=left())
@@ -89,12 +90,20 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
             loc.cancel.set()                         # rerank / fine loops stop at their next check
             status, lat, lon, conf, info = "no_match", None, None, None, {"hard_deadline": True}
             info["answered_at_s"] = round(time.time() - t0, 3)   # how close to HARD_DEADLINE_S the answer left
+            tl = getattr(loc, "_tl", None)           # the stages that ended before the deadline (logging only)
+            if tl is not None:
+                info["tl"] = list(tl)
+        try:
+            diag.frame_end(info, loc)
+        except Exception as e:                       # diagnostics must never cost an answer
+            info["diag_err"] = repr(e)[:100]
         if lat is None:
             stdout.write(f"RESULT,{name},no_match,,,\n")
         else:
             stdout.write(f"RESULT,{name},{status},{lat:.8f},{lon:.8f},{conf:.3f}\n")
         stdout.flush()
         log(f"{name}: {status} {time.time() - t0:.2f}s {info}")
+        diag.frame_idle()
         if fatal:
             log(f"{name}: CUDA state is not trustworthy after {fatal[0]!r}: exiting for a fresh worker")
             stdout.flush()
@@ -103,7 +112,10 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
 
 def worker_main():
     """`run serve-worker`: load everything, print READY, serve rows from stdin."""
+    from . import diag, settings
     from .localise import Localiser, log
+    if settings.DIAG and settings.DIAG_STDERR_TEE:
+        diag.tee_stderr()
     loc = Localiser()
     print("READY", flush=True)
     serve(loc, sys.stdin, sys.stdout, log)

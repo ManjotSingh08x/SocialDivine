@@ -23,7 +23,7 @@ from rasterio.enums import ColorInterp, Resampling
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
-from . import geo, settings
+from . import diag, geo, settings
 
 CTRL = 17  # control points per axis for the crop -> map pixel mapping
 
@@ -123,7 +123,8 @@ class MapSource:
             my = (row / f - pr0 - 0.5)
         else:
             q = int(min(settings.MAX_NATIVE_DECIMATION, max(1, math.floor(s))))
-            src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
+            with diag.Read("gdal", (os.path.basename(os.path.dirname(self.path)), c1 - c0, r1 - r0, q)):
+                src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
             mx = (col - c0) / sx - 0.5
             my = (row - r0) / sy - 0.5
         # only the output window this file can cover: control points that land inside the source block, plus one
@@ -181,6 +182,10 @@ class MapSet:
         return cls(out)
 
     def render(self, lat0, lon0, gsd, w, h):
+        with diag.Read("render", (round(float(gsd), 3), w, h)):
+            return self._render(lat0, lon0, gsd, w, h)
+
+    def _render(self, lat0, lon0, gsd, w, h):
         img = np.zeros((h, w), np.float32)
         valid = np.zeros((h, w), bool)
         half_m = 0.5 * math.hypot(w, h) * gsd
