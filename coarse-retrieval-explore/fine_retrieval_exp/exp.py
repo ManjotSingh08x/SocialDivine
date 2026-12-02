@@ -206,7 +206,7 @@ class FreLG:
     gives (keypoints, descriptors) numpy for the stage funnel (repeatability, descriptor-NN precision)."""
 
     def __init__(self, feature, extractor, lg, max_kp=2048, adaptive=True, filter_threshold=0.1, device="auto",
-                 fp16=False, subpixel=False, det_thr=None):
+                 fp16=False, subpixel=False, det_thr=None, disk_weights="depth"):
         import torch
         from matchers import pick_device
         from fre import feats, lgtrain
@@ -216,7 +216,7 @@ class FreLG:
         self.device = pick_device(device)
         self.fp16 = bool(fp16)
         self.ext = feats.load(extractor if os.sep in extractor else feature, max_kp, self.device,
-                              subpixel=subpixel, det_thr=det_thr, fp16=self.fp16)
+                              subpixel=subpixel, det_thr=det_thr, fp16=self.fp16, disk_weights=disk_weights)
         conf = {"filter_threshold": filter_threshold}
         if not adaptive:
             conf.update(depth_confidence=-1, width_confidence=-1)
