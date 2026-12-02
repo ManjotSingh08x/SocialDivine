@@ -138,17 +138,12 @@ class Localiser:
     def _mark(self, stage, start):
         if self._tl is not None:
             self._tl.append((stage, round(start - self._t0, 3), round(time.time() - self._t0, 3)))
-    def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
-        seed_all(settings.SEED)
-        t = time.time()
-        pre = preprocess_dir or settings.PREPROCESS_DIR
-        self.index = load_index(pre)
-        self.maps = MapSet.from_index(self.index, map_dir, pre)
-        tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
+
+    def _load_tokens(self, pre, tiles, t):
+        """COARSE "default": tokens.npy (RETRIEVAL_ENCODER), centred per level, kept per level as TOKENS_DTYPE."""
         tokens = np.load(os.path.join(pre, "tokens.npy"), mmap_mode="r")  # (N, D) float16, L2-normalised
         if not np.isfinite(tokens).all():
             raise ValueError("preprocess/tokens.npy has non-finite values: re-run code/preprocess")
-        self.levels = sorted(set(float(g) for g in tiles[:, 0]))
         # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
         self.thermal_mean, sat_means = None, None
         if settings.CENTRE_DESCRIPTORS:
@@ -171,6 +166,23 @@ class Localiser:
         if built_with != settings.RETRIEVAL_ENCODER:
             raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
                              f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
+
+    def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
+        seed_all(settings.SEED)
+        t = time.time()
+        pre = preprocess_dir or settings.PREPROCESS_DIR
+        self.index = load_index(pre)
+        self.maps = MapSet.from_index(self.index, map_dir, pre)
+        tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
+        if settings.COARSE not in ("default", "h_heldout"):
+            raise ValueError(f"COARSE {settings.COARSE!r} not in ('default', 'h_heldout')")
+        self.levels = sorted(set(float(g) for g in tiles[:, 0]))
+        self.thermal_mean, self.by_level, self.hh = None, {}, None
+        if settings.COARSE == "default":
+            self._load_tokens(pre, tiles, t)
+        else:
+            log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
+                f"coarse mode h_heldout ({time.time() - t:.1f} s)")
         self.encoder = make_encoder(device=device)
         if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
             ck = None if settings.MATCHER == "xoftr" else os.path.join(settings.MINIMA_WEIGHTS, "minima_xoftr.ckpt")
@@ -178,8 +190,14 @@ class Localiser:
         else:
             self.matcher = MinimaMatcher(settings.MATCHER, device)
         self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
-        self.reranker = make_reranker(self.maps, device, self.cancel)
-        self.dsmac = make_dsmac(self.maps, device, self.cancel)
+        if settings.COARSE == "h_heldout":
+            from .hh.pipeline import HHCoarse
+            self.hh = HHCoarse(pre, tiles, self.index, self.maps, map_dir, device=pick_device(device), log=log,
+                               cancel=self.cancel)
+            self.reranker = self.dsmac = None
+        else:
+            self.reranker = make_reranker(self.maps, device, self.cancel)
+            self.dsmac = make_dsmac(self.maps, device, self.cancel)
         warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
         if settings.MATCHER2:
@@ -207,7 +225,10 @@ class Localiser:
     def candidates(self, q, lat_sc, lon_sc, info=None):
         """(level, [(lat, lon, cosine)]): the top TOP_K after NMS, reranked from the top RERANK_N when RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
-        that of its nearest indexed tile)."""
+        that of its nearest indexed tile). COARSE "h_heldout": sd/hh/pipeline.HHCoarse (its own pool and rerank)."""
+        if self.hh is not None:
+            g, cands = self.hh.candidates(q, lat_sc, lon_sc, info, self._mark)
+            return g, cands[:settings.TOP_K]
         g = min(self.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
         lats, lons, toks = self.by_level[g]
         tile_m = settings.TILE_PX * g
