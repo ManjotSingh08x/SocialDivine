@@ -486,4 +486,71 @@ def test_analysis_exporter_taxonomy_and_fail_flags():
     ) == "descriptor_matching_failure"
 
 
+def test_pnp_pose_recovers_true_camera_despite_corrupted_imu_and_dem_relief():
+    from pnp_pose import (
+        R_BODY_FROM_CAM,
+        body_to_ned,
+        northup_match_to_undistorted_uv,
+        solve_pnp_pose,
+    )
+
+    K = np.array([[202.41, 0.0, 163.49], [0.0, 202.30, 121.69], [0.0, 0.0, 1.0]], dtype=np.float64)
+    # True 3D camera pose (tilted 15 deg, 800 m AGL over local terrain)
+    lat_c, lon_c, z_ref = 27.10, 71.47, 195.0
+    C_true = np.array([15.0, -22.0, -800.0], dtype=np.float64)  # N, E, D
+    R_cam2ned_true = body_to_ned(135.0, 8.0, -13.0) @ R_BODY_FROM_CAM
+    R_cw_true = R_cam2ned_true.T
+
+    # 80 3D ground points with +/- 30 m terrain elevation relief
+    rng = np.random.default_rng(7)
+    N_pts = rng.uniform(-450.0, 450.0, size=80)
+    E_pts = rng.uniform(-450.0, 450.0, size=80)
+    D_pts = rng.uniform(-30.0, 30.0, size=80)  # real 60 m terrain relief!
+    X_w = np.stack([N_pts, E_pts, D_pts], axis=-1)
+
+    # Project into true undistorted thermal sensor
+    X_cam = (X_w - C_true[None, :]) @ R_cw_true.T
+    assert np.all(X_cam[:, 2] > 100.0)
+    u_true = K[0, 0] * (X_cam[:, 0] / X_cam[:, 2]) + K[0, 2]
+    v_true = K[1, 1] * (X_cam[:, 1] / X_cam[:, 2]) + K[1, 2]
+    uv_true = np.stack([u_true, v_true], axis=-1)
+
+    # Now construct a CORRUPTED IMU north-up warp (yaw +4 deg, pitch +3.5 deg, roll -3 deg, alt +25 m)
+    yaw_imu, pitch_imu, roll_imu, agl_imu = 139.0, 11.5, -16.0, 825.0
+    R_cam2ned_imu = body_to_ned(yaw_imu, pitch_imu, roll_imu) @ R_BODY_FROM_CAM
+    # Forward-map uv_true onto the corrupted IMU flat plane at D = agl_imu (exact inverse of query.north_up)
+    rays_cam = np.stack([(u_true - K[0, 2]) / K[0, 0], (v_true - K[1, 2]) / K[1, 1], np.ones_like(u_true)], axis=-1)
+    rays_ned_imu = rays_cam @ R_cam2ned_imu.T
+    N_nom = rays_ned_imu[:, 0] * agl_imu / rays_ned_imu[:, 2]
+    E_nom = rays_ned_imu[:, 1] * agl_imu / rays_ned_imu[:, 2]
+
+    gq = 4.0
+    e_min, n_max = -1000.0, 1000.0
+    wo, ho = 500, 500
+    rw, rh = 384, 384
+    xq = (E_nom - e_min) / gq - 0.5
+    yq = (n_max - N_nom) / gq - 0.5
+    sx, sy = rw / wo, rh / ho
+    p0_match = np.stack([(xq + 0.5) * sx - 0.5, (yq + 0.5) * sy - 0.5], axis=-1)
+    qinfo = {"shape": (ho, wo), "gsd": gq, "extent_m": (e_min, 1000.0, -1000.0, n_max)}
+
+    # 1) Verify northup_match_to_undistorted_uv cancels corrupted IMU identically (< 1e-6 px!)
+    uv_rec = northup_match_to_undistorted_uv(p0_match, qinfo, rw, rh, K, R_cam2ned_imu, agl_imu)
+    assert float(np.max(np.abs(uv_rec - uv_true))) < 1e-6
+
+    # 2) Verify unconstrained 6-DoF PnP recovers true 3D camera center to < 0.05 m despite IMU bias & 60m DEM relief!
+    res = solve_pnp_pose(
+        X_w, uv_rec, K, lat_c, lon_c, z_ref,
+        homog_lat=lat_c, homog_lon=lon_c,
+        yaw_imu_deg=yaw_imu, pitch_imu_deg=pitch_imu, roll_imu_deg=roll_imu,
+        alt_agl_meta_m=agl_imu, takeoff_dem_m=z_ref, mode="pnp_lm",
+    )
+    assert res.ok and res.used_pnp
+    assert abs(res.cam_n_m - C_true[0]) < 0.05
+    assert abs(res.cam_e_m - C_true[1]) < 0.05
+    assert abs(res.cam_agl_m - (-C_true[2])) < 0.05
+    assert res.reproj_med_px < 1e-3
+
+
+
 

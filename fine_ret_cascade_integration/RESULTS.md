@@ -207,3 +207,29 @@ Every table is followed by a plain-English **Table explanation**.
 - [Verified True-Point Inlier Coverage (`test-320`)](results/test320/plots/plot_verified_inlier_coverage.png)
 - [5-Segment Stage Waterfall & Jetson Latency Frontier (`test-320`)](results/test320/plots/plot_stage_waterfall_and_latency.png)
 - [XoFTR Valid-Competitor Ratio Separation (`test-320`)](results/test320/plots/plot_xoftr_ratio_separation.png)
+
+---
+
+## 3. `T6`: Calibrated 6-DoF PnP + Open-Source Copernicus GLO-30 DEM (Frozen Single-Shot Held-Out `test-320`)
+
+- **Frozen `T6` Manifest:** `frozen/t6_pnp_dem_test320_manifest.json` (`manifest_sha256 = 612599ced3118b7264028f15954b1af580315711a9a12a6dedb02c4b2167f2e2`)
+- **DEM Source:** Copernicus GLO-30 (`30 m` COG, `N27 E071`, public AWS Open Data, EGM2008; flight-area terrain `159.0–225.5 m`, median `194.2 m` matching `alt_takeoff_pt_dem = 191 m`).
+- **Method (`pnp_pose.py`):** Analytically inverts `query.north_up()` + `resize_query()` back to exact undistorted `320×256` thermal sensor pixels (cancelling IMU `yaw`/`pitch`/`roll`/`alt` errors), maps `T3`'s verified satellite inliers to 3D local NED `(N, E, -(z_dem − z_ref))`, and solves 6-DoF pose (`cv2.solvePnPRansac` + `cv2.solvePnPRefineLM`, gated by reprojection error `≤ 2.5` px, relative altitude diff `≤ 25%`, rotation diff `≤ 15°`, shift `≤ 200 m`). Zero extra GPU time, `0 MB` extra GPU RAM, `3.64 ms` CPU per answered run.
+
+### 3.1 Tuning (`180` Frames = `360` Runs) & Held-Out `test-320` (`320` Frames = `640` Runs) Results
+
+| Config | Plain-English Pipeline | Tune Avg (`360`) | Held-Out `test-320` Avg (`640`) | `test-320` Δ vs `T3` (`95%` CI) | `test-320` Δ vs `T0a` | `test-320` Δ vs `T0c` | `test-320` `≤ 1σ` (`+10`) | `test-320` Med Err (m) | `test-320` Severe Wrong | `<300 m` | `300–800 m` | `800–1,200 m` | `≥1,200 m` | Tilt `> 10°` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `T0a` | SuperPoint + MINIMA-LG (`50%` pad) | `2.756` | `2.623` | `-3.913` | `+0.000` | `-2.769` | `20.47%` | `8.50` | `0.00% (0)` | `3.61` | `4.08` | `2.10` | `0.42` | — |
+| `T0c` | Official DISK + LG (`10%` pad) | `5.175` | `5.392` | `-1.144` | `+2.769` | `+0.000` | `39.53%` | `10.30` | `0.00% (0)` | `5.61` | `8.11` | `4.45` | `2.29` | — |
+| `T3` | Epipolar `p100` 9L + `5%` Refit + `B_INSIDE` + `1.5×` (`k2=4`) | `6.897` | `6.536` | `+0.000` | `+3.913` | `+1.144` | `47.97%` | `12.00` | `0.47% (3)` | `6.34` | `8.26` | `6.28` | **`4.63`** | `4.53` |
+| `T6_flat` | `T3` + 6-DoF PnP Flat (`z = 0`, no DEM, gated) | `7.192` | `6.972` | `+0.436` `[+0.155, +0.708]` | `+4.349` | `+1.580` | `55.00%` | `10.17` | `0.47% (3)` | `6.80` | `8.88` | `7.28` | `4.60` | `5.72` |
+| **`T6`** | **`T3` + 6-DoF PnP + Copernicus GLO-30 DEM (Gated)** | **`7.603`** | **`7.148`** | **`+0.612` `[+0.312, +0.902]`** | **`+4.525`** | **`+1.756`** | **`59.06%`** | **`8.37`** | **`0.47% (3)`** | **`7.43`** | **`9.26`** | **`7.35`** | `4.29` | **`6.01`** |
+| `T6_map` | `T3` + Huber MAP-PnP + Copernicus GLO-30 DEM (`σZ=25m, σT=10°`) | `7.603` | `7.139` | `+0.603` `[+0.298, +0.894]` | `+4.516` | `+1.747` | `59.06%` | `8.47` | `0.47% (3)` | `7.43` | `9.29` | `7.35` | `4.22` | `6.04` |
+
+**Table explanation:**
+- _Config / Plain-English Pipeline_: Frozen baseline (`T0a`, `T0c`, `T3`) and frozen 6-DoF PnP variants (`T6_flat` DEM control, primary `T6` gated LM PnP + Copernicus GLO-30 DEM, and `T6_map` Huber MAP-PnP + DEM).
+- _Tune Avg / Held-Out `test-320` Avg / `test-320` Δ vs `T3`_: Mean competition score on `[-20, +10]` across `360` tuning runs and `640` single-shot held-out runs, with `2,000`-resample paired frame-level bootstrap `95%` CIs (`P(T6 ≥ T3) = 100.0%`; pure DEM contribution `T6 − T6_flat = +0.177`, `P = 95.25%`).
+- _`≤ 1σ` / Med Err / Severe Wrong_: `T6` increased `+10` accuracy by `+11.09%` (`47.97% → 59.06%`), cut median localization error by `30.2%` (`12.00 m → 8.37 m`), and introduced `0` new severe errors (`3 / 640`).
+- _Altitude Bands & Tilt `> 10°`_: `T6` gained **`> +1.00` pt in every band below `1,200 m`** (`<300 m: +1.09`, `300–800 m: +1.00` to **`9.26`**, `800–1,200 m: +1.07`) and **`+1.48` pts on oblique `> 10°` tilt frames (`4.53 → 6.01`)**. At `≥ 1,200 m` (`4.63 → 4.29`), flat-terrain relief/altitude ratio is `< 3%`, where pure 6-DoF PnP has mild tilt–translation noise (a clean future ablation is applying `T6` PnP up to `1,200 m` or regularizing high-altitude tilt).
+
