@@ -260,6 +260,52 @@ def test_retrieval_maths_injected_descriptors():
     assert ident >= 0.95 * len(frames) and eq >= 0.995 * tot, (ident, eq, tot)
 
 
+def test_dsmac_interleave_injected():
+    """DSMAC (cre/dsmac.py copy) + il_8 with the reference's own inputs (cached native@cover preview as template,
+    retrieval list from the cached descriptors) at 1.6 m/px = the offline c2_heldout:dsmac pool (built from the same
+    cached inputs at 1.6): identical 128-lists on every cached frame >= 300 m (30/30 measured). Map renders depend on
+    the OpenCV version (4.11: 25/30), so this needs 5.x."""
+    if not CV5:
+        pytest.skip(NEED_CV5)
+    need(REF_PRE, OFFLINE_CSV, os.path.join(REF, "queries", "native@cover"), settings.MAP_DIR)
+    import torch
+    from hheld_common import REF_EXT, load_frames
+    from sd.hh import dsmac as D
+    from sd.mapsrc import MapSet
+    off = read_pool(OFFLINE_CSV, "c2_heldout:dsmac")
+    tiles = np.load(os.path.join(REF_PRE, "tiles.npy"))
+    tokens = {p: np.load(P.token_file(REF_PRE, "heldout", p), mmap_mode="r") for p in P.PARTS}
+    with np.load(P.means_file(REF_PRE, "heldout")) as z:
+        mu = {p: {float(g): m for g, m in zip(z["levels"], z[p])} for p in P.PARTS}
+    idx = P.HHIndex(tiles, tokens, mu, P.load_query_means("heldout"), settings.HH_PART_WEIGHTS)
+    q = {p: np.load(os.path.join(REF, "ext_queries", n, "native@cover.npz")) for p, n in REF_EXT["heldout"].items()}
+    q = {p: {str(k): v.astype(np.float32) for k, v in zip(z["frame_ids"], z["desc"])} for p, z in q.items()}
+    maps = MapSet.from_index(json.load(open(os.path.join(REF_PRE, "index.json"))), None, REF_PRE)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    n = ident = 0
+    for f in load_frames(REF, "test"):
+        cp = os.path.join(REF, "queries", "native@cover", f["frame_id"] + ".npz")
+        if not os.path.exists(cp) or f["alt"] < 300:
+            continue
+        c = np.load(cp)
+        g, pv, pm = float(c["level"]), c["preview"], c["preview_valid"].astype(bool)
+        _, e, nn, _ = idx.retrieve({p: q[p][f["frame_id"]] for p in P.PARTS}, g, f["lat_sc"], f["lon_sc"],
+                                   (f["centre_off_e"], f["centre_off_n"]), settings.HH_LIST)
+        args = (maps, pv, pm, g, f["lat_sc"], f["lon_sc"], f["centre_off_e"], f["centre_off_n"])
+        ds = D.correlate_disc(*args, ("orient",), 1.6, dev, rendered=D.render_disc(*args, 1.6))
+        pe, pn, _ = D.disc_peaks(ds, "orient", D.MAX_PEAKS, separable=True)
+        del ds
+        oe, on, _ = P.interleave(e, nn, pe, pn, 8, settings.TILE_PX * g, settings.HH_LIST)
+        ol = list(zip(np.round(oe[:128], 2), np.round(on[:128], 2)))
+        rl = positions(off[f["frame_id"]])
+        n += 1
+        ident += len(ol) == len(rl) and all(abs(a[0] - b[0]) <= 0.011 and abs(a[1] - b[1]) <= 0.011
+                                            for a, b in zip(ol, rl))
+    if n == 0:
+        pytest.skip("no cached preview of a frame >= 300 m")
+    assert ident == n, (ident, n)
+
+
 # ------------------------------------------------------------------ full test320 run (tools/hheld_eval.py output)
 def _eval():
     need(os.path.join(EVAL, "candidates.csv"), os.path.join(EVAL, "done.txt"), BASE_CSV, DSMAC_CSV)
