@@ -24,14 +24,22 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 import numpy as np
 
 
+B_INLIERS = 1
+B_INSIDE = 8
+
+
 @dataclass(frozen=True)
 class CascadeConfig:
-    """Operating point for Stage 1 (DISK+LG) -> Stage 2 (XoFTR) cascade."""
+    """Operating point for Stage 1 (DISK+LG) -> Stage 1b (0ms 2-tier gate) -> Stage 2 (Smart-4 XoFTR)."""
     stage1_k: int = 16
-    stage1_thr: int = 80       # 80 for lg_disk_epipolar_v1; 120 for lg_disk_pilot_p67
-    fallback_k: int = 4
+    stage1_thr: int = 80                 # 80 for lg_disk_epipolar_v1; 120 for lg_disk_pilot_p67
+    stage1_b_inside_thr: Optional[int] = 100  # Allow fail==B_INSIDE (nadir outside tile) when inliers >= 100
+    stage1_tier2_thr: Optional[int] = 40      # 0ms Tier-1b max_inliers threshold if all k=16 fail stage1_thr
+    stage1_tier2_min_ratio: float = 2.0       # 0ms Tier-1b top1/top2 inlier ratio gate
+    fallback_k: int = 4                       # Hard Jetson cap: strictly <= 4 tiles for XoFTR
     fallback_thr: int = 25
     fallback_min_ratio: float = 1.4
+    smart_fallback_selection: bool = True     # Promote tiles with Stage-1 n_matches > 0 into the <=4 XoFTR budget
 
 
 @dataclass(frozen=True)
@@ -122,24 +130,162 @@ def select_stage2_xoftr(
     )
 
 
+def select_stage1_tier2(
+    z: Mapping[str, Any],
+    k_cap: int = 16,
+    thr: Optional[int] = 40,
+    min_ratio: float = 2.0,
+    b_inside_thr: Optional[int] = 100,
+) -> Optional[CascadeDecision]:
+    """Zero-cost Stage-1b recovery over the already-evaluated top `k_cap` Stage-1 candidates.
+
+    1. High-inlier `B_INSIDE` (`fail == 8`) rescue: on high-altitude oblique frames the
+       drone nadir can project slightly outside the satellite tile even with >=100 clean
+       inliers and valid scale/rotation.
+    2. Ratio-gated lower threshold (`inliers >= thr` and `top1 / max(1, top2) >= min_ratio`).
+    """
+    inliers_all = np.asarray(z["inliers"], dtype=np.float64)
+    n = min(int(k_cap), len(inliers_all))
+    if n <= 0:
+        return None
+    fail = np.asarray(z["fail"][:n], dtype=np.int64)
+    inls = np.nan_to_num(inliers_all[:n], nan=0.0)
+    est_lat = np.asarray(z["est_lat"][:n], dtype=np.float64)
+    est_lon = np.asarray(z["est_lon"][:n], dtype=np.float64)
+    finite = np.isfinite(est_lat) & np.isfinite(est_lon) & (np.abs(est_lat) <= 90.0) & (np.abs(est_lon) <= 180.0)
+
+    if b_inside_thr is not None:
+        f8 = finite & (fail == B_INSIDE) & (inls >= float(b_inside_thr))
+        hits8 = np.flatnonzero(f8)
+        if len(hits8) > 0:
+            j = int(hits8[int(np.argmax(inls[hits8]))])
+            return CascadeDecision(
+                answered=True,
+                stage="stage1_b_inside",
+                cand_index=j,
+                inliers=int(inls[j]),
+                est_lat=float(est_lat[j]),
+                est_lon=float(est_lon[j]),
+            )
+
+    if thr is not None:
+        ok = finite & (fail >= 0) & ((fail & ~B_INLIERS) == 0) & (inls >= float(thr))
+        hits = np.flatnonzero(ok)
+        if len(hits) > 0:
+            j = int(hits[int(np.argmax(inls[hits]))])
+            finite_inls = np.sort(np.where(finite, inls, 0.0))[::-1]
+            top1 = float(finite_inls[0]) if len(finite_inls) >= 1 else 0.0
+            top2 = float(finite_inls[1]) if len(finite_inls) >= 2 else 0.0
+            ratio = top1 / max(1.0, top2)
+            if float(inls[j]) == top1 and ratio >= float(min_ratio):
+                return CascadeDecision(
+                    answered=True,
+                    stage="stage1_tier2",
+                    cand_index=j,
+                    inliers=int(inls[j]),
+                    est_lat=float(est_lat[j]),
+                    est_lon=float(est_lon[j]),
+                    top1_top2_ratio=ratio,
+                )
+    return None
+
+
+def select_smart_fallback_indices(
+    n_matches: Optional[Sequence[float]],
+    inliers: Optional[Sequence[float]] = None,
+    k_cap: int = 16,
+    fallback_k: int = 4,
+) -> list[int]:
+    """Select at most `fallback_k` (default 4) candidate indices from `0..k_cap-1` for XoFTR.
+
+    Promotes any tile where Stage 1 found `n_matches > 0` (sorted by `(n_matches, inliers)`),
+    then fills remaining slots up to `fallback_k` in coarse-rank order. Strictly caps output
+    length to `min(fallback_k, k_cap)` so Jetson fallback latency never exceeds 4 tiles.
+    """
+    n = int(k_cap)
+    cap = min(int(fallback_k), n)
+    if cap <= 0:
+        return []
+    if n_matches is None:
+        return list(range(cap))
+    nm = np.nan_to_num(np.asarray(n_matches[:n], dtype=np.float64), nan=0.0)
+    inl = (
+        np.nan_to_num(np.asarray(inliers[:n], dtype=np.float64), nan=0.0)
+        if inliers is not None
+        else np.zeros(len(nm), dtype=np.float64)
+    )
+    pos = sorted(
+        [i for i in range(len(nm)) if nm[i] > 0.0],
+        key=lambda i: (float(nm[i]), float(inl[i])),
+        reverse=True,
+    )
+    out: list[int] = []
+    for i in pos + list(range(n)):
+        if i not in out:
+            out.append(i)
+        if len(out) == cap:
+            break
+    return out
+
+
 def decide_from_caches(
     z_stage1: Mapping[str, Any],
     z_fallback: Optional[Mapping[str, Any]],
     cfg: CascadeConfig = CascadeConfig(),
 ) -> CascadeDecision:
-    """Evaluate the strict Stage 1 (k=16) -> Stage 2 XoFTR (k=4) cascade on cached outputs."""
+    """Evaluate Stage 1 (k=16) -> 0ms Stage 1b -> Smart-4 XoFTR (strictly <= 4 tiles) on cached outputs."""
     d1 = select_stage1(z_stage1, k_cap=cfg.stage1_k, thr=cfg.stage1_thr)
     if d1 is not None:
         return d1
+    d1b = select_stage1_tier2(
+        z_stage1,
+        k_cap=cfg.stage1_k,
+        thr=cfg.stage1_tier2_thr,
+        min_ratio=cfg.stage1_tier2_min_ratio,
+        b_inside_thr=cfg.stage1_b_inside_thr,
+    )
+    if d1b is not None:
+        return d1b
     if z_fallback is not None:
-        d2 = select_stage2_xoftr(
-            z_fallback,
-            k_cap=cfg.fallback_k,
-            thr=cfg.fallback_thr,
-            min_ratio=cfg.fallback_min_ratio,
-        )
-        if d2 is not None:
-            return d2
+        n1 = min(int(cfg.stage1_k), len(z_stage1["inliers"]))
+        if cfg.smart_fallback_selection and "n_matches" in z_stage1:
+            fb_idxs = select_smart_fallback_indices(
+                z_stage1["n_matches"],
+                z_stage1.get("inliers"),
+                k_cap=min(n1, len(z_fallback["inliers"])),
+                fallback_k=cfg.fallback_k,
+            )
+            z_sub = {
+                "inliers": np.asarray(z_fallback["inliers"])[fb_idxs],
+                "fail": np.asarray(z_fallback["fail"])[fb_idxs],
+                "est_lat": np.asarray(z_fallback["est_lat"])[fb_idxs],
+                "est_lon": np.asarray(z_fallback["est_lon"])[fb_idxs],
+            }
+            d2 = select_stage2_xoftr(
+                z_sub,
+                k_cap=len(fb_idxs),
+                thr=cfg.fallback_thr,
+                min_ratio=cfg.fallback_min_ratio,
+            )
+            if d2 is not None:
+                return CascadeDecision(
+                    answered=True,
+                    stage=d2.stage,
+                    cand_index=int(fb_idxs[d2.cand_index]),
+                    inliers=d2.inliers,
+                    est_lat=d2.est_lat,
+                    est_lon=d2.est_lon,
+                    top1_top2_ratio=d2.top1_top2_ratio,
+                )
+        else:
+            d2 = select_stage2_xoftr(
+                z_fallback,
+                k_cap=cfg.fallback_k,
+                thr=cfg.fallback_thr,
+                min_ratio=cfg.fallback_min_ratio,
+            )
+            if d2 is not None:
+                return d2
     return CascadeDecision(
         answered=False,
         stage="rejected",
@@ -160,12 +306,16 @@ def run_live_cascade(
 
     - Evaluates `eval_stage1_one(cand)` one by one up to `cfg.stage1_k` (default 16)
       and stops immediately on the first accepted candidate (never calling Stage 2).
-    - Only if ALL `cfg.stage1_k` candidates are rejected, calls `eval_fallback_batch`
-      on ONLY `candidates[:cfg.fallback_k]` (default top-4).
+    - If all `cfg.stage1_k` candidates fail Stage 1a, checks 0ms Stage 1b (`B_INSIDE >= 100`
+      or `inliers >= 40` with `top1/top2 >= 2.0`) on the already-computed results.
+    - Only if still rejected, selects strictly `<= cfg.fallback_k` (default 4) candidates
+      via `select_smart_fallback_indices` and calls `eval_fallback_batch` on those tiles.
     """
     n1 = min(int(cfg.stage1_k), len(candidates))
+    s1_results = []
     for i in range(n1):
         r = eval_stage1_one(candidates[i])
+        s1_results.append(r)
         ok = _valid_mask(
             np.array([r["fail"]]),
             np.array([r["inliers"]]),
@@ -183,7 +333,31 @@ def run_live_cascade(
                 est_lon=float(r["est_lon"]),
             )
 
-    top_fb = list(candidates[: min(int(cfg.fallback_k), len(candidates))])
+    if s1_results:
+        z_s1 = {
+            "fail": np.array([r["fail"] for r in s1_results], dtype=np.int64),
+            "inliers": np.array([r["inliers"] for r in s1_results], dtype=np.float64),
+            "est_lat": np.array([r["est_lat"] for r in s1_results], dtype=np.float64),
+            "est_lon": np.array([r["est_lon"] for r in s1_results], dtype=np.float64),
+        }
+        d1b = select_stage1_tier2(
+            z_s1,
+            k_cap=len(s1_results),
+            thr=cfg.stage1_tier2_thr,
+            min_ratio=cfg.stage1_tier2_min_ratio,
+            b_inside_thr=cfg.stage1_b_inside_thr,
+        )
+        if d1b is not None:
+            return d1b
+
+    if cfg.smart_fallback_selection and s1_results and any("n_matches" in r for r in s1_results):
+        n_matches = [float(r.get("n_matches", 0.0)) for r in s1_results]
+        inliers = [float(r.get("inliers", 0.0)) for r in s1_results]
+        fb_idxs = select_smart_fallback_indices(n_matches, inliers, k_cap=n1, fallback_k=cfg.fallback_k)
+    else:
+        fb_idxs = list(range(min(int(cfg.fallback_k), len(candidates))))
+
+    top_fb = [candidates[i] for i in fb_idxs]
     if not top_fb:
         return CascadeDecision(False, "rejected", -1, 0, float("nan"), float("nan"))
 
@@ -195,7 +369,15 @@ def run_live_cascade(
         min_ratio=cfg.fallback_min_ratio,
     )
     if d2 is not None:
-        return d2
+        return CascadeDecision(
+            answered=True,
+            stage=d2.stage,
+            cand_index=int(fb_idxs[d2.cand_index]),
+            inliers=d2.inliers,
+            est_lat=d2.est_lat,
+            est_lon=d2.est_lon,
+            top1_top2_ratio=d2.top1_top2_ratio,
+        )
     return CascadeDecision(False, "rejected", -1, 0, float("nan"), float("nan"))
 
 
