@@ -437,6 +437,11 @@ class Localiser:
                 tried.append(self._tup(k, r))
             pick, r12 = fallback_pick(res3, settings.FALLBACK_MIN_INLIERS, settings.FALLBACK_MIN_RATIO)
             info["fallback_ratio"] = None if r12 != r12 else round(r12, 3)
+            if pick is not None and settings.FALLBACK_PNP_VETO and q["agl"] < settings.FALLBACK_PNP_VETO_MAX_ALT_M:
+                veto = self._pnp_veto(meta, q, res3[pick])
+                if veto is not None:
+                    info["fallback_veto"] = veto
+                    pick = None
             if pick is not None:
                 ans, by = dict(res3[pick], ok=True, fail=[]), settings.MATCHER + "_fallback"
         info.update(tried2=tried2, tried_up=tried_up, tried=tried, schedule="akul_final")
@@ -471,6 +476,25 @@ class Localiser:
                 info["pnp"] = (False, f"error {type(e).__name__}: {e}", 0.0)
             self._mark("pnp", t)
         return out
+
+    def _pnp_veto(self, meta, q, r):
+        """FALLBACK_PNP_VETO: PnP (sd/pnp.py, the T6 gates) on a stage-3 fallback pick's homography inliers. The pick is
+        refused when the pose those inliers imply fails a gate (altitude vs metadata, attitude vs IMU, reprojection,
+        shift): a tile that only looks alike gives a camera at the wrong height or attitude. Returns the reason
+        (refused) or None (kept; also when PnP is off, has no inliers or raises)."""
+        if self.pnp is None or "_p0" not in r:
+            return None
+        G, lat_c, lon_c = r["_crop"]
+        t = time.time()
+        try:
+            pr = self.pnp(meta, q["info"], G["rw"], G["rh"], r["_p0"], r["_p1"], G["g_m"], G["wc"], G["hc"], lat_c,
+                          lon_c, r["lat"], r["lon"])
+        except Exception as e:
+            log(f"fallback PnP veto: {type(e).__name__}: {e} (pick kept)")
+            return None
+        finally:
+            self._mark("veto", t)
+        return None if pr.used_pnp else pr.reason
 
     def _fallback_study(self, meta, q, g, cands, lat_sc, lon_sc):
         """FALLBACK_STUDY (offline tuning only, never in a timed run): stage 3 + fallback_pick on every window of 4
