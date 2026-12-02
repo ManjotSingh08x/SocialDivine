@@ -113,5 +113,5 @@ n=$(($(wc -l < "$IN/metadata.csv") - 1))
 
 step "6. score"
 if python3 "$S/endterm/e2e/score.py" "$IN/metadata.csv" out/results.csv run.log --json summary.json; then
-  ok "format and 30 s deadline"; else bad "format or deadline (summary.json)"; fi
+  ok "output format, 30 s deadline, solution started"; else bad "output checks (errors in summary.json)"; fi
 finish
