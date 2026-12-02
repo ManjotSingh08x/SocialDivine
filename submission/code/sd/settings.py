@@ -45,6 +45,8 @@ FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (di
 # test 0/38 false positives with no right tile in the top 4).
 FALLBACK_MIN_INLIERS = 25
 FALLBACK_MIN_RATIO = 1.4
+FALLBACK_STUDY = False               # offline tuning only (sd/localise._fallback_study): stage 3 on every window of 4
+FALLBACK_STUDY_K = 16                # coarse candidates (first FALLBACK_STUDY_K), logged as info["s3_study"]
 
 # ---- FINE_SCHEDULE "akul_final": Akul's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
 # his test320 numbers were measured with (uncommitted /tmp/run_test320_rogue_final.py + score_ood_champion.py, cache
@@ -325,6 +327,14 @@ DEADLINE_S = 29.0                    # start a candidate only if elapsed + the s
 HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if nothing accepted) whatever localise is
                                      # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
                                      # frames. Orin syn400 had 4 late answers (33-38 s) without it
+
+# ---- diagnostics (sd/diag.py; logging only, answers do not depend on these) --------------------------------------
+DIAG = True                          # per-frame info["diag"]: memory / allocator / map-read timing / kernel counters
+DIAG_SLOW_READ_S = 0.5               # a map read slower than this is listed in info["diag"]["slow_reads"]
+DIAG_WATCH_READ_S = 2.0              # a map read running this long: one "[diag] stall" snapshot (stacks, tasks, vmstat)
+DIAG_WATCH_AGAIN_S = 5.0             # ... and a second one this much later if still running
+DIAG_WATCH_FRAME_S = 8.0             # no stage of the frame ended for this long: snapshot
+DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvMap ...) timed into info["diag"]["stderr"]
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
