@@ -76,3 +76,34 @@ def test_diag_frame_record_without_cuda():
     diag.frame_idle()
     d = info["diag"]
     assert d["reads"] >= 1 and "vm" in d and "host_mb" in d
+
+
+def test_pyramid_in_ram_renders_identically(tmp_path):
+    """MapSource with PYRAMID_IN_RAM renders bit-identically to the memory-mapped pyramid (synthetic GeoTIFF)."""
+    import rasterio
+    from rasterio.transform import from_origin
+    from sd import mapsrc
+    rng = np.random.default_rng(1)
+    W = H = 2048
+    tif = tmp_path / "m.tif"
+    with rasterio.open(tif, "w", driver="GTiff", width=W, height=H, count=1, dtype="uint16", nodata=0,
+                       crs="EPSG:32642", transform=from_origin(735400.0, 3014400.0, 0.28, 0.28), tiled=True) as d:
+        d.write(rng.integers(1, 4000, (1, H, W), dtype=np.uint16))
+    pyr = {}
+    for f in (4, 8, 16):
+        a = rng.integers(0, 256, (H // f, W // f), dtype=np.uint8)
+        pyr[f] = str(tmp_path / f"p{f}.npy")
+        np.save(pyr[f], a)
+    old = settings.PYRAMID_IN_RAM
+    try:
+        out = []
+        for flag in (False, True):
+            settings.PYRAMID_IN_RAM = flag
+            ms = mapsrc.MapSet([mapsrc.MapSource(str(tif), (100.0, 3000.0), pyr)])
+            assert isinstance(ms.sources[0].pyramid[4], np.memmap) != flag
+            lat0, lon0 = ms.sources[0].bounds_wgs84[1] + 0.0015, ms.sources[0].bounds_wgs84[0] + 0.0015
+            out.append([ms.render(lat0, lon0, g, 300, 200) for g in (0.3, 0.8, 1.5, 2.5, 4.0)])
+        for (i0, v0), (i1, v1) in zip(*out):
+            assert np.array_equal(i0, i1) and np.array_equal(v0, v1)
+    finally:
+        settings.PYRAMID_IN_RAM = old

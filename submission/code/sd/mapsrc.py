@@ -73,10 +73,17 @@ class MapSource:
         w, s, e, n = transform_bounds(self.crs, geo.WGS84, *self.ds.bounds, densify_pts=21)
         self.bounds_wgs84 = (w, s, e, n)
         self.stretch = stretch or compute_stretch(self.ds, self.bands, self.nodata)
-        self.pyramid = {}  # factor -> np.memmap (H/f, W/f) uint8; 0 = no data, 1..255 = 0..1
+        self.pyramid = {}  # factor -> (H/f, W/f) uint8 (np.memmap, or in RAM); 0 = no data, 1..255 = 0..1
         for f, p in (pyramid or {}).items():
             if os.path.isfile(p):
-                self.pyramid[int(f)] = np.load(p, mmap_mode="r")
+                if settings.PYRAMID_IN_RAM:
+                    # the same bytes, read once at start-up: a render never waits on a page fault into the file
+                    # (Orin: single NVMe reads stalled 20-24 s inside the pyramid memmap, sd/hostmem.py)
+                    self.pyramid[int(f)] = np.load(p)
+                    from .hostmem import drop_file_cache
+                    drop_file_cache([p])                 # the copy in RAM replaces the page-cache copy
+                else:
+                    self.pyramid[int(f)] = np.load(p, mmap_mode="r")
 
     # -- reading -----------------------------------------------------------
     def _native(self, c0, r0, c1, r1, q):
