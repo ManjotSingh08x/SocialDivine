@@ -233,3 +233,74 @@ Every table is followed by a plain-English **Table explanation**.
 - _`≤ 1σ` / Med Err / Severe Wrong_: `T6` increased `+10` accuracy by `+11.09%` (`47.97% → 59.06%`), cut median localization error by `30.2%` (`12.00 m → 8.37 m`), and introduced `0` new severe errors (`3 / 640`).
 - _Altitude Bands & Tilt `> 10°`_: `T6` gained **`> +1.00` pt in every band below `1,200 m`** (`<300 m: +1.09`, `300–800 m: +1.00` to **`9.26`**, `800–1,200 m: +1.07`) and **`+1.48` pts on oblique `> 10°` tilt frames (`4.53 → 6.01`)**. At `≥ 1,200 m` (`4.63 → 4.29`), flat-terrain relief/altitude ratio is `< 3%`, where pure 6-DoF PnP has mild tilt–translation noise (a clean future ablation is applying `T6` PnP up to `1,200 m` or regularizing high-altitude tilt).
 
+
+---
+
+## 4. `T7`: Self-Supervised Boresight Free-Z MAP-PnP + Ratio `B_INSIDE` + Flat-Field `1.5×` Fallback (Frozen Single-Shot Held-Out `test-320`)
+
+- **Frozen `T7` Manifest:** `frozen/t7_test320_manifest.json` (`manifest_sha256 = f48b9bde772ff043a0aa5aecb6c984454fff9c72fc15f9e1171d41ace1891492`)
+- **Promoted Components Over `T6` (`run_t7_pipeline.py`):**
+  - `B2`: Self-supervised camera-to-IMU boresight (`+0.5751°` pitch, `-0.2702°` roll, calibrated strictly on `tune < 1,200 m` with zero GT) + Free-Z 6-DoF Huber MAP-PnP (`inv_sigma_tilt = 1500 px/rad`, yaw `10×` looser).
+  - `B4`: `0 ms` ratio-gated `B_INSIDE` post-check (`top1 / top2 ≥ 2.0`).
+  - `B3`: `0 MB` extra RAM Stage-2b Gaussian flat-field (`sigmaX = 31`) + CLAHE (`2.5`) `1.5×` top-4 fallback (`thr = 60`, `+1.60 s` worst case → `9.20 s ≪ 24.0 s`).
+- **Caveat:** `T7`'s boresight (`+0.5751°, -0.2702°`) is specific to the Pokhran UAV's physical camera mount and degrades on a differently mounted unseen drone; `T7` also retained `T6`'s `3 / 640` severe `-20` wrong answers.
+
+| Config | Plain-English Pipeline | Tune Avg (`360`) | Held-Out `test-320` Avg (`640`) | `test-320` Δ vs `T6` (`95%` CI) | `test-320` `≤ 1σ` (`+10`) | `test-320` Med Err (m) | `test-320` Severe Wrong | `<300 m` | `300–800 m` | `800–1,200 m` | `≥1,200 m` | Orin NX Fine Worst |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `T6` | `T3` + unconstrained 6-DoF PnP + GLO-30 DEM | `7.603` | `7.148` | `+0.000` | `59.06%` | `8.37` | `0.47% (3)` | `7.43` | `9.26` | `7.35` | `4.29` | `7.61 s` |
+| `T7_pose` | `T6` + Boresight Free-Z MAP-PnP (`B2`) + Ratio `B_INSIDE` (`B4`) | `7.906` | `7.447` | `+0.299` `[+0.127, +0.473]` | `64.06%` | `8.65` | `0.47% (3)` | `7.28` | `9.41` | `7.69` | `5.03` | `7.61 s` |
+| **`T7`** | **`T7_pose` + Gaussian Flat-Field/CLAHE `1.5×` Fallback (`B3`, `k≤4`)** | **`7.939`** | **`7.519`** | **`+0.371` `[+0.186, +0.567]`** | **`64.69%`** | **`8.66`** | `0.47% (3)` | `7.28` | **`9.41`** | **`7.69`** | **`5.26`** | **`9.20 s`** |
+
+**Table explanation:**
+- _Config / Plain-English Pipeline_: Frozen `T6` anchor compared against `T7_pose` (`B2 + B4`) and full `T7` (`+ B3`).
+- _Tune Avg / Held-Out `test-320` Avg / Δ vs `T6`_: `T7` improved `≥ 1,200 m` by `+0.97` pts (`4.29 → 5.26`, `P(T7 ≥ T6) = 100.0%`), but still kept `3 / 640` severe `-20` errors and relied on Pokhran-specific boresight.
+
+---
+
+## 5. `T8`, `T9`, and `T10`: Satellite-on-DEM Perspective Projection, 3D Sanity Veto & Modular Deployment Tiers (Frozen Single-Shot Held-Out `test-320`)
+
+- **Frozen Manifest:** `frozen/t8_t9_t10_test320_manifest.json` (`manifest_sha256 = 26bb1267c67adf74a6a4703cd56843803307d0230343fafa3ece3304debeb5d6`)
+- **Model & RAM Invariant:** **ONE single `49 MB` fp16 Epipolar `DISK + 9-layer LightGlue`** instance (`ckpt_p100.pt`, `SHA-256 = 0cb435ea...`, `0 MB` extra neural weights, zero retraining, zero altitude-conditioned thresholds) on untouched `OrigCoarse` (`H_heldout + I_heldout`).
+- **Code Modules:** `thermal_preproc.py`, `render_compare_pnp.py`, `cascade_v2_engine.py`, `analysis/run_t8_t9_t10_pipeline.py`, verified by `tests/test_t8_t9_t10.py`.
+
+### 5.1 Architectural Choice Matrix Across `T8`, `T9`, and `T10`
+
+| Tier | Target Role | Drone / Pokhran Hardcodes? | Fallback Stages | Satellite-on-DEM Projection | 3D Verification Bounds (Stage-1 Veto / Fallback) |
+| --- | --- | :---: | --- | --- | --- |
+| **`T8`** | **Conservative / Unseen-Drone Safe / Fastest** | **NONE** (`0°` boresight, `1.0×` zoom, soft `600` tilt guide, datum-free WGS84) | `1×` clean `1.5×` glow-removed fallback (`k=4`, `thr=60`) | `1.5×` (`480×384`) + `12×12` stratification (no `2.0×` polish) | Loose S1 veto (`80` pts, `2.0 px`, `40m+20%`); very loose fallback (`100` pts, `2.0/2.2 px`, `5/16` grid, `10°` IMU, `50m+25%` baro) |
+| **`T9`** | **Balanced Generalizable High-Accuracy (Unseen-Drone Safe)** | **NONE** (`0°` boresight, `1.0×` zoom, soft `600` tilt guide, datum-free WGS84) | `0.65×` zoom-out (`k_ff=10, k_raw=4`) + `#17–#20` tail (`1.0×`) | `1.5×` verify + **`2.0×` (`640×512`) polish** on accepted locks + `12×12` stratification | Loose S1 veto (`80` pts, `2.0 px`, `40m+20%`); moderate fallback (`170` pts, `1.52/1.65 px`, `6/16` grid, **`7.0°` IMU**, `35m+15%` baro) |
+| **`T10`** | **Max Accuracy (Full `Lab-V9` w/ Pokhran Calibration & 4-Corner Shift)** | **YES** (Pokhran self-sup `0.9758×` zoom, `+0.525°/-0.212°` boresight, stiff `1500/2000`) | `0.65×` zoom-out + `#17–#20` tail + **4-corner shifted** `0.65×` (`k=6`) & `1.5×` (`k=7`) | `1.5×` verify + **`2.0×` (`640×512`) polish** on accepted locks + `12×12` stratification | Tight Pokhran S1 veto (`120` pts, `1.65 px`, `25m+10%`) & fallback (`200` pts, `1.48/1.60 px`, `7/16` grid, `4.5°` IMU, `25m+10%` baro) |
+
+**Table explanation:**
+- _Tier / Target Role / Drone Hardcodes_: `T8` and `T9` eliminate every Pokhran drone-mount and focal-length assumption (making them directly deployable on an unseen evaluation UAV), while `T10` preserves the full `Lab-V9` accuracy ceiling.
+- _Fallback Stages / Satellite-on-DEM Projection / 3D Verification Bounds_: Exact per-tier feature switches frozen in `frozen/t8_t9_t10_test320_manifest.json`.
+
+### 5.2 Tuning (`180` Frames = `360` Runs) & `100`-Run Refilled Hard Distractor Stress Test
+
+| Tier | Tune Avg (`360` runs) | Tune Answered | Tune `+10` (`≤ 1σ`) | Tune Med Err (m) | Tune Severe Wrong | `100`-Run Distractor FP (`95%` UB) | Orin NX Fine Mean / Max | Orin NX E2E Mean / Max (incl. `s0` DSMAC) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`T8`** | **`8.147`** | `86.7%` (`312`) | `73.9%` | `6.87` | **`0 (0.00%)`** | **`0 / 100`** (`≤ 2.95%`) | `2.33 s / 7.85 s` (`8.35 s` dist) | `9.40 s / 20.06 s` |
+| **`T9`** | **`8.386`** | `90.6%` (`326`) | `74.4%` | `7.14` | **`0 (0.00%)`** | **`0 / 100`** (`≤ 2.95%`) | `3.24 s / 13.87 s` (`12.04 s` dist) | `10.31 s / 21.65 s` |
+| **`T10`** | **`8.983`** | `93.1%` (`335`) | `85.0%` | `6.12` | **`0 (0.00%)`** | **`0 / 100`** (`≤ 2.95%`) | `4.30 s / 23.67 s` (`23.15 s` dist) | `11.37 s / 33.79 s` |
+
+**Table explanation:**
+- _Tune Avg / Severe Wrong / `100`-Run Distractor FP_: All three tiers passed the strict pre-freeze gate of **`0 / 360` severe wrong on `tune`** and **`0 / 100` false positives** (`100` unique frames with all near-truth tiles `≤ 1.5 × tile_m` stripped and refilled to `22` far distractors).
+- _Orin NX Fine / E2E_: `T8` and `T9` both stay **cleanly under `30.0 s` End-to-End** (`20.06 s` and `21.65 s` max!) even with unmodified `s0` CPU DSMAC rendering.
+
+### 5.3 Single-Shot Frozen Held-Out `test-320` Progression (`T0a → T3 → T6 → T7 → T8 → T9 → T10`, `640` Runs)
+
+| Config | Plain-English Summary | Held-Out `test-320` Avg (`640`) | Δ vs `T6` (`95%` CI) | Δ vs `T7` (`95%` CI) | Answered | `≤ 1σ` (`+10`) | Med Err (m) | Severe Wrong (`> 8σ`) | `<300 m` | `300–800 m` | `800–1,200 m` | `≥1,200 m` | Orin NX Fine Mean / Max | Orin NX E2E Max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `T0a` | SuperPoint + MINIMA-LG (`50%` pad) | `2.623` | `-4.525` | `-4.896` | `31.7%` | `20.5%` | `8.50` | `0 (0.00%)` | `3.61` | `4.08` | `2.10` | `0.42` | `4.04 s / 5.68 s` | — |
+| `T0c` | Official DISK + LG (`10%` pad) | `5.392` | `-1.756` | `-2.127` | `67.8%` | `39.5%` | `10.30` | `0 (0.00%)` | `5.61` | `8.11` | `4.45` | `2.29` | `2.18 s / 5.68 s` | — |
+| `T3` | Epipolar `p100` 9L + `5%` + `B_INSIDE` + `1.5×` | `6.536` | `-0.612` | `-0.983` | `84.5%` | `48.0%` | `12.00` | `3 (0.47%)` | `6.34` | `8.26` | `6.28` | `4.63` | `2.18 s / 7.60 s` | — |
+| `T6` | `T3` + Unconstrained 6-DoF PnP + DEM | `7.148` | `+0.000` | `-0.371` | `84.5%` | `59.1%` | `8.37` | `3 (0.47%)` | `7.43` | `9.26` | `7.35` | `4.29` | `2.18 s / 7.61 s` | — |
+| `T7` | `T6` + Pokhran Boresight MAP-PnP + `1.5×` FF | `7.519` | `+0.371` | `+0.000` | `84.8%` | `64.7%` | `8.66` | `3 (0.47%)` | `7.28` | `9.41` | `7.69` | `5.26` | `2.25 s / 9.20 s` | — |
+| **`T8`** | **Zero-Drone-Assump. Fast + `1.5×` Sat-on-DEM + Veto** | **`7.739`** | **`+0.591`** `[+0.331, +0.869]` | **`+0.220`** `[-0.013, +0.463]` | `84.2%` | `68.0%` | `7.72` | **`0 (0.00%)`** | `7.49` | `9.67` | `7.95` | `5.42` | **`2.47 s / 9.05 s`** | **`20.06 s`** |
+| **`T9`** | **Zero-Drone-Assump. + `0.65×` + Tail + `2.0×` Polish** | **`7.891`** | **`+0.742`** `[+0.452, +1.045]` | **`+0.372`** `[+0.098, +0.642]` | `86.6%` | `68.1%` | `8.21` | **`0 (0.00%)`** | `7.46` | `9.59` | `7.73` | **`6.13`** | **`3.41 s / 12.73 s`** | **`23.36 s`** |
+| **`T10`** | **Full `Lab-V9` (Pokhran Calib + 4-Corner Shift)** | **`8.450`** | **`+1.302`** `[+1.006, +1.638]` | **`+0.931`** `[+0.658, +1.228]` | **`90.3%`** | **`76.2%`** | **`7.39`** | **`0 (0.00%)`** | **`7.56`** | **`9.74`** | **`8.70`** | **`7.31`** | **`4.84 s / 23.46 s`** | `35.47 s` |
+
+**Table explanation:**
+- _Held-Out `test-320` Avg / Δ vs `T6` / Δ vs `T7`_: Strictly monotonic single-shot generalization across the entire ladder (`T0a 2.623 → T0c 5.392 → T3 6.536 → T6 7.148 → T7 7.519 → T8 7.739 → T9 7.891 → T10 8.450`), with `2,000`-resample frame-paired bootstrap `95%` CIs (`P(T8 ≥ T6) = 100.0%`, `P(T8 ≥ T7) = 96.7%`, `P(T9 ≥ T7) = 99.55%`, `P(T10 ≥ T9) = 100.0%`).
+- _Severe Wrong (`> 8σ`)_: **Every single new tier (`T8`, `T9`, `T10`) achieved `0 / 640 (0.00%)` severe wrong answers**, completely eliminating `T3`/`T6`/`T7`'s `3` `-20` failures.
+- _Deployment Takeaway_: **`T8` (`7.739`, `0` wrong, `9.05 s` fine / `20.06 s` E2E max)** and **`T9` (`7.891`, `0` wrong, `12.73 s` fine / `23.36 s` E2E max)** both beat `T7` *without* any Pokhran drone-mount or lens-zoom hardcodes and finish cleanly inside the `30 s` End-to-End Jetson Orin NX budget; **`T10` (`8.450`, `0` wrong, `23.46 s` fine max)** represents the upper accuracy ceiling when airframe calibration and 4-corner shifted search are enabled.

@@ -551,6 +551,22 @@ def test_pnp_pose_recovers_true_camera_despite_corrupted_imu_and_dem_relief():
     assert abs(res.cam_agl_m - (-C_true[2])) < 0.05
     assert res.reproj_med_px < 1e-3
 
+    # 3) Verify T7 solve_boresight_map_pnp recovers true 3D camera center cleanly with boresight prior
+    from pnp_pose import solve_boresight_map_pnp
+
+    res_t7 = solve_boresight_map_pnp(
+        X_w, uv_rec, K, lat_c, lon_c, z_ref,
+        homog_lat=lat_c, homog_lon=lon_c,
+        yaw_imu_deg=yaw_imu, pitch_imu_deg=pitch_imu, roll_imu_deg=roll_imu,
+        alt_agl_meta_m=agl_imu, takeoff_dem_m=z_ref,
+        boresight_pitch_deg=-3.5, boresight_roll_deg=3.0,
+        inv_sigma_tilt_px_per_rad=1500.0,
+    )
+    assert res_t7.ok and res_t7.used_pnp
+    assert abs(res_t7.cam_n_m - C_true[0]) < 0.05
+    assert abs(res_t7.cam_e_m - C_true[1]) < 0.05
+    assert abs(res_t7.cam_agl_m - (-C_true[2])) < 0.05
+
 
 
 
