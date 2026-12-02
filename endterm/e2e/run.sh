@@ -74,6 +74,8 @@ for h in "${hosts[@]}"; do
 import json, sys
 s = json.load(open(sys.argv[1]))
 keys = ("rows", "match", "points", "wrong", "lat_mean_s", "lat_p95_s", "lat_max_s", "over_deadline")
-print("   " + "  ".join(f"{k} {s[k]}" for k in keys if k in s))' "$out/$h/summary.json"
+print("   " + "  ".join(f"{k} {s[k]}" for k in keys if k in s))
+for e in s.get("errors", []):
+    print("   ERROR " + e)' "$out/$h/summary.json"
 done
 exit $rc
