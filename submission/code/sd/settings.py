@@ -143,6 +143,28 @@ DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chose
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
+# Rerank speed-ups that do not change the order (scripts/rerank_equiv.py on test400, every candidate scored, against
+# the rerank before them: 400/400 frames the identical full order, all 36615 CFOG peaks and RIFT counts bit-identical,
+# for each of: GPU float64 CFOG, CPU CFOG pipelined, GPU share 0.5, all with RERANK_PC_FAST; tests/test_rerank_gpu.py).
+RERANK_CFOG_GPU = True               # tiles' CFOG features batched in torch on the GPU (sd/rerank.cfog_features_torch);
+                                     # False: in the RERANK_WORKERS CPU threads (numpy / OpenCV, the reference)
+RERANK_CFOG_GPU_SHARE = 0.5          # with RERANK_CFOG_GPU: fraction of each batch whose features run on the GPU, the
+                                     # rest in the CPU threads; one NCC per batch either way. The Orin's GPU has almost
+                                     # no float64: 1.0 left it GPU-bound (rr_smoke5: pc 2.3 s + cfog 2.4 s per 128
+                                     # tiles); 0.5 is the estimated balance (A/B 0.25 / 0.5 / 0.75 / 1.0 / CPU there)
+RERANK_CFOG_DTYPE = "float64"        # GPU features: "float64" = bit-identical; "float32" is NOT: test400 368/400 full
+                                     # order, 399/400 top-16 order, 400/400 top-16 set, R@k equal, peak |diff| <= 2e-5
+RERANK_CFOG_PIPELINE = True          # CPU features as their own thread tasks right after the render and the NCC of a
+                                     # batch while the threads do the next (False: inside the RIFT task, NCC at the end)
+RERANK_PC_FAST = True                # phase congruency: cached filters, the noise medians from one float32 sort (exactly
+                                     # torch.quantile's float64 result), argmax map on the GPU: 24.6 -> 12.9 ms / batch
+RERANK_GPU_CHUNK_MB = 128            # largest single GPU tensor in the rerank's batched calls (sd/rerank._chunk); the
+                                     # Orin's NvMap fails big allocations (f1c6f38, real400: NVML assert, worker lost)
+RERANK_RENDER_THREADS = 4            # tiles rendered in this many threads, one batch ahead, each with its own map
+                                     # handles (MapSet.clone); 0 = on serve's thread, as before
+BLAS_THREADS = 1                     # OpenBLAS threads (sd/blas.py, set in Localiser.__init__; 0 = library default,
+                                     # all cores). Its one locked pool made the render's 17x17 grid product 2.5x slower
+                                     # when called from several threads (kratos: 16.6 -> 6.6 ms per tile render).
 
 # ---- query ---------------------------------------------------------------
 QUERY_PERCENTILES = (2.0, 98.0)
