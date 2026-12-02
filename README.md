@@ -1,5 +1,18 @@
 # SocialDivine
 
+> [!WARNING]
+> **Open issues to fix (2026-12-03, pipeline at `disk-lg-jetson` a9bafb1 / PR #13).** Being fixed on a separate branch.
+> 1. **One wrong answer per dev set.** real400 and syn800 each have 1 wrong (−20) answer on the Orin
+>    (`269b691d…`, `syn_000600`). Both come from the stage-3 XoFTR fallback (`fallback_pick`: ≥25 inliers,
+>    top1/top2 ≥1.4, Akul's rule). main had 0 wrong on real400 (1 on syn800). Kratos (same code) has 0 wrong on both.
+> 2. **Rare Orin stalls.** A single map read (crop render or DSMAC) sometimes takes 10–20 s instead of ~0.02 s.
+>    About 1–2 frames per 400–800 then answer `no_match` at the 29.5 s hard deadline, and the next frame starts late
+>    (up to 25 s). Examples: `16b7bf5e`, `syn_000228`, `syn_000741`, render 20.2 s on `syn_000681`. Not yet
+>    diagnosed: a diagnostic run with a host sampler (`swap`, major faults, SSD reads) did not reproduce it.
+> 3. **GPU memory on the Orin.** Recoverable `NvMapMemAllocInternalTagged … error 12` (ENOMEM) messages appear
+>    (0–8 per run, no crash since PR #16). Whole-machine used memory also climbs slowly during a run
+>    (8.6 → 9.9 GB over 400 frames; the same climb existed before this branch).
+
 Thermal UAV image localisation on a satellite map, for a Jetson Orin NX at 15 W. **The submission is
 `submission/`** (code, Docker environment, test scripts). The `geoloc/` prototype further down is the
 early foundation and is not used by the submission.
