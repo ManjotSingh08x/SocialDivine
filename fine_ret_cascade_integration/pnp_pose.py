@@ -422,3 +422,163 @@ def solve_pnp_pose(
         shift_vs_homog_m=shift_m,
         rot_diff_deg=rot_diff,
     )
+
+
+def solve_boresight_map_pnp(
+    obj_ned: np.ndarray,
+    uv_und: np.ndarray,
+    K: np.ndarray,
+    lat_c: float,
+    lon_c: float,
+    z_ref_asl: float,
+    homog_lat: float,
+    homog_lon: float,
+    yaw_imu_deg: float,
+    pitch_imu_deg: float,
+    roll_imu_deg: float,
+    alt_agl_meta_m: float,
+    takeoff_dem_m: float = 191.0,
+    boresight_pitch_deg: float = 0.0,
+    boresight_roll_deg: float = 0.0,
+    inv_sigma_tilt_px_per_rad: float = 1500.0,
+    yaw_prior_ratio: float = 0.1,
+    ransac_reproj_px: float = 2.0,
+    huber_f_scale: float = 1.5,
+    max_reproj_med_px: float = 2.5,
+    max_alt_rel_diff: float = 0.25,
+    max_rot_diff_deg: float = 15.0,
+    max_shift_m: float = 200.0,
+    min_inliers: int = 15,
+    geo_mod: Any = None,
+) -> PnPResult:
+    """T7 Free-Z 6-DoF MAP-PnP with self-supervised hardware boresight + Copernicus DEM.
+
+    Leaves camera Z (altitude) completely free (avoiding barometric altitude bias) while
+    regularizing camera tilt gently around the boresight-corrected IMU attitude
+    `body_to_ned(yaw, pitch + boresight_pitch_deg, roll + boresight_roll_deg)`, eliminating
+    high-altitude / low-tilt perspective degeneracy while preserving full 6-DoF accuracy on
+    low-altitude and oblique frames.
+    """
+    obj = np.asarray(obj_ned, dtype=np.float64).reshape(-1, 3)
+    uv = np.asarray(uv_und, dtype=np.float64).reshape(-1, 2)
+
+    def _fallback(reason: str) -> PnPResult:
+        return PnPResult(
+            ok=False, used_pnp=False, reason=reason,
+            est_lat=homog_lat, est_lon=homog_lon,
+            cam_n_m=float("nan"), cam_e_m=float("nan"),
+            cam_agl_m=float(alt_agl_meta_m), z_cam_asl_m=float("nan"),
+            yaw_pnp_deg=yaw_imu_deg, pitch_pnp_deg=pitch_imu_deg, roll_pnp_deg=roll_imu_deg,
+            reproj_med_px=float("nan"), reproj_mean_px=float("nan"),
+            n_pnp_inliers=0, shift_vs_homog_m=0.0, rot_diff_deg=0.0,
+        )
+
+    if len(obj) < max(6, min_inliers):
+        return _fallback("too_few_points")
+
+    e_h, n_h = _latlon_to_local(homog_lat, homog_lon, lat_c, lon_c)
+    z_baro_asl = float(alt_agl_meta_m) + float(takeoff_dem_m)
+    agl_loc = max(20.0, z_baro_asl - float(z_ref_asl)) if z_ref_asl > 0.0 else float(alt_agl_meta_m)
+    C_init = np.array([n_h, e_h, -agl_loc], dtype=np.float64)
+
+    R_cam2ned_prior = body_to_ned(
+        yaw_imu_deg, pitch_imu_deg + float(boresight_pitch_deg), roll_imu_deg + float(boresight_roll_deg)
+    ) @ R_BODY_FROM_CAM
+    R_cw_init = R_cam2ned_prior.T
+    rvec_init, _ = cv2.Rodrigues(R_cw_init)
+    tvec_init = (-R_cw_init @ C_init).reshape(3, 1)
+
+    try:
+        ok_r, rvec_r, tvec_r, inl_idx = cv2.solvePnPRansac(
+            obj, uv, K, None,
+            rvec=rvec_init.copy(), tvec=tvec_init.copy(), useExtrinsicGuess=True,
+            iterationsCount=500, reprojectionError=float(ransac_reproj_px),
+            confidence=0.999, flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+    except cv2.error:
+        ok_r, inl_idx = False, None
+
+    if not ok_r or inl_idx is None or len(inl_idx) < min_inliers:
+        return _fallback("pnp_ransac_failed")
+
+    inl = inl_idx.ravel()
+    obj_in = obj[inl]
+    uv_in = uv[inl]
+    n_inl = int(len(obj_in))
+    R_cw0, _ = cv2.Rodrigues(rvec_r)
+    C0 = (-R_cw0.T @ tvec_r).reshape(3)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    inv_st = float(inv_sigma_tilt_px_per_rad)
+    inv_sy = inv_st * float(yaw_prior_ratio)
+
+    def _residuals(x: np.ndarray) -> np.ndarray:
+        dR, _ = cv2.Rodrigues(x[:3])
+        R_cw = dR @ R_cw0
+        C = x[3:6]
+        Xc = (obj_in - C[None, :]) @ R_cw.T
+        z = np.where(Xc[:, 2] > 1.0, Xc[:, 2], 1.0)
+        res = np.empty(2 * n_inl + 3, dtype=np.float64)
+        res[0:2 * n_inl:2] = fx * (Xc[:, 0] / z) + cx - uv_in[:, 0]
+        res[1:2 * n_inl:2] = fy * (Xc[:, 1] / z) + cy - uv_in[:, 1]
+        if inv_st > 0.0:
+            w_ned, _ = cv2.Rodrigues(R_cw.T @ R_cam2ned_prior.T)
+            w_ned = w_ned.reshape(3)
+            res[2 * n_inl] = w_ned[0] * inv_st
+            res[2 * n_inl + 1] = w_ned[1] * inv_st
+            res[2 * n_inl + 2] = w_ned[2] * inv_sy
+        else:
+            res[2 * n_inl:] = 0.0
+        return res
+
+    x0 = np.array([0.0, 0.0, 0.0, C0[0], C0[1], C0[2]], dtype=np.float64)
+    sol = least_squares(_residuals, x0, loss="huber", f_scale=float(huber_f_scale), max_nfev=80)
+    dR, _ = cv2.Rodrigues(sol.x[:3])
+    R_cw_opt = dR @ R_cw0
+    C_opt = sol.x[3:6]
+
+    Xc = (obj_in - C_opt[None, :]) @ R_cw_opt.T
+    z = np.where(Xc[:, 2] > 1.0, Xc[:, 2], 1.0)
+    errs_px = np.hypot(fx * (Xc[:, 0] / z) + cx - uv_in[:, 0], fy * (Xc[:, 1] / z) + cy - uv_in[:, 1])
+    med_px = float(np.median(errs_px))
+    mean_px = float(np.mean(errs_px))
+
+    cam_n, cam_e, cam_d = float(C_opt[0]), float(C_opt[1]), float(C_opt[2])
+    cam_agl = -cam_d
+    z_cam_asl = float(z_ref_asl) + cam_agl
+
+    if geo_mod is not None:
+        lat_pnp, lon_pnp = geo_mod.local_to_latlon(cam_e, cam_n, lat_c, lon_c)
+        lat_pnp, lon_pnp = float(lat_pnp), float(lon_pnp)
+    else:
+        lat_pnp, lon_pnp = _local_to_latlon(cam_e, cam_n, lat_c, lon_c)
+
+    R_cam2ned_opt = R_cw_opt.T
+    R_body2ned_opt = R_cam2ned_opt @ R_BODY_FROM_CAM.T
+    yaw_p, pitch_p, roll_p = ned_to_ypr_deg(R_body2ned_opt)
+    tr = float(np.clip((np.trace(R_cam2ned_opt @ R_cam2ned_prior.T) - 1.0) / 2.0, -1.0, 1.0))
+    rot_diff = math.degrees(math.acos(tr))
+    shift_m = math.hypot(cam_n - n_h, cam_e - e_h)
+    alt_rel = abs(cam_agl - agl_loc) / max(agl_loc, 1.0)
+
+    reason = "ok"
+    used = True
+    if not (math.isfinite(lat_pnp) and math.isfinite(lon_pnp) and cam_agl > 10.0):
+        used, reason = False, "nonfinite_or_below_ground"
+    elif med_px > max_reproj_med_px:
+        used, reason = False, f"reproj_med={med_px:.2f}>{max_reproj_med_px}"
+    elif alt_rel > max_alt_rel_diff:
+        used, reason = False, f"alt_rel={alt_rel:.2f}>{max_alt_rel_diff}"
+    elif rot_diff > max_rot_diff_deg:
+        used, reason = False, f"rot_diff={rot_diff:.1f}>{max_rot_diff_deg}"
+    elif shift_m > max_shift_m:
+        used, reason = False, f"shift_m={shift_m:.1f}>{max_shift_m}"
+
+    return PnPResult(
+        ok=True, used_pnp=used, reason=reason,
+        est_lat=lat_pnp if used else homog_lat,
+        est_lon=lon_pnp if used else homog_lon,
+        cam_n_m=cam_n, cam_e_m=cam_e, cam_agl_m=cam_agl, z_cam_asl_m=z_cam_asl,
+        yaw_pnp_deg=yaw_p, pitch_pnp_deg=pitch_p, roll_pnp_deg=roll_p,
+        reproj_med_px=med_px, reproj_mean_px=mean_px, n_pnp_inliers=n_inl,
+        shift_vs_homog_m=shift_m, rot_diff_deg=rot_diff,
+    )
