@@ -20,11 +20,9 @@ No time budget (as the reference); only the hard-deadline cancel event stops the
 """
 from __future__ import annotations
 
-import concurrent.futures as cf
 import hashlib
 import json
 import math
-import multiprocessing
 import os
 import time
 
@@ -36,6 +34,7 @@ from .. import geo, settings
 from . import dsmac as hdsmac
 from . import handcrafted_ref as ref
 from .caevl import HHEncoder
+from .workers import Inline, _init_cv1, _init_render, render_px, rift_task_timed, start_pool
 
 PARTS = ("caevl", "cvlad")
 DINO_PATCH = 16          # cre.config.DINO_PATCH: native previews are padded to multiples of it
@@ -271,83 +270,6 @@ def fuse_order(cfog, rift, weights, N=None):
     return np.concatenate([rank_order(s), np.arange(N, n)]).astype(np.int64), s
 
 
-# ------------------------------------------------------------------ worker processes (spawned)
-_MAPS = None
-
-
-def _init_render(index, map_dir, pre_dir):
-    global _MAPS
-    cv2.setNumThreads(1)
-    from ..mapsrc import MapSet
-    _MAPS = MapSet.from_index(index, map_dir, pre_dir)
-
-
-def _init_cv1():
-    cv2.setNumThreads(1)
-
-
-def _noop(x):
-    return x
-
-
-def render_px(job, maps=None):
-    """online_bench.render_px, clean "ref" (= match.render_task): (lat_sc, lon_sc, gsd, px, e[k], n[k]) ->
-    gray f32 [k, px, px] in k/255 steps, valid (clean_mask 7, 3), ms per crop."""
-    lat_sc, lon_sc, gsd, px, e, n = job
-    maps = maps or _MAPS
-    lat, lon = geo.local_to_latlon(np.asarray(e), np.asarray(n), lat_sc, lon_sc)
-    lat, lon = np.atleast_1d(lat), np.atleast_1d(lon)
-    g = np.empty((len(e), px, px), np.float32)
-    v = np.empty((len(e), px, px), bool)
-    ms = np.empty(len(e))
-    for i in range(len(e)):
-        t = time.perf_counter()
-        img, val = maps.render(float(lat[i]), float(lon[i]), gsd, px, px)
-        g[i] = np.round(np.clip(img, 0, 1) * 255).astype(np.float32) / 255
-        v[i] = ref.clean_mask(val, 7, 3)
-        ms[i] = (time.perf_counter() - t) * 1e3
-    return g, v, ms
-
-
-_RIFT_Q = (None, None)
-
-
-def rift_task_timed(job):
-    """fusion_sweep/match.py rift_task (+ _timed): RIFT descriptors from the GPU's PC output, rift_match against the
-    query (query features once per worker and key) -> ((k, 4) inliers, matches, dx, dy; ms per candidate)."""
-    global _RIFT_Q
-    from .rift_cpu import rift_from_pc
-    t = time.perf_counter()
-    fid, qg, qv, qpc, vs, Ms, ms_, mims = job
-    if _RIFT_Q[0] != fid:
-        _RIFT_Q = (fid, rift_from_pc(qg, qv, qpc[0], qpc[1], qpc[2]))
-    pq, dq = _RIFT_Q[1]
-    out = np.empty((len(vs), 4))
-    for i in range(len(vs)):
-        pt, dt = rift_from_pc(None, vs[i], Ms[i], ms_[i], mims[i])
-        inl, nm, sh = ref.rift_match(pq, dq, pt, dt, 3.0)
-        out[i] = (inl, nm, sh[0], sh[1])
-    return out, (time.perf_counter() - t) * 1e3 / max(1, len(vs))
-
-
-class _Inline:
-    """Executor stand-in (workers = 0): runs the task in the calling process."""
-
-    def __init__(self, fn_wrap=None):
-        self.wrap = fn_wrap
-
-    def submit(self, fn, *a):
-        f = cf.Future()
-        try:
-            f.set_result(self.wrap(fn, *a) if self.wrap else fn(*a))
-        except BaseException as e:  # noqa: BLE001
-            f.set_exception(e)
-        return f
-
-    def shutdown(self, **kw):
-        pass
-
-
 # ------------------------------------------------------------------ the coarse stage
 class HHCoarse:
     """Coarse stage of COARSE = "h_heldout". `tiles` (N, 4) and `index` are the preprocess tiles.npy / index.json;
@@ -386,16 +308,11 @@ class HHCoarse:
         self._key = 0
         for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ.setdefault(k, "1")
-        ctx = multiprocessing.get_context("spawn")
         rw, xw = int(settings.HH_RENDER_WORKERS), int(settings.HH_RIFT_WORKERS)
-        self.rpool = cf.ProcessPoolExecutor(rw, mp_context=ctx, initializer=_init_render,
-                                            initargs=(index, map_dir, pre_dir)) if rw > 0 else \
-            _Inline(lambda fn, job: fn(job, self.maps))
-        self.xpool = cf.ProcessPoolExecutor(xw, mp_context=ctx, initializer=_init_cv1) if xw > 0 else _Inline()
-        if rw > 0:
-            list(self.rpool.map(_noop, range(rw * 2)))   # spawn now, not on the first frame
-        if xw > 0:
-            list(self.xpool.map(_noop, range(xw * 2)))
+        # spawned now (not on the first frame), torch-free workers (sd/hh/workers.py)
+        self.rpool = start_pool(rw, _init_render, (index, map_dir, pre_dir)) if rw > 0 else \
+            Inline(lambda fn, job: fn(job, self.maps))
+        self.xpool = start_pool(xw, _init_cv1) if xw > 0 else Inline()
         log(f"h_heldout: variant {v}, {len(tiles)} tiles, stores {'mmap' if mmap else 'RAM'}, fusion "
             f"{tuple(settings.HH_FUSION_WEIGHTS)}, DSMAC {'il_%d' % settings.HH_IL if settings.HH_DSMAC else 'off'} "
             f"at >= {settings.HH_DSMAC_MIN_GSD} m/px, workers render {rw} rift {xw} ({time.time() - t:.1f} s)")
