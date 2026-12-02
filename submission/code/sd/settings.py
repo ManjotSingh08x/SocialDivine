@@ -340,6 +340,9 @@ HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if not
 MAP_PAGECACHE_DROP = True            # after each frame drop the map GeoTIFFs' cached pages (NvMap ENOMEM, stalls)
 NUMPY_HUGEPAGE = False               # numpy's MADV_HUGEPAGE on big arrays: direct compaction stalls of 10-20 s
 CUFFT_PLAN_CACHE_MAX = 32            # torch cuFFT plan cache (default 4096: grew with every frame's new sizes); None = keep
+CUDA_EMPTY_CACHE_MB = 2048           # after a frame, torch.cuda.empty_cache() when the caching allocator holds more than
+                                     # this (Orin: reserved 1.7 -> 3.3 GB over 100 frames, the cached blocks of the
+                                     # largest crops); None = never
 
 # ---- diagnostics (sd/diag.py; logging only, answers do not depend on these) --------------------------------------
 DIAG = True                          # per-frame info["diag"]: memory / allocator / map-read timing / kernel counters

@@ -15,6 +15,9 @@ The Orin's CPU and GPU share 16 GB. Three things made the run's memory behave ba
   - torch keeps a cuFFT plan per transform size (default up to 4096). DSMAC and the rerank transform sizes change
     with every frame, so the plan cache, and the GPU/host memory the plans hold, grew for the whole run.
     CUFFT_PLAN_CACHE_MAX bounds it (a plan for a given size is rebuilt identically when needed again).
+  - torch's caching allocator keeps every block it ever cudaMalloc'ed; the largest crops (stage 2 at high altitude:
+    single 640 MB U-Net activations) leave GBs cached. CUDA_EMPTY_CACHE_MB: between frames, release the cache when it
+    holds more than this, so the next large cudaMalloc does not meet a full NvMap.
 """
 import os
 
@@ -39,6 +42,25 @@ def apply_process_policy(log=print):
         except Exception as e:
             out["cufft_plan_cache_max"] = f"unchanged ({type(e).__name__})"
     log(f"host-memory policy: {out}, map page-cache drop {'on' if settings.MAP_PAGECACHE_DROP else 'off'}")
+    return out
+
+
+def after_frame(loc):
+    """Between frames (after the answer is out): drop the map's page cache, release torch's cached GPU blocks when the
+    caching allocator holds more than CUDA_EMPTY_CACHE_MB. Returns what was done (for the log)."""
+    out = {}
+    if settings.MAP_PAGECACHE_DROP and hasattr(getattr(loc, "maps", None), "drop_page_cache"):
+        loc.maps.drop_page_cache()
+    if settings.CUDA_EMPTY_CACHE_MB is not None:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                r = torch.cuda.memory_reserved() / 2 ** 20
+                if r > settings.CUDA_EMPTY_CACHE_MB:
+                    torch.cuda.empty_cache()
+                    out["empty_cache_mb"] = round(r - torch.cuda.memory_reserved() / 2 ** 20)
+        except Exception:
+            pass
     return out
 
 
