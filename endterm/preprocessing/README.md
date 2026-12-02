@@ -33,8 +33,11 @@ Development region: 7 Cartosat-3 PAN scenes, 72.9 GiB of raw rasters, 711,775 ti
 |---|---|
 | GPU | any CUDA GPU with ≥ 8 GB memory (CAEVL is a small CNN) |
 | CPU / RAM | ≥ 8 cores, ≥ 32 GB RAM |
-| Disk | lossless map copy about 1/3 of the raw rasters (72.9 -> 25.1 GiB) + about 2 GB per 700k tiles |
-| Wall-clock | lossless map copy 339 s on the dev region (H100 NVL host, outside Docker); full total being measured |
+| Disk | about 30 GiB of artefacts for 72.9 GiB of raw rasters: lossless map copy 25.1 GiB (about 1/3 of raw), pyramid 3.1 GiB, tile descriptors 1.4 GiB |
+| Wall-clock | 1 h 21 min (4838 s) on the dev region: map copy 6 min, pyramid 21 min, tiles and CAEVL descriptors 54 min |
+| Peak RAM | 10.0 GiB (resident) |
+
+Measured on 3 Dec 2026 with `code/preprocess` outside Docker, on a shared host (H100 NVL, 192 threads, run under `nice` alongside other users' jobs), so it is an upper bound for a dedicated machine.
 
 The artefacts are plain files (GeoTIFF, `.npy`, `.npz`, JSON). Both containers load them as they are; neither needs a
 platform-specific file such as a TensorRT engine.
