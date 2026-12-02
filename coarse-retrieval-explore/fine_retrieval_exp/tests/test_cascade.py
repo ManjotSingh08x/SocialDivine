@@ -5,7 +5,17 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cascade import CascadeConfig, decide_from_caches, run_live_cascade, select_stage1, select_stage2_xoftr
+from cascade import (
+    CascadeConfig,
+    decide_from_caches,
+    decide_from_caches_for_sel,
+    project_union_cache,
+    run_live_cascade,
+    select_stage1,
+    select_stage2_xoftr,
+    select_stage2_xoftr_with_ratio,
+    slice_projected,
+)
 
 
 def _make_cache(inliers, fail=None, lat=27.0, lon=71.0):
@@ -90,3 +100,49 @@ def test_live_cascade_fail_fast_and_top4_slicing():
     assert s1_seen == list(range(16))
     assert fb_seen == [0, 1, 2, 3]
     assert math.isclose(d2.top1_top2_ratio, 38.0 / 14.0)
+
+
+def test_xoftr_ratio_gate_excludes_geometrically_invalid_candidates():
+    # Invalid idx 0 (fail=2, 60 inliers) must NOT inflate ratio for tied valid pair (26 vs 24)
+    z_false_accept = _make_cache([60, 26, 24, 5], fail=[2, 0, 1, 1])
+    d_rej, r_rej = select_stage2_xoftr_with_ratio(z_false_accept, k_cap=4, thr=25, min_ratio=1.4)
+    assert d_rej is None and math.isclose(r_rej, 26.0 / 24.0)
+
+    # Invalid idx 0 (fail=2, 40 inliers) must NOT suppress clean valid winner (35 vs 5)
+    z_clean = _make_cache([40, 35, 5, 5], fail=[2, 0, 1, 1])
+    d_ok, r_ok = select_stage2_xoftr_with_ratio(z_clean, k_cap=4, thr=25, min_ratio=1.4)
+    assert d_ok is not None and d_ok.cand_index == 1 and math.isclose(r_ok, 7.0)
+
+    # Sole geometrically valid candidate -> runner_up=0 -> ratio=30/1 -> ACCEPT
+    z_sole = _make_cache([40, 30, 0, 0], fail=[2, 0, -2, -2])
+    d_sole, r_sole = select_stage2_xoftr_with_ratio(z_sole, k_cap=4, thr=25, min_ratio=1.4)
+    assert d_sole is not None and d_sole.cand_index == 1 and math.isclose(r_sole, 30.0)
+
+    # Spatial dedup: overlapping agreeing candidate (~11 m away) excluded from runner_up
+    z_ov = {
+        "inliers": np.array([40, 38, 8, 5], dtype=np.int32),
+        "fail": np.array([0, 0, 0, 0], dtype=np.int32),
+        "est_lat": np.array([28.5000, 28.5001, 28.5200, 28.5400], dtype=np.float64),
+        "est_lon": np.array([77.2000, 77.2000, 77.2000, 77.2000], dtype=np.float64),
+    }
+    assert select_stage2_xoftr(z_ov, k_cap=4, thr=25, min_ratio=1.4, min_sep_m=0.0) is None
+    d_ov, r_ov = select_stage2_xoftr_with_ratio(z_ov, k_cap=4, thr=25, min_ratio=1.4, min_sep_m=150.0)
+    assert d_ov is not None and d_ov.cand_index == 0 and math.isclose(r_ov, 5.0)
+
+
+def test_union_cache_projection_and_rank_slicing():
+    z_u = {
+        "rows": np.array([7, 2, 9], dtype=np.int32),
+        "inliers": np.array([100.0, 150.0, 90.0], dtype=np.float64),
+        "fail": np.array([0, 0, 0], dtype=np.int32),
+        "est_lat": np.array([float("nan"), 27.5, 27.6], dtype=np.float64),
+        "est_lon": np.array([71.0, 71.5, 71.6], dtype=np.float64),
+    }
+    proj = project_union_cache(z_u, 10)
+    sub = slice_projected(proj, [7, 4, 2])
+    d1 = select_stage1(sub, k_cap=16, thr=80)
+    assert d1 is not None and d1.cand_index == 2 and d1.inliers == 150
+
+    d2 = decide_from_caches_for_sel(z_u, None, 10, [4, 9], [4, 9], CascadeConfig(stage1_k=16, stage1_thr=80))
+    assert d2.answered and d2.cand_index == 1 and d2.inliers == 90
+

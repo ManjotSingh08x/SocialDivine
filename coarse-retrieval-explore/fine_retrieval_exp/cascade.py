@@ -45,6 +45,28 @@ class CascadeDecision:
     top1_top2_ratio: float = float("nan")
 
 
+def _geom_valid_mask(
+    fail: np.ndarray,
+    inliers: np.ndarray,
+    est_lat: np.ndarray,
+    est_lon: np.ndarray,
+) -> np.ndarray:
+    """Candidates passing all 4 non-inlier geometric gates ((fail & ~1) == 0, fail >= 0)
+    with finite coordinates and finite inlier counts."""
+    fail_i = np.asarray(fail, dtype=np.int64)
+    inls = np.asarray(inliers, dtype=np.float64)
+    lat = np.asarray(est_lat, dtype=np.float64)
+    lon = np.asarray(est_lon, dtype=np.float64)
+    finite = (
+        np.isfinite(lat)
+        & np.isfinite(lon)
+        & (np.abs(lat) <= 90.0)
+        & (np.abs(lon) <= 180.0)
+        & np.isfinite(inls)
+    )
+    return finite & (fail_i >= 0) & ((fail_i & ~1) == 0)
+
+
 def _valid_mask(
     fail: np.ndarray,
     inliers: np.ndarray,
@@ -52,13 +74,49 @@ def _valid_mask(
     est_lon: np.ndarray,
     thr: int,
 ) -> np.ndarray:
-    """Candidates passing all non-inlier geometric gates ((fail & ~1) == 0), finite coords, and inliers >= thr."""
-    fail = np.asarray(fail, dtype=np.int64)
-    inliers = np.nan_to_num(np.asarray(inliers, dtype=np.float64), nan=0.0)
-    est_lat = np.asarray(est_lat, dtype=np.float64)
-    est_lon = np.asarray(est_lon, dtype=np.float64)
-    finite = np.isfinite(est_lat) & np.isfinite(est_lon) & (np.abs(est_lat) <= 90.0) & (np.abs(est_lon) <= 180.0)
-    return finite & (fail >= 0) & ((fail & ~1) == 0) & (inliers >= float(thr))
+    """Candidates passing all non-inlier geometric gates, finite coords/inliers, and inliers >= thr."""
+    inls = np.asarray(inliers, dtype=np.float64)
+    return _geom_valid_mask(fail, inls, est_lat, est_lon) & (np.nan_to_num(inls, nan=-1.0) >= float(thr))
+
+
+def project_union_cache(z: Optional[Mapping[str, Any]], n_union: int) -> dict[str, np.ndarray]:
+    """Project a cached union .npz dict (indexed by `z['rows']`) into full `n_union`-length arrays.
+
+    Uncached rows default to fail=-1, inliers=0.0, est_lat=nan, est_lon=nan.
+    """
+    n_u = int(n_union)
+    out = {
+        "fail": np.full(n_u, -1, dtype=np.int32),
+        "inliers": np.zeros(n_u, dtype=np.float64),
+        "est_lat": np.full(n_u, np.nan, dtype=np.float64),
+        "est_lon": np.full(n_u, np.nan, dtype=np.float64),
+        "t_total_ms": np.zeros(n_u, dtype=np.float64),
+    }
+    if z is None or "rows" not in z:
+        return out
+    rows = np.asarray(z["rows"], dtype=np.int64)
+    if len(rows) == 0:
+        return out
+    valid_r = (rows >= 0) & (rows < n_u)
+    r_idx = rows[valid_r]
+    out["fail"][r_idx] = np.asarray(z["fail"], dtype=np.int32)[valid_r]
+    out["inliers"][r_idx] = np.asarray(z["inliers"], dtype=np.float64)[valid_r]
+    out["est_lat"][r_idx] = np.asarray(z["est_lat"], dtype=np.float64)[valid_r]
+    out["est_lon"][r_idx] = np.asarray(z["est_lon"], dtype=np.float64)[valid_r]
+    if "t_total_ms" in z:
+        out["t_total_ms"][r_idx] = np.nan_to_num(np.asarray(z["t_total_ms"], dtype=np.float64)[valid_r], nan=0.0)
+    return out
+
+
+def slice_projected(proj_z: Mapping[str, np.ndarray], sel: Sequence[int]) -> dict[str, np.ndarray]:
+    """Slice a projected union dict into rank order `sel` for direct use by `select_stage1` / `select_stage2_xoftr`."""
+    s = np.asarray(sel, dtype=np.int64)
+    return {
+        "fail": proj_z["fail"][s],
+        "inliers": proj_z["inliers"][s],
+        "est_lat": proj_z["est_lat"][s],
+        "est_lon": proj_z["est_lon"][s],
+    }
 
 
 def select_stage1(
@@ -67,7 +125,7 @@ def select_stage1(
     thr: int = 80,
 ) -> Optional[CascadeDecision]:
     """Stage 1: first_accepted over the top `k_cap` candidates."""
-    inliers = np.asarray(z["inliers"])
+    inliers = np.asarray(z["inliers"], dtype=np.float64)
     n = min(int(k_cap), len(inliers))
     if n <= 0:
         return None
@@ -86,39 +144,113 @@ def select_stage1(
     )
 
 
+def _approx_dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Fast equirectangular ground distance in metres (accurate to <0.1% at <10 km)."""
+    r_earth = 6371000.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1) * math.cos(math.radians(0.5 * (lat1 + lat2)))
+    return r_earth * math.hypot(dlat, dlon)
+
+
+def select_stage2_xoftr_with_ratio(
+    z: Mapping[str, Any],
+    k_cap: int = 4,
+    thr: int = 25,
+    min_ratio: float = 1.4,
+    min_sep_m: float = 0.0,
+) -> tuple[Optional[CascadeDecision], float]:
+    """Stage 2 (XoFTR): max geometrically valid inliers over top `k_cap` + valid-competitor ratio gate.
+
+    Both the chosen winner `j` and every runner-up competitor must pass `_geom_valid_mask`
+    (`finite & fail >= 0 & (fail & ~1) == 0`). When `min_sep_m > 0`, other valid candidates whose
+    predicted `(est_lat, est_lon)` agrees within `<= min_sep_m` (e.g., ~half a tile) of winner `j`
+    are treated as overlapping confirmations rather than competing distractors and excluded from
+    `runner_up`. If no distinct valid competitor exists, `runner_up = 0.0`.
+    """
+    inliers_all = np.asarray(z["inliers"], dtype=np.float64)
+    n = min(int(k_cap), len(inliers_all))
+    if n <= 0:
+        return None, float("nan")
+    inls = inliers_all[:n]
+    lats = np.asarray(z["est_lat"][:n], dtype=np.float64)
+    lons = np.asarray(z["est_lon"][:n], dtype=np.float64)
+    geom_valid = _geom_valid_mask(z["fail"][:n], inls, lats, lons)
+    hits = np.flatnonzero(geom_valid & (np.nan_to_num(inls, nan=-1.0) >= float(thr)))
+    if len(hits) == 0:
+        return None, float("nan")
+
+    j = int(hits[int(np.argmax(inls[hits]))])
+    best_valid = float(inls[j])
+    j_lat, j_lon = float(lats[j]), float(lons[j])
+    sep_m = float(min_sep_m)
+    other_valid = [
+        float(inls[idx])
+        for idx in range(n)
+        if idx != j
+        and bool(geom_valid[idx])
+        and (sep_m <= 0.0 or _approx_dist_m(j_lat, j_lon, float(lats[idx]), float(lons[idx])) > sep_m)
+    ]
+    runner_up = max(other_valid) if other_valid else 0.0
+    ratio = best_valid / max(1.0, runner_up)
+    if ratio < float(min_ratio):
+        return None, ratio
+
+    return (
+        CascadeDecision(
+            answered=True,
+            stage="fallback_xoftr",
+            cand_index=j,
+            inliers=int(inls[j]),
+            est_lat=j_lat,
+            est_lon=j_lon,
+            top1_top2_ratio=ratio,
+        ),
+        ratio,
+    )
+
+
 def select_stage2_xoftr(
     z: Mapping[str, Any],
     k_cap: int = 4,
     thr: int = 25,
     min_ratio: float = 1.4,
+    min_sep_m: float = 0.0,
 ) -> Optional[CascadeDecision]:
-    """Stage 2 (XoFTR): max_inliers over top `k_cap` candidates + top1/top2 ratio gate."""
-    inliers_all = np.asarray(z["inliers"], dtype=np.float64)
-    n = min(int(k_cap), len(inliers_all))
-    if n <= 0:
-        return None
-    inls = inliers_all[:n]
-    ok = _valid_mask(z["fail"][:n], inls, z["est_lat"][:n], z["est_lon"][:n], thr)
-    hits = np.flatnonzero(ok)
-    if len(hits) == 0:
-        return None
+    """Stage 2 (XoFTR): max geometrically valid inliers over top `k_cap` + valid-competitor ratio gate."""
+    dec, _ = select_stage2_xoftr_with_ratio(z, k_cap=k_cap, thr=thr, min_ratio=min_ratio, min_sep_m=min_sep_m)
+    return dec
 
-    j = int(hits[int(np.argmax(inls[hits]))])
-    finite_inls = np.sort(np.nan_to_num(inls, nan=0.0))[::-1]
-    top1 = float(finite_inls[0]) if len(finite_inls) >= 1 else 0.0
-    top2 = float(finite_inls[1]) if len(finite_inls) >= 2 else 0.0
-    ratio = top1 / max(1.0, top2)
-    if ratio < float(min_ratio):
-        return None
 
+def decide_from_caches_for_sel(
+    z_stage1: Mapping[str, Any],
+    z_fallback: Optional[Mapping[str, Any]],
+    n_union: int,
+    sel_s1: Sequence[int],
+    sel_fb: Sequence[int],
+    cfg: CascadeConfig = CascadeConfig(),
+) -> CascadeDecision:
+    """Rank-ordered union-safe Stage 1 -> Stage 2 XoFTR evaluation using `project_union_cache` + `slice_projected`."""
+    s1_sub = slice_projected(project_union_cache(z_stage1, n_union), sel_s1)
+    d1 = select_stage1(s1_sub, k_cap=cfg.stage1_k, thr=cfg.stage1_thr)
+    if d1 is not None:
+        return d1
+    if z_fallback is not None:
+        fb_sub = slice_projected(project_union_cache(z_fallback, n_union), sel_fb)
+        d2 = select_stage2_xoftr(
+            fb_sub,
+            k_cap=cfg.fallback_k,
+            thr=cfg.fallback_thr,
+            min_ratio=cfg.fallback_min_ratio,
+        )
+        if d2 is not None:
+            return d2
     return CascadeDecision(
-        answered=True,
-        stage="fallback_xoftr",
-        cand_index=j,
-        inliers=int(inls[j]),
-        est_lat=float(z["est_lat"][j]),
-        est_lon=float(z["est_lon"][j]),
-        top1_top2_ratio=ratio,
+        answered=False,
+        stage="rejected",
+        cand_index=-1,
+        inliers=0,
+        est_lat=float("nan"),
+        est_lon=float("nan"),
     )
 
 
