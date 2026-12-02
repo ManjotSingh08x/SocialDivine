@@ -45,6 +45,14 @@ FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (di
 # test 0/38 false positives with no right tile in the top 4).
 FALLBACK_MIN_INLIERS = 25
 FALLBACK_MIN_RATIO = 1.4
+# Stage-3 PnP veto (fix-orin-issues): a fallback pick is answered only if PnP on its inliers passes the T6 gates
+# (sd/pnp.py: altitude within 25 % of the metadata, attitude within 15 deg of the IMU, median reprojection <= 2.5 px,
+# shift <= 200 m, >= 15 PnP inliers) - the gates PnP already uses, no new threshold. Chosen on tune100 only
+# (FALLBACK_STUDY, every window of 4 coarse candidates): 3 of 4 wrong gated picks refused, 0 of 52 right ones; the two
+# Orin wrong answers (269b691d alt_rel 0.33, syn_000600 alt_rel 0.41) both fail it. The PnP result is used only to
+# refuse here; the answer's position is still refined by PnP only below PNP_MAX_ALT_M.
+FALLBACK_PNP_VETO = True
+FALLBACK_PNP_VETO_MAX_ALT_M = 1e9    # the veto applies below this AGL (tune100: right picks pass PnP up to 1943 m)
 FALLBACK_STUDY = False               # offline tuning only (sd/localise._fallback_study): stage 3 on every window of 4
 FALLBACK_STUDY_K = 16                # coarse candidates (first FALLBACK_STUDY_K), logged as info["s3_study"]
 
