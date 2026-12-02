@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-12-02T02:38:16.416219+00:00",
+  "tune_results_sha256": "f580145410787e58f07eb227dc32d88d5d94d06e1c521aad3002029540ba172f",
+  "T0_baselines": [
+    {
+      "id": "T0a",
+      "arm": "A0",
+      "margin": "m0.50",
+      "setting": 0,
+      "thr": 30
+    },
+    {
+      "id": "T0b",
+      "arm": "A0",
+      "margin": "m0.10",
+      "setting": 0,
+      "thr": 30
+    },
+    {
+      "id": "T0c",
+      "arm": "F_disk",
+      "margin": "m0.10",
+      "setting": 0,
+      "thr": 20
+    }
+  ],
+  "T1": {
+    "arm": "MP_epip_p100_s3_fp16",
+    "ckpt_tag": "p100",
+    "ckpt": "/opt/watchdog/users/flame/social/SocialDivine/coarse-retrieval-explore/fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p100.pt",
+    "ckpt_sha256": "0cb435eac63a57427c7f31832bc067fe5573b8ace5058872bbad645a825f5d8d",
+    "disk_weights": "epipolar",
+    "margin": "m0.10",
+    "adaptive": false,
+    "subpixel": false,
+    "fp16": true,
+    "max_kp": 2048,
+    "stage1_k": 16,
+    "stage1_thr": 80
+  },
+  "T2": {
+    "enabled": true,
+    "refine_margin": "m0.05",
+    "refine_thr": 60,
+    "refine_subpixel": false,
+    "refine_stages": [
+      "stage1",
+      "stage2_up15",
+      "stage3_xoftr"
+    ]
+  },
+  "T2b": {
+    "enabled": true,
+    "s1_b_inside_enabled": true,
+    "s1_b_inside_thr": 80,
+    "s1_low_ratio_enabled": false,
+    "s1_low_thr": 40,
+    "s1_low_min_ratio": 2.0
+  },
+  "T3": {
+    "enabled": true,
+    "variant": "up15_s3",
+    "arm": "MP_epip_win_up15_s3_fp16",
+    "match_upsample": 1.5,
+    "adaptive": false,
+    "stage2_k": 4,
+    "stage2_thr": 80,
+    "stage2_rank_mode": "coarse_top4"
+  },
+  "T4": {
+    "enabled": false,
+    "arm": "MP_xoftr_inlier4_m010",
+    "rank_mode": "inlier_top4",
+    "ratio_spatial_dedup": false,
+    "xoftr_ckpt": "/opt/watchdog/users/flame/social/SocialDivine/refdata/jetson_models/xoftr/weights_xoftr_640.ckpt",
+    "xoftr_ckpt_sha256": "6e7f24e553f76746ef49061bf44c7d11252e56057470d1421bcd4e6506af3a67",
+    "fallback_k": 4,
+    "fallback_thr": 25,
+    "fallback_min_ratio": 1.3
+  },
+  "T5": {
+    "enabled": false,
+    "arm": "MP_xoftr_inlier4_m010",
+    "rank_mode": "inlier_top4",
+    "ratio_spatial_dedup": false,
+    "xoftr_ckpt": "/opt/watchdog/users/flame/social/SocialDivine/refdata/jetson_models/xoftr/weights_xoftr_640.ckpt",
+    "xoftr_ckpt_sha256": "6e7f24e553f76746ef49061bf44c7d11252e56057470d1421bcd4e6506af3a67",
+    "fallback_k": 4,
+    "fallback_thr": 25,
+    "fallback_min_ratio": 1.3
+  },
+  "T6_aliked": {
+    "enabled": false,
+    "base_id": "T2b",
+    "selection_mode": "ratio_gated",
+    "rank_mode": "inlier_top4",
+    "arm": "MP_aliked_inlier4_m010",
+    "fallback_k": 4,
+    "fallback_thr": 30,
+    "fallback_min_ratio": 1.3
+  },
+  "manifest_sha256": "3c5d338bf547a97b7e7d3fb952e7184e1461f725102c490d029b309bf5c2c74f"
+}
