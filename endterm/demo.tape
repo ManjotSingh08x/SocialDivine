@@ -15,7 +15,7 @@ Show
 
 Type "sed -n '/^MODEL_FILES=/,/p100/p' endterm/make_package.sh   # what the default pipeline loads" Enter
 Sleep 2s
-Type "for f in $(sed -n '/^MODEL_FILES=/,/tif\"/p' endterm/make_package.sh | tr -d '\"' | sed 's/MODEL_FILES=//'); do mkdir -p m/${f%/*}; echo stub > m/$f; done" Enter
+Type `for f in $(sed -n '/^MODEL_FILES=/,/tif"/p' endterm/make_package.sh | tr -d '"' | sed 's/MODEL_FILES=//'); do mkdir -p m/${f%/*}; echo stub > m/$f; done` Enter
 Sleep 1s
 Type "touch r.pdf p.pdf; bash endterm/make_package.sh out m r.pdf p.pdf | tail -7" Enter
 Sleep 4s
