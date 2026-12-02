@@ -1,0 +1,4 @@
+# training bank holds rendered Cartosat crops (competition imagery): never commit
+runs/
+results/
+__pycache__/

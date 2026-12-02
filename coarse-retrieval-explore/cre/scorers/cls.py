@@ -44,7 +44,8 @@ class ClsScorer(GlobalScorer):
         c = cls.float()
         return c / torch.linalg.norm(c, dim=-1, keepdim=True).clamp_min(1e-12)
 
-    def prepare(self, tile_store, tile_levels: np.ndarray, tune_query_desc: List[np.ndarray]) -> None:
+    def prepare(self, tile_store, tile_levels: np.ndarray, tune_query_desc: List[np.ndarray],
+                *, cache_gallery: bool = True) -> None:
         if not self.centre:
             return
         tile_levels = np.asarray(tile_levels, np.float64)
@@ -58,6 +59,8 @@ class ClsScorer(GlobalScorer):
             T = np.asarray(tile_store.rows(rows), dtype=np.float32)   # float16 store rows -> float32 copies
             m = T.mean(0).astype(np.float32)
             mu[g] = m
+            if cache_gallery:
+                centred[g] = _unit(T - m).astype(np.float32)
             row_level[rows] = li
             row_pos[rows] = np.arange(len(rows))
         self._levels, self._mu, self._centred = levels, mu, centred

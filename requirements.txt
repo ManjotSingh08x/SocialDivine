@@ -6,3 +6,11 @@
 pytest
 # CFOG / RIFT reference matchers (coarse-retrieval-explore/fusion_sweep/handcrafted_ref.py)
 scipy
+# outlier viewer notebook (coarse-retrieval-explore/fusion_sweep/outliers.ipynb)
+ipywidgets
+# STHN fine-matching baseline (coarse-retrieval-explore/fine_sweep/sthn.py)
+kornia
+scikit-image
+yacs
+einops
+loguru

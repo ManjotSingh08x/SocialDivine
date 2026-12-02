@@ -1,8 +1,9 @@
 import os
 
 import numpy as np
+import pytest
 
-from cre.qcache import load_frames, load_query, save_query
+from cre.qcache import has_complete_query, load_frames, load_query, save_query
 from cre.types import Query, TokenBundle
 
 LAYERS = (12, 16, 20, 24)
@@ -31,6 +32,7 @@ def test_query_round_trip(tmp_path):
     b = _bundle(rng)
     path = save_query(d, q, b)
     assert path == os.path.join(d, "queries", "pad", "f0001.npz") and os.path.exists(path)
+    assert has_complete_query(d, "pad", "f0001", LAYERS)
 
     q2, b2 = load_query(d, "pad", "f0001")
     assert q2.frame_id == "f0001" and q2.aspect == "pad"
@@ -48,6 +50,31 @@ def test_query_round_trip(tmp_path):
         assert b2.patches[l].dtype == np.float32 and b2.patches[l].shape == (3, 4, 8)
         np.testing.assert_allclose(b2.cls[l], b.cls[l], atol=1e-3)
         np.testing.assert_allclose(b2.patches[l], b.patches[l], atol=1e-2)
+
+
+def test_interrupted_query_write(tmp_path, monkeypatch):
+    d = str(tmp_path)
+    rng = np.random.default_rng(0)
+    q = Query("f0001", "pad", np.zeros((32, 48), np.uint8), np.ones((32, 48), bool),
+              1.7, 1.6, (0.0, 0.0), 27.06, 71.48)
+    bundle = _bundle(rng)
+    path = tmp_path / "queries" / "pad" / "f0001.npz"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert not has_complete_query(d, "pad", "f0001", LAYERS)
+    save_query(d, q, bundle)
+    assert has_complete_query(d, "pad", "f0001", LAYERS)
+    original = path.read_bytes()
+
+    def interrupted_save(f, **arrays):
+        f.write(b"partial")
+        raise OSError("write interrupted")
+
+    monkeypatch.setattr(np, "savez", interrupted_save)
+    with pytest.raises(OSError, match="write interrupted"):
+        save_query(d, q, bundle)
+    assert path.read_bytes() == original
+    assert list(path.parent.iterdir()) == [path]
 
 
 def _write_devset(d):

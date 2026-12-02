@@ -162,6 +162,13 @@ def tile_at_gsd(src, a, bands, nodata, alpha_idx, lohi, gsd, label, resamp, writ
             canvas[:, :out_h, :out_w] = img
             name = f"gsd_{label}_{a.prefix}_r{r:04d}_c{c:04d}.png"
             Image.fromarray(np.transpose(canvas, (1, 2, 0)), "RGB").save(os.path.join(a.outdir, name))
+            mask_column = {}
+            if a.write_valid_masks:
+                mask = np.zeros((T, T), dtype=np.uint8)
+                mask[:out_h, :out_w] = m.astype(np.uint8) * 255
+                mask_file = f"valid_masks/{name}"
+                Image.fromarray(mask).save(os.path.join(a.outdir, mask_file))
+                mask_column["mask_file"] = mask_file
 
             left, bottom, right, top = win_bounds(Window(col_off, row_off, src_tw, src_th), src.transform)
             cx, cy = (left + right) / 2, (bottom + top) / 2
@@ -184,6 +191,7 @@ def tile_at_gsd(src, a, bands, nodata, alpha_idx, lohi, gsd, label, resamp, writ
                 "valid_fraction": round(float(frac), 4),
                 "resampling": a.resampling, "crs": crs_str,
                 "source_file": os.path.basename(a.input),
+                **mask_column,
             })
             saved += 1
         if (r + 1) % 10 == 0:
@@ -213,6 +221,8 @@ def main():
                     help="keep only tiles whose valid-pixel fraction is > this (e.g. 0.95). Default 0 = drop only empty tiles")
     ap.add_argument("--resampling", choices=["nearest", "bilinear", "cubic", "average"], default="average")
     ap.add_argument("--prefix", default="tile")
+    ap.add_argument("--write-valid-masks", action="store_true",
+                    help="Save aligned validity masks and include mask_file in tiles.csv")
     a = ap.parse_args()
 
     if a.levels:
@@ -226,6 +236,8 @@ def main():
     if a.overlap >= a.tile:
         sys.exit("--overlap must be smaller than --tile")
     os.makedirs(a.outdir, exist_ok=True)
+    if a.write_valid_masks:
+        os.makedirs(os.path.join(a.outdir, "valid_masks"), exist_ok=True)
     resamp = getattr(Resampling, a.resampling)
 
     with rasterio.open(a.input) as src:
@@ -256,7 +268,8 @@ def main():
 
         summary = []
         with open(os.path.join(a.outdir, "tiles.csv"), "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+            fields = [*CSV_COLUMNS, "mask_file"] if a.write_valid_masks else CSV_COLUMNS
+            writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             for gsd, label in jobs:
                 summary.append(tile_at_gsd(src, a, bands, nodata, alpha_idx, lohi, gsd, label, resamp, writer))
