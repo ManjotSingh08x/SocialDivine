@@ -55,3 +55,12 @@ def test_points_bins():
     sig = score.sigma_m(500, 200)
     assert [score.points(k * sig, sig) for k in (0.5, 1.5, 3, 7, 9)] == [10, 6, 3, 0, -20]
     assert abs(score.sigma_m(50, 200) - score.sigma_m(100, 200)) < 1e-12      # altitude floored at 100 m
+
+
+def test_solution_that_never_started_fails(tmp_path):
+    log = "[supervisor] no worker became ready: answering every row no_match\n" + "".join(
+        f"[supervisor] {n}: no_match, no worker ready within the deadline\n[endterm] row {i} {n} no_match 0.00 s\n"
+        for i, n in enumerate(("a.png", "b.png", "c.png"), 1))
+    res = "filename,status,lat,lon,confidence\n" + "".join(f"{n},no_match,,,\n" for n in ("a.png", "b.png", "c.png"))
+    s = score.summarise(*files(tmp_path, results=res, log=log))
+    assert not s["ok"] and s["supervisor_no_match"] == 3 and "never started" in s["errors"][0]
