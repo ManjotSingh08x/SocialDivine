@@ -15,6 +15,12 @@ The Orin's CPU and GPU share 16 GB. Three things made the run's memory behave ba
   - torch keeps a cuFFT plan per transform size (default up to 4096). DSMAC and the rerank transform sizes change
     with every frame, so the plan cache, and the GPU/host memory the plans hold, grew for the whole run.
     CUFFT_PLAN_CACHE_MAX bounds it (a plan for a given size is rebuilt identically when needed again).
+  - Stalls of 10-25 s in a single map read: the Orin's NVMe (WD Green SN350, DRAM-less) sometimes completes a read
+    only after 20-24 s (/proc/diskstats: read time jumps by 20364 / 24303 ms at completion, no sector completes in
+    between, no kernel timeout or reset logged; memory free 3-4 GB, CPUs idle: not memory pressure). The stalled
+    thread sits in D state in wait_on_page_bit_common, page-faulting into the pyramid memmap (sd/mapsrc.py). Software
+    cannot make the drive faster; PYRAMID_IN_RAM keeps the pyramid (DSMAC discs, rerank tiles, crops coarser than
+    MAX_NATIVE_DECIMATION) off the disk during frames. Native GeoTIFF reads of fine crops can still wait on the drive.
   - torch's caching allocator keeps every block it ever cudaMalloc'ed; the largest crops (stage 2 at high altitude:
     single 640 MB U-Net activations) leave GBs cached. CUDA_EMPTY_CACHE_MB: between frames, release the cache when it
     holds more than this, so the next large cudaMalloc does not meet a full NvMap.
