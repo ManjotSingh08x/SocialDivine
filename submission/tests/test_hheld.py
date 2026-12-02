@@ -317,13 +317,14 @@ def test_eval_dsmac_pool_and_signals_vs_reference():
 
 
 def test_eval_final_r16():
-    """Final order (zw, HH_FUSION_WEIGHTS of the run) on the 320 test frames: R@16 in [0.922, 0.928]
-    (reference c2:dsmac@B: 0.925 with 0.4/0.3/0.3, 0.922 with the frozen H 0.4/0.4/0.2)."""
+    """Final order (zw, HH_FUSION_WEIGHTS of the run) on the 320 test frames: R@16 in [0.922, 0.928], i.e. 295 to
+    297 of 320 frames (reference c2:dsmac@B: 296/320 = 0.925 with 0.4/0.3/0.3, 295/320 = 0.9219 with the frozen H
+    0.4/0.4/0.2). Measured (OpenCV 5.1, reference stores): 295/320 with either weight set."""
     fids = _eval()
     w = json.load(open(os.path.join(EVAL, "run.json")))["settings"]["HH_FUSION_WEIGHTS"]
     ours = read_pool(os.path.join(EVAL, "candidates.csv"), "hh:dsmac@B", fids)
     fh = [first_hit_of(ours[f], w) if f in ours else None for f in sorted(fids)]
-    assert 0.922 <= r_at(fh, 16) <= 0.928, r_at(fh, 16)
+    assert 295 <= round(r_at(fh, 16) * 320) <= 297, r_at(fh, 16)
 
 
 def test_reference_fusion_reproduces_published_r16():
