@@ -145,7 +145,7 @@ def cfog_match(Qf, Mq, Tf, Mt, min_overlap=0.5, qcache=None):
 
 
 # ------------------------------------------------------------------------------------------------- RIFT
-_BANKS = {}
+_BANKS = {}   # LRU of 4 shapes: the query's shape changes every frame (unbounded: ~13 MB of RAM per frame)
 
 
 def log_gabor_bank(rows, cols, nscale=4, norient=6, min_wl=3.0, mult=1.6, sigma_onf=0.75):
@@ -153,6 +153,7 @@ def log_gabor_bank(rows, cols, nscale=4, norient=6, min_wl=3.0, mult=1.6, sigma_
     (Kovesi, phasecong3 conventions)."""
     key = (rows, cols, nscale, norient, min_wl, mult, sigma_onf)
     if key in _BANKS:
+        _BANKS[key] = _BANKS.pop(key)     # most recent last
         return _BANKS[key]
     u = np.fft.fftfreq(cols)[None, :]
     v = np.fft.fftfreq(rows)[:, None]
@@ -174,6 +175,8 @@ def log_gabor_bank(rows, cols, nscale=4, norient=6, min_wl=3.0, mult=1.6, sigma_
         dtheta = np.minimum(np.abs(np.arctan2(ds, dc)) * norient / 2, np.pi)
         angular.append((np.cos(dtheta) + 1) / 2)
     _BANKS[key] = (radial, angular)
+    while len(_BANKS) > 4:
+        del _BANKS[next(iter(_BANKS))]
     return radial, angular
 
 

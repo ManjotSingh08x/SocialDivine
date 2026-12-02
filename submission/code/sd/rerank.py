@@ -32,6 +32,7 @@ Speed-ups that leave the output unchanged (tests/test_rerank_gpu.py, scripts/rer
 import math
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -75,8 +76,19 @@ def _gauss_kernel(sigma, device, dtype):
     return _GAUSS[key]
 
 
-@torch.inference_mode()
 def cfog_features_torch(grays, valids, device, n_orient=9, sigma=1.5, soft=0.05, dtype=torch.float64):
+    """_cfog_features_torch in chunks within RERANK_GPU_CHUNK_MB (its (B*C, 1, H, W+12) padded channels)."""
+    B, H, W = np.shape(grays)
+    c = _chunk(n_orient * H * (W + 16) * torch.finfo(dtype).bits // 8, device)
+    if B <= c:
+        return _cfog_features_torch(grays, valids, device, n_orient, sigma, soft, dtype)
+    parts = [_cfog_features_torch(grays[a:a + c], valids[a:a + c], device, n_orient, sigma, soft, dtype)
+             for a in range(0, B, c)]
+    return torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts])
+
+
+@torch.inference_mode()
+def _cfog_features_torch(grays, valids, device, n_orient=9, sigma=1.5, soft=0.05, dtype=torch.float64):
     """hc.cfog_features for a batch of same-size images: grays (B, H, W) float32, valids (B, H, W) bool (numpy)
     -> ((B, C, H, W) float32 tensor, inner (B, H, W) bool tensor) on `device`.
 
@@ -186,10 +198,13 @@ class TorchNCC:
     def peak(self, T, Mt):
         """(B,) float64 numpy: NCC peak per tile (the score's float32 max, as peaks()), NaN when no shift has
         enough overlap. peaks() without the robust z, which the fusion does not use."""
-        score, ok = self.scores(T, Mt)
-        pk = score.flatten(1).amax(1).double()
-        pk = torch.where(ok.flatten(1).any(1), pk, torch.full_like(pk, math.nan))
-        return pk.cpu().numpy()
+        c = _chunk(self.C * self.Hs * (self.Ws // 2 + 1) * 8, self.device)       # the (B, C, Hs, Ws/2+1) complex64 tile spectra
+        out = []
+        for a in range(0, len(T), c):
+            score, ok = self.scores(T[a:a + c], Mt[a:a + c])
+            pk = score.flatten(1).amax(1).double()
+            out.append(torch.where(ok.flatten(1).any(1), pk, torch.full_like(pk, math.nan)).cpu().numpy())
+        return np.concatenate(out)
 
     def peaks(self, T, Mt):
         """[(peak, robust z of the peak)] per tile, as hc.cfog_match (NaN when no shift has enough overlap)."""
@@ -207,17 +222,31 @@ class TorchNCC:
         return out
 
 
-_FILT = {}
+_FILT = OrderedDict()   # (rows, cols, ...) -> filters; LRU of 2: the tile size and the current frame's query size
+                        # (query sizes differ per frame: an unbounded cache grew the GPU memory ~6.5 MB per frame)
 
 
 def _log_gabor_filters(rows, cols, nscale, norient, mult, device):
     """(O, S, H, W) float32 log-Gabor filters on `device`, cached (the same values phase_congruency_torch builds)."""
     key = (rows, cols, nscale, norient, mult, str(device))
-    if key not in _FILT:
-        radial, angular = hc.log_gabor_bank(rows, cols, nscale, norient, mult=mult)
-        _FILT[key] = torch.from_numpy(np.stack([[(radial[s] * angular[o]).astype(np.float32) for s in range(nscale)]
-                                                for o in range(norient)])).to(device)
+    if key in _FILT:
+        _FILT.move_to_end(key)
+        return _FILT[key]
+    radial, angular = hc.log_gabor_bank(rows, cols, nscale, norient, mult=mult)
+    _FILT[key] = torch.from_numpy(np.stack([[(radial[s] * angular[o]).astype(np.float32) for s in range(nscale)]
+                                            for o in range(norient)])).to(device)
+    while len(_FILT) > 2:
+        _FILT.popitem(last=False)
     return _FILT[key]
+
+
+def _chunk(per_item_bytes, device):
+    """Items per GPU call so that no single tensor of per_item_bytes per item exceeds RERANK_GPU_CHUNK_MB (Orin:
+    NvMap fails large allocations when memory is fragmented). On CUDA the per-item results do not depend on the
+    chunking (tests, scripts/rerank_equiv.py); torch's CPU reductions do, so CPU devices are not chunked."""
+    if torch.device(device).type != "cuda":
+        return 1 << 30
+    return max(1, int(settings.RERANK_GPU_CHUNK_MB * 2 ** 20 // max(1, per_item_bytes)))
 
 
 def _median_like_quantile(x, mask):
@@ -232,9 +261,21 @@ def _median_like_quantile(x, mask):
     return torch.lerp(xs.gather(-1, below).double(), xs.gather(-1, above).double(), rank - below.double())[..., 0]
 
 
-@torch.inference_mode()
 def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6,
                            fast=False):
+    """_phase_congruency_torch in chunks: its largest tensor, the (B, O, S, H, W) complex64 filter responses, stays
+    within RERANK_GPU_CHUNK_MB (16 tiles of 256 px: 192 MiB in one piece)."""
+    c = _chunk(norient * nscale * grays.shape[1] * grays.shape[2] * 8, device)
+    out = []
+    for a in range(0, len(grays), c):
+        out += _phase_congruency_torch(grays[a:a + c], valids[a:a + c], device, nscale, norient, k, cutoff, g, mult,
+                                       fast)
+    return out
+
+
+@torch.inference_mode()
+def _phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6,
+                            fast=False):
     """hc.phase_congruency for a batch of same-size images (B, H, W) in torch: [(M, m, A)] as numpy float32.
 
     fast (RERANK_PC_FAST): the same values with less overhead: cached filters, the noise median of all images in one

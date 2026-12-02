@@ -158,6 +158,8 @@ RERANK_CFOG_PIPELINE = True          # CPU features as their own thread tasks ri
                                      # batch while the threads do the next (False: inside the RIFT task, NCC at the end)
 RERANK_PC_FAST = True                # phase congruency: cached filters, the noise medians from one float32 sort (exactly
                                      # torch.quantile's float64 result), argmax map on the GPU: 24.6 -> 12.9 ms / batch
+RERANK_GPU_CHUNK_MB = 128            # largest single GPU tensor in the rerank's batched calls (sd/rerank._chunk); the
+                                     # Orin's NvMap fails big allocations (f1c6f38, real400: NVML assert, worker lost)
 RERANK_RENDER_THREADS = 4            # tiles rendered in this many threads, one batch ahead, each with its own map
                                      # handles (MapSet.clone); 0 = on serve's thread, as before
 BLAS_THREADS = 1                     # OpenBLAS threads (sd/blas.py, set in Localiser.__init__; 0 = library default,

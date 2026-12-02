@@ -246,3 +246,31 @@ def test_real_frames_same_order(monkeypatch):
     finally:
         if b0:
             blas.set_threads(b0)
+
+
+@needs_cuda
+@pytest.mark.parametrize("device", ["cuda"])
+def test_chunking_identical_and_caches_bounded(monkeypatch, device):
+    """RERANK_GPU_CHUNK_MB splits the batched GPU calls without changing a value; the filter / bank caches stay small
+    when the query size changes every frame (f1c6f38 grew GPU memory ~6.5 MB per frame on the Orin)."""
+    dev = torch.device(device)
+    grays, valids = tiles_and_masks()
+    q = thermal_crop(scene(0), 37, 21)
+    qv = np.ones(q.shape, bool)
+    Qf, qin = hc.cfog_features(q, qv)
+    monkeypatch.setattr(settings, "RERANK_GPU_CHUNK_MB", 1 << 20)          # one piece
+    pc_ref = rerank.phase_congruency_torch(grays, valids, dev, fast=True)
+    T_ref, i_ref = rerank.cfog_features_torch(grays, valids, dev)
+    ncc = rerank.TorchNCC(Qf, qin, 256, 256, dev, 0.5)
+    pk_ref = ncc.peak(T_ref, i_ref)
+    monkeypatch.setattr(settings, "RERANK_GPU_CHUNK_MB", 1)                # one image per call
+    pc = rerank.phase_congruency_torch(grays, valids, dev, fast=True)
+    T, i = rerank.cfog_features_torch(grays, valids, dev)
+    assert torch.equal(T, T_ref) and torch.equal(i, i_ref)
+    assert np.array_equal(ncc.peak(T, i), pk_ref, equal_nan=True)
+    for a, b in zip(pc, pc_ref):
+        assert all(np.array_equal(x, y) for x, y in zip(a, b))
+    for h in range(40, 60):                                                # a new query size per "frame"
+        img = np.zeros((h, h + 3), np.float32)
+        rerank.phase_congruency_torch(img[None], np.ones((1, h, h + 3), bool), dev, fast=True)
+    assert len(rerank._FILT) <= 2 and len(hc._BANKS) <= 4
