@@ -1,4 +1,4 @@
-# Declarations — team 4389 (end-term)
+# Declarations: team 4389 (end-term)
 
 Every public dataset, pretrained model and piece of third-party code used by the end-term solution, with its
 licence. This file replaces `midterm/DECLARATIONS.md` and the final-round draft on branch `final-improve`. The
@@ -74,8 +74,8 @@ None of these is loaded by the shipped configuration.
 | DINOv3 ViT-L/16 + edge LoRA | `code/sd/dinoedge.py` | Team LoRA on the DINOv3 base above, CAEVL stage 2 on map tiles | DINOv3 License | Experimental |
 | MINIMA RoMa (`minima_roma.pth`) + DINOv2 ViT-L/14 (`dinov2_vitl14_pretrain.pth`) | `MATCHER = "roma"` | MINIMA release. DINOv2 by Meta | MINIMA: Apache-2.0. RoMa code: MIT. DINOv2: Apache-2.0 | Matcher option. Its DINOv2 loading was not checked for offline use (not shipped) |
 | MINIMA XoFTR / LoFTR checkpoints | `MATCHER = "minima_xoftr"` / `"loftr"` | MINIMA release | Apache-2.0 | Matcher options |
-| XoFTR 840 px (`weights_xoftr_840.ckpt`, sha256 `9b56ca3b…4f3f`) | — | OnderT/XoFTR | Apache-2.0 | Mid-term matcher ablation |
-| Encoder comparison (mid-term): `facebook/dinov2-with-registers-{small,base,large}`, DINOv3 `{vits16,vits16plus,vitb16,vitl16}` LVD and `vitl16` SAT-493M, DINOv3 ConvNeXt `{tiny,small,base,large}` | — | Hugging Face | DINOv2: Apache-2.0. DINOv3: DINOv3 License | Used to choose the mid-term encoder |
+| XoFTR 840 px (`weights_xoftr_840.ckpt`, sha256 `9b56ca3b…4f3f`) | - | OnderT/XoFTR | Apache-2.0 | Mid-term matcher ablation |
+| Encoder comparison (mid-term): `facebook/dinov2-with-registers-{small,base,large}`, DINOv3 `{vits16,vits16plus,vitb16,vitl16}` LVD and `vitl16` SAT-493M, DINOv3 ConvNeXt `{tiny,small,base,large}` | - | Hugging Face | DINOv2: Apache-2.0. DINOv3: DINOv3 License | Used to choose the mid-term encoder |
 
 ## 5. Datasets
 
@@ -133,10 +133,11 @@ by the organisers. TensorRT is used only by the optional `XOFTR_BACKEND = "trt"`
   steps and no interactive input.
 - **Shipped constants come from the dev region only.** `caevl.pt` and `caevl_query_mean.json` were computed on the
   supplied dev map and dev tuning frames. Neither depends on the evaluation region.
-- **Elevation data (to confirm against the rules).** The PnP refinement reads a public Copernicus DEM tile of the
-  dev region (section 1). It is elevation data, not imagery, and it is shipped in `models/`, not downloaded.
-  Whether an external DEM is allowed, and whether a tile covering the evaluation region may be shipped, is **to
-  confirm** with the organisers. Without the file, `PnPRefiner` falls back to flat ground (`PNP_DEM` missing), and
+- **Elevation data.** The end-term guidelines (section 5, "Allowed") permit public datasets "such as elevation
+  models" when declared and their terms permit the use; this file is that declaration. The PnP refinement reads one
+  public Copernicus DEM tile of the dev region (section 1). It is elevation data, not imagery, and it is shipped in
+  `models/`, not downloaded. It is read only inside `PNP_DEM_BBOX`; everywhere else, including a blind region
+  outside that tile, `PnPRefiner` uses flat ground. Without the file it uses flat ground everywhere, and
   `PNP = False` turns the step off.
 - **Licences.** SuperPoint and the Caltech data are non-commercial research licences. Both are declared here, as
   the rules require. Everything else is permissive (Apache-2.0, MIT, BSD), the DINOv3 License (not shipped), or
