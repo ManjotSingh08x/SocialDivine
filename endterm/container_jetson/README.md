@@ -1,7 +1,8 @@
 # Jetson container (timed run): NVIDIA Jetson Orin NX 16 GB, 15 W
 
-Everything is inside the image: `code/` (entry point `code/run`), `models/` (CAEVL, MINIMA SP+LightGlue + SuperPoint
-v1, XoFTR 640), and the Python packages. Nothing is downloaded at run time.
+Everything is inside the image: `code/` (entry point `code/run`), `models/` (CAEVL; DISK "epipolar" + the team's
+retrained LightGlue, p67 and p100; XoFTR 640; the Copernicus DEM tile for the PnP step), and the Python packages.
+Nothing is downloaded at run time. Models, data and licences: `DECLARATIONS.md`.
 
 ## Build (on the Jetson)
 ```
@@ -32,7 +33,8 @@ Behaviour:
 - Each image is answered on its own: no information is carried between images, and file names, order and timing are
   not used.
 
-Start-up (loading the artefacts and models, before the first image) takes about 25 s on the Orin. Peak memory is
-about 12.7 GB of the shared 16 GB. Latency per image on the Orin at 15 W, 400 dev test frames: mean 18.0 s, max 28.7 s.
+Latency per image on the Orin NX at 15 W with this pipeline (mid-term harness, full compressed map, defaults):
+400 real dev frames mean 6.4 s, p95 11.7 s; 800 synthetic frames mean 4.3 s, p95 7.4 s. Whole-machine memory during
+a run is about 8.6 to 9.9 GB of the shared 16 GB.
 
 The mid-term harness protocol is still available: `docker run -i ... --entrypoint /opt/sd/code/run IMAGE serve`.

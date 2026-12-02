@@ -12,7 +12,11 @@ set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <out_dir> <models_dir> [report.pdf] [presentation.pdf]" >&2; exit 2; }
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"; sub="$here/../submission"
 out="$1"; models="$(cd -- "$2" && pwd)"; team="${TEAM_CODE:-team4389}"
-MODEL_FILES="caevl/caevl.pt xoftr/weights_xoftr_640.ckpt minima/minima_lightglue.pth minima/superpoint_v1.pth"
+# The default pipeline (settings.py: CAEVL, MATCHER2 "disk_lg", FINE_SCHEDULE "akul_final" with XoFTR stage 3 and the
+# DEM PnP) plus p100 for the optional "t8"/"t9"/"t10" schedules. MINIMA / SuperPoint ("sp_lg") are not shipped
+# (SuperPoint is non-commercial; see DECLARATIONS.md section 4).
+MODEL_FILES="caevl/caevl.pt xoftr/weights_xoftr_640.ckpt disklg/epipolar-save.pth disklg/lg_disk_epipolar_v1_p67.pt
+  disklg/lg_disk_epipolar_v1_p100.pt dem/Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif"
 [ -f "$sub/code/XoFTR/src/xoftr/__init__.py" ] || [ -d "$sub/code/XoFTR/src" ] || { echo "submission/code/XoFTR missing: run submission/setup_assets.sh" >&2; exit 1; }
 for f in $MODEL_FILES; do [ -f "$models/$f" ] || { echo "missing model $models/$f" >&2; exit 1; }; done
 mkdir -p "$out"
@@ -20,7 +24,7 @@ for d in container_jetson container_gpu preprocessing; do
   t="$out/$d"; rm -rf "$t"; mkdir -p "$t/models"
   rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude overrides.json "$sub/code/" "$t/code/"   # -L: vendored dirs may be symlinks
   for f in $MODEL_FILES; do mkdir -p "$t/models/$(dirname "$f")"; cp -p "$models/$f" "$t/models/$f"; done
-  for l in "$models"/minima/LICENSE* "$models"/xoftr/LICENSE* "$models"/caevl/LICENSE*; do [ -f "$l" ] && cp -p "$l" "$t/models/$(basename "$(dirname "$l")")/"; done
+  for l in "$models"/{xoftr,caevl,disklg,dem}/LICENSE*; do [ -f "$l" ] && cp -p "$l" "$t/models/$(basename "$(dirname "$l")")/"; done
   cp -p "$sub/requirements.txt" "$t/"
   cp -p "$sub/DECLARATIONS.md" "$t/"
 done
