@@ -148,6 +148,13 @@ def main():
                         both_hit_at16=sum(1 for f in fids if (fo.get(f) or 999) <= 16 and (fr.get(f) or 999) <= 16),
                         only_ours_at16=[f for f in fids if (fo.get(f) or 999) <= 16 < (fr.get(f) or 999)],
                         only_ref_at16=[f for f in fids if (fr.get(f) or 999) <= 16 < (fo.get(f) or 999)])
+    bands = defaultdict(list)
+    for f, rows in ocand.items():
+        bands[rows[0]["band"]].append(f)
+    rep["final"]["ours_R@16_by_band"] = {b: (round(sum(1 for f in fs if (fo.get(f) or 999) <= 16) / len(fs), 3), len(fs))
+                                          for b, fs in sorted(bands.items())}
+    rep["final"]["ref_R@16_by_band"] = {b: round(sum(1 for f in fs if (fr.get(f) or 999) <= 16) / len(fs), 3)
+                                         for b, fs in sorted(bands.items())}
     print(json.dumps(rep, indent=1))
     if a.json:
         json.dump(rep, open(a.json, "w"), indent=1)
