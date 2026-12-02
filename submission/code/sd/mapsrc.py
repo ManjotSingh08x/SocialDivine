@@ -161,9 +161,14 @@ class MapSet:
         self.sources = sources
 
     def clone(self):
-        """The same maps through new dataset handles (a rasterio handle must not be shared between threads; the
-        pyramids are re-opened as memmaps). Renders are identical to this set's."""
-        return MapSet([MapSource(s.path, s.stretch, s.pyramid_paths) for s in self.sources])
+        """The same maps through new dataset handles (a rasterio handle must not be shared between threads); the
+        read-only pyramid memmaps are shared, not re-opened (file descriptors). Renders are identical to this set's."""
+        out = []
+        for s in self.sources:
+            c = MapSource(s.path, s.stretch)
+            c.pyramid, c.pyramid_paths = s.pyramid, s.pyramid_paths
+            out.append(c)
+        return MapSet(out)
 
     @classmethod
     def from_index(cls, index, map_dir=None, preprocess_dir=None):

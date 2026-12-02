@@ -9,12 +9,14 @@ Per frame both variants score the WHOLE pool (RERANK_BUDGET_S = inf), everything
   recall    R@1/4/16/32 of a right tile (within half a tile of the true footprint centre) for both
   time      rerank seconds per variant and main-thread stage split (info["rerank_t"])
 
-Variants: cpu = RERANK_CFOG_GPU False, RERANK_RENDER_THREADS 0 (the previous default); gpu = RERANK_CFOG_GPU True,
-RERANK_RENDER_THREADS --render-threads, OpenBLAS --blas-threads (sd/blas.py; old: library default).
+Variants: "cpu" = OLD below (the rerank before the speed-ups; OpenBLAS at the library default); "gpu" = the current
+settings, changed by --set NAME=PYVALUE (e.g. --set RERANK_CFOG_DTYPE='"float32"'). --ref-cache DIR keeps the old
+variant's results per frame so further variants only run the new one.
 
     SD_MAP=... SD_PREPROCESS=... python3 scripts/rerank_equiv.py DUMP_DIR OUT.jsonl [--limit N] [--feat-tiles 16]
 """
 import argparse
+import ast
 import glob
 import json
 import math
@@ -30,6 +32,9 @@ from sd import blas, geo, settings, rerank, handcrafted as hc  # noqa: E402
 from sd.mapsrc import MapSet, load_index  # noqa: E402
 
 KS = (1, 4, 16, 32)
+# the rerank as it was before these speed-ups
+OLD = dict(RERANK_CFOG_GPU=False, RERANK_RENDER_THREADS=0, BLAS_THREADS=0, RERANK_PC_FAST=False,
+           RERANK_CFOG_PIPELINE=False, RERANK_CFOG_DTYPE="float64")
 
 
 def rank_of_hit(cands, order, fc, tile_m):
@@ -48,8 +53,9 @@ def main():
     ap.add_argument("--shard", default="0/1", help="i/k: every k-th frame from the i-th (run k processes in parallel)")
     ap.add_argument("--summary", nargs="*", help="only summarise these OUT.jsonl files (e.g. the shards)")
     ap.add_argument("--feat-tiles", type=int, default=16)
-    ap.add_argument("--render-threads", type=int, default=6, help="RERANK_RENDER_THREADS of the new variant")
-    ap.add_argument("--blas-threads", type=int, default=1, help="BLAS_THREADS of the new variant")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=PYVALUE",
+                    help="settings of the new variant (default: the settings as they are, i.e. serve's)")
+    ap.add_argument("--ref-cache", help="directory caching the old variant's order and signals per frame")
     a = ap.parse_args()
     if a.summary is not None:
         recs = {}
@@ -61,11 +67,25 @@ def main():
     settings.RERANK_BUDGET_S = math.inf
     dev = torch.device("cuda")
     maps = MapSet.from_index(load_index())
-    settings.RERANK_RENDER_THREADS = a.render_threads
-    rr = rerank.HandcraftedReranker(maps, dev)
     blas0 = blas.get_threads()             # the old variant keeps the libraries' defaults
-    print(f"OpenBLAS threads: old {blas0}, new {a.blas_threads}", flush=True)
-    rpool = rr.rpool          # old variant: CFOG in the CPU threads, render on this thread (RERANK_RENDER_THREADS 0)
+    new_cfg = {k: getattr(settings, k) for k in OLD}
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        new_cfg[k] = ast.literal_eval(v)
+    print(f"old {OLD} (OpenBLAS {blas0})\nnew {new_cfg}", flush=True)
+
+    def apply(cfg):
+        for k, v in cfg.items():
+            setattr(settings, k, v)
+        if blas0:
+            blas.set_threads(cfg["BLAS_THREADS"] or blas0)
+
+    rrs = {}
+    for name, cfg in (("cpu", OLD), ("gpu", new_cfg)):
+        apply(cfg)
+        rrs[name] = rerank.HandcraftedReranker(maps, dev)
+    if a.ref_cache:
+        os.makedirs(a.ref_cache, exist_ok=True)
     si, sk = map(int, a.shard.split("/"))
     files = sorted(glob.glob(os.path.join(a.dump, "*.npz")))[: a.limit][si::sk]
     recs = []
@@ -76,10 +96,16 @@ def main():
             g, fc = float(d["g"]), d["fc"]
             cands = [tuple(map(float, c)) for c in d["cands"]]
             out = {}
-            for name, on in (("cpu", False), ("gpu", True)):
-                rr.cfog_gpu, rr.rpool = on, (rpool if on else None)
-                if blas0:
-                    blas.set_threads(a.blas_threads if on else blas0)
+            ref = os.path.join(a.ref_cache, os.path.basename(f)) if a.ref_cache else None
+            if ref and os.path.exists(ref):
+                r = np.load(ref, allow_pickle=True)
+                out["cpu"] = dict(order=r["order"].tolist(), sig={s: r["sig_" + s] for s in ("pipe", "cos", "cfog", "rift")},
+                                  s=float(r["s"]), t=json.loads(str(r["t"])), scored=int(r["scored"]))
+            for name, cfg in (("cpu", OLD), ("gpu", new_cfg)):
+                if name in out:
+                    continue
+                apply(cfg)
+                rr = rrs[name]
                 torch.cuda.synchronize()
                 t = time.time()
                 _, info = rr(q, g, cands)
@@ -87,6 +113,10 @@ def main():
                 order = [cands.index(c) for c in _]
                 out[name] = dict(order=order, sig={s: v.copy() for s, v in rr.last_signals.items()}, s=dt,
                                  t=info["rerank_t"], scored=info["rerank_scored"])
+                if name == "cpu" and ref:
+                    np.savez(ref, order=np.array(order), s=dt, t=json.dumps(info["rerank_t"]),
+                             scored=info["rerank_scored"], **{"sig_" + s: v for s, v in out[name]["sig"].items()})
+            rr = rrs["gpu"]
             c, gp = out["cpu"], out["gpu"]
             dcf = np.abs(gp["sig"]["cfog"] - c["sig"]["cfog"])
             nan_same = bool((np.isnan(gp["sig"]["cfog"]) == np.isnan(c["sig"]["cfog"])).all())
@@ -109,13 +139,11 @@ def main():
             if a.feat_tiles:
                 exact, tot, mx, mask_same = 0, 0, 0.0, True
                 idx = list(range(min(a.feat_tiles, len(cands))))
-                if blas0:
-                    blas.set_threads(blas0)
+                apply(OLD)
                 tl = [rr._tile(cands[i][0], cands[i][1], g) for i in idx]       # old: this thread, default BLAS
-                if blas0:
-                    blas.set_threads(a.blas_threads)
+                apply(new_cfg)
                 gr, va = np.stack([t[0] for t in tl]), np.stack([t[1] for t in tl])
-                Tg, ig = rerank.cfog_features_torch(gr, va, dev)
+                Tg, ig = rerank.cfog_features_torch(gr, va, dev, dtype=getattr(torch, settings.RERANK_CFOG_DTYPE))
                 rec["render_same"] = all(np.array_equal(x[0], y[0]) and np.array_equal(x[1], y[1]) for x, y in
                                          zip(tl, rr.pool.map(lambda c: rr._tile_thread(c[0], c[1], g),
                                                              [cands[i] for i in idx])))
@@ -147,7 +175,8 @@ def summarise(recs):
               "identical {}/{}".format(np.mean([r["feat_exact"] for r in recs]), min(r["feat_exact"] for r in recs),
                                        max(r["feat_absdiff_max"] for r in recs), sum(r["feat_mask_same"] for r in recs), N))
     for k in ("render_same", "cfog_nan_same", "rift_same", "order_same", "top16_same", "top16_set_same"):
-        print(f"{k:16s} {sum(r[k] for r in recs)}/{N}")
+        if k in recs[0]:
+            print(f"{k:16s} {sum(r[k] for r in recs)}/{N}")
     for name in ("pool", "cpu", "gpu"):
         rk = [r[f"rank_{name}"] for r in recs]
         print(f"R@k {name:4s} " + "  ".join(f"@{k} {sum(x is not None and x <= k for x in rk) / N:.4f}" for k in KS))
