@@ -232,3 +232,20 @@ class HHEncoder:
         v = raw_vlad(x, vt, self.centroids)
         out = torch.as_tensor(self.proj.transform(v, self.d_out, whiten=True), dtype=torch.float32)
         return d.cpu().numpy(), _l2(out).cpu().numpy()
+
+    def encode_tiles(self, tiles_u8, batch: int = 256):
+        """Tiles (k, 256, 256) uint8, no mask -> (caevl, cvlad) in CNN batches of exactly `batch` (the last one padded
+        with blank tiles). cuDNN picks its algorithm by batch size, and CNN-VLAD's hard assignment turns the resulting
+        last-bit differences into visible ones (a 32-tile batch vs 256: CNN-VLAD cos down to 0.98); the reference stores
+        were encoded in batches of 256, so the builder always uses 256."""
+        tiles_u8 = np.asarray(tiles_u8)
+        out_c, out_v = [], []
+        for s in range(0, len(tiles_u8), batch):
+            chunk = tiles_u8[s:s + batch]
+            k = len(chunk)
+            if k < batch:
+                chunk = np.concatenate([chunk, np.zeros((batch - k,) + chunk.shape[1:], chunk.dtype)])
+            c, v = self.encode(list(chunk), None, query=False)
+            out_c.append(c[:k])
+            out_v.append(v[:k])
+        return np.concatenate(out_c), np.concatenate(out_v)

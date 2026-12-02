@@ -58,20 +58,34 @@ def finish(out_dir, variant, tiles, source, seconds):
 class Writer:
     """Encodes uint8 tiles in order and keeps the float16 rows (sd/build.embed_tiles, COARSE "h_heldout")."""
 
+    BATCH = 256          # CNN batch of the reference stores (HHEncoder.encode_tiles)
+
     def __init__(self, variants, device):
         self.encs = {v: HHEncoder(*weights_paths(v), device) for v in variants}
         self.rows = {v: {p: [] for p in PARTS} for v in variants}
+        self.pending = []
         self.t_embed = 0.0
 
-    def add(self, tiles_u8):
+    def _flush(self, final=False):
+        n = sum(len(x) for x in self.pending)
+        if not n or (n < self.BATCH and not final):
+            return
+        tiles = np.concatenate(self.pending)
+        take = len(tiles) if final else (len(tiles) // self.BATCH) * self.BATCH
         t = time.time()
         for v, enc in self.encs.items():
-            c, d = enc.encode(list(tiles_u8), None, query=False)
+            c, d = enc.encode_tiles(tiles[:take], self.BATCH)
             self.rows[v]["caevl"].append(c.astype(np.float16))
             self.rows[v]["cvlad"].append(d.astype(np.float16))
         self.t_embed += time.time() - t
+        self.pending = [tiles[take:]] if take < len(tiles) else []
+
+    def add(self, tiles_u8):
+        self.pending.append(np.asarray(tiles_u8, np.uint8))
+        self._flush()
 
     def save(self, out_dir, tiles, seconds, log=print):
+        self._flush(final=True)
         for v in self.encs:
             for p in PARTS:
                 arr = np.concatenate(self.rows[v][p]) if self.rows[v][p] else np.zeros((0, 1024), np.float16)
@@ -137,7 +151,7 @@ def encode_rows(pre_dir, out_dir, variants, map_dir=None, device="cuda", workers
             u8 = np.concatenate(parts)
             t = time.time()
             for v, enc in encs.items():
-                c, d = enc.encode(list(u8), None, query=False)
+                c, d = enc.encode_tiles(u8, Writer.BATCH)
                 mms[v, "caevl"][b:stop] = c.astype(np.float16)
                 mms[v, "cvlad"][b:stop] = d.astype(np.float16)
             t_enc += time.time() - t
