@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Orin issues (2026-12-03, pipeline at `disk-lg-jetson` a9bafb1 / PR #13): status on branch `fix-orin-issues`.**
-> Evidence: the PR from `fix-orin-issues` into `disk-lg-jetson` (Orin + kratos runs, frame-level identity, diagnostics).
+> Evidence: PR #22 (`fix-orin-issues` into `disk-lg-jetson`) (Orin + kratos runs, frame-level identity, diagnostics).
 > 1. **FIXED: one wrong answer per dev set** (real400 `269b691d…`, syn800 `syn_000600`, both stage-3 XoFTR fallback).
 >    `FALLBACK_PNP_VETO` (on): a fallback pick is answered only if PnP on its inliers passes the existing T6 gates.
 >    Chosen on tune100 only. Orin: real400 2925 → 2945, syn800 → 0 wrong; kratos test400/syn800 unchanged (2984 / 7796,
