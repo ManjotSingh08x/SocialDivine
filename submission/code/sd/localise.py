@@ -13,7 +13,7 @@ import time
 import cv2
 import numpy as np
 
-from . import centring, geo, settings
+from . import centring, diag, geo, settings
 from .dsmac import interleave, make_dsmac
 from .mapsrc import MapSet, load_index
 from .models import MinimaMatcher, XoFTRMatcher, make_encoder, pick_device, seed_all, warmup
@@ -138,6 +138,7 @@ class Localiser:
     def _mark(self, stage, start):
         if self._tl is not None:
             self._tl.append((stage, round(start - self._t0, 3), round(time.time() - self._t0, 3)))
+        diag.progress(stage)
 
     def _load_tokens(self, pre, tiles, t):
         """COARSE "default": tokens.npy (RETRIEVAL_ENCODER), centred per level, kept per level as TOKENS_DTYPE."""
@@ -169,6 +170,8 @@ class Localiser:
 
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
+        from .hostmem import apply_process_policy
+        apply_process_policy(log)
         if settings.BLAS_THREADS:
             from . import blas
             blas.set_threads(settings.BLAS_THREADS)
@@ -462,9 +465,16 @@ class Localiser:
                 tried.append(self._tup(k, r))
             pick, r12 = fallback_pick(res3, settings.FALLBACK_MIN_INLIERS, settings.FALLBACK_MIN_RATIO)
             info["fallback_ratio"] = None if r12 != r12 else round(r12, 3)
+            if pick is not None and settings.FALLBACK_PNP_VETO and q["agl"] < settings.FALLBACK_PNP_VETO_MAX_ALT_M:
+                veto = self._pnp_veto(meta, q, res3[pick])
+                if veto is not None:
+                    info["fallback_veto"] = veto
+                    pick = None
             if pick is not None:
                 ans, by = dict(res3[pick], ok=True, fail=[]), settings.MATCHER + "_fallback"
         info.update(tried2=tried2, tried_up=tried_up, tried=tried, schedule="akul_final")
+        if settings.FALLBACK_STUDY:
+            info["s3_study"] = self._fallback_study(meta, q, g, cands, lat_sc, lon_sc)
         if ans is None:
             return {k: v for k, v in rejected.items() if not k.startswith("_")} if rejected else None
         info["by"] = by
@@ -493,6 +503,68 @@ class Localiser:
             except Exception as e:  # PnP is a refinement: never lose the homography answer
                 info["pnp"] = (False, f"error {type(e).__name__}: {e}", 0.0)
             self._mark("pnp", t)
+        return out
+
+    def _pnp_veto(self, meta, q, r):
+        """FALLBACK_PNP_VETO: PnP (sd/pnp.py, the T6 gates) on a stage-3 fallback pick's homography inliers. The pick is
+        refused when the pose those inliers imply fails a gate (altitude vs metadata, attitude vs IMU, reprojection,
+        shift): a tile that only looks alike gives a camera at the wrong height or attitude. Returns the reason
+        (refused) or None (kept; also when PnP is off, has no inliers or raises)."""
+        if self.pnp is None or "_p0" not in r:
+            return None
+        G, lat_c, lon_c = r["_crop"]
+        t = time.time()
+        try:
+            pr = self.pnp(meta, q["info"], G["rw"], G["rh"], r["_p0"], r["_p1"], G["g_m"], G["wc"], G["hc"], lat_c,
+                          lon_c, r["lat"], r["lon"])
+        except Exception as e:
+            log(f"fallback PnP veto: {type(e).__name__}: {e} (pick kept)")
+            return None
+        finally:
+            self._mark("veto", t)
+        return None if pr.used_pnp else pr.reason
+
+    def _fallback_study(self, meta, q, g, cands, lat_sc, lon_sc):
+        """FALLBACK_STUDY (offline tuning only, never in a timed run): stage 3 + fallback_pick on every window of 4
+        consecutive coarse candidates (ranks 0-3, 4-7, ...), whatever the frame's own answer, and for each window's
+        best valid candidate (ratio gate or not) the refit crop and PnP diagnostics. Windows without the right tile
+        stand in for the Orin's frames whose truncated rerank left the right tile out of the top 4."""
+        G3 = self._geom(q, g, settings.AKUL_S3_GEOM)
+        GR = self._geom(q, g, settings.REFIT_GEOM)
+        out = []
+        for w0 in range(0, min(len(cands), settings.FALLBACK_STUDY_K), settings.AKUL_S3_K):
+            res = []
+            for k in range(w0, min(w0 + settings.AKUL_S3_K, len(cands))):
+                r = self._try(G3, cands[k][0], cands[k][1], self.matcher, settings.FALLBACK_MIN_INLIERS, lat_sc,
+                              lon_sc, "study")
+                if r is not None:
+                    r["rank"] = k
+                    res.append(r)
+            pick, ratio = fallback_pick(res, settings.FALLBACK_MIN_INLIERS, settings.FALLBACK_MIN_RATIO)
+            anyp, _ = fallback_pick(res, settings.FALLBACK_MIN_INLIERS, 0.0)
+            rec = {"w": w0, "n": len(res), "gate": pick is not None, "ratio": None if ratio != ratio else round(ratio, 3),
+                   "inls": [r["inliers"] for r in res]}
+            if anyp is not None:
+                b = res[anyp]
+                rec.update(rank=b["rank"], inl=b["inliers"], lat=b["lat"], lon=b["lon"], scale=round(b["scale"], 3),
+                           rot=round(b["rot"], 1), iratio=round(b["ratio"], 3), dist_sc=round(b["dist_sc"], 1))
+                rr = self._try(GR, b["lat"], b["lon"], self.matcher2, settings.REFIT_MIN_INLIERS, lat_sc, lon_sc,
+                               "study")
+                if rr is not None:
+                    rec["refit"] = (rr["inliers"], rr.get("fail", ["nofit"]),
+                                    None if rr.get("lat") is None else
+                                    round(float(geo.haversine_m(rr["lat"], rr["lon"], b["lat"], b["lon"])), 1))
+                if self.pnp is not None and "_p0" in b:
+                    G, lat_c, lon_c = b["_crop"]
+                    try:
+                        pr = self.pnp(meta, q["info"], G["rw"], G["rh"], b["_p0"], b["_p1"], G["g_m"], G["wc"],
+                                      G["hc"], lat_c, lon_c, b["lat"], b["lon"])
+                        rec["pnp"] = (bool(pr.used_pnp), pr.reason, round(float(pr.cam_agl_m), 1),
+                                      round(float(pr.reproj_med_px), 2), round(float(pr.rot_diff_deg), 1),
+                                      round(float(pr.shift_vs_homog_m), 1), int(pr.n_pnp_inliers))
+                    except Exception as e:
+                        rec["pnp"] = (False, f"error {type(e).__name__}", None, None, None, None, 0)
+            out.append(rec)
         return out
 
     # -- fine: FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) ---------------------------------------------------------
