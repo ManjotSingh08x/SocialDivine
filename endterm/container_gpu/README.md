@@ -15,9 +15,11 @@ Results may differ slightly from the Jetson run in two ways:
 ```
 docker build -t team4389:endterm-gpu .     # needs BuildKit; network only during the build
 ```
-The default flavour is CUDA 12.8. It runs on Volta to Blackwell GPUs (sm_70 to sm_120) and needs an NVIDIA driver ≥ 570.
-ideaForge shares the exact server specification on 4 Dec 2026. For a driver below 570, the Dockerfile header gives the
-one-command CUDA 12.6 build: `CUDA_BASE` and the two wheel URLs change, nothing else.
+The default flavour is CUDA 12.8. It runs on Volta to Blackwell GPUs (sm_70 to sm_120).
+A Blackwell GPU needs an NVIDIA driver ≥ 570; older GPUs also run it on an older CUDA 12 driver through CUDA minor-version
+compatibility (tested on 3 Dec 2026: H100 with driver 550 and RTX 5070 Ti with driver 580, full dev runs).
+ideaForge shares the exact server specification on 4 Dec 2026. If the image does not start on that driver, the
+Dockerfile header gives the one-command CUDA 12.6 build: `CUDA_BASE` and the two wheel URLs change, nothing else.
 
 ## Run
 ```
