@@ -186,12 +186,15 @@ class Localiser:
         else:
             log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
                 f"coarse mode h_heldout ({time.time() - t:.1f} s)")
+        self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
         self.encoder = make_encoder(device=device)
-        if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
-            ck = None if settings.MATCHER == "xoftr" else os.path.join(settings.MINIMA_WEIGHTS, "minima_xoftr.ckpt")
-            self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
-        else:
-            self.matcher = MinimaMatcher(settings.MATCHER, device)
+        self.matcher = None
+        if not self.ttier:
+            if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
+                ck = None if settings.MATCHER == "xoftr" else os.path.join(settings.MINIMA_WEIGHTS, "minima_xoftr.ckpt")
+                self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
+            else:
+                self.matcher = MinimaMatcher(settings.MATCHER, device)
         self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
         if settings.COARSE == "h_heldout":
             from .hh.pipeline import HHCoarse
@@ -201,9 +204,9 @@ class Localiser:
         else:
             self.reranker = make_reranker(self.maps, device, self.cancel)
             self.dsmac = make_dsmac(self.maps, device, self.cancel)
-        warmup(self.encoder, self.matcher, log)
+        if self.matcher is not None:
+            warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
-        self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
         if settings.MATCHER2 or self.ttier:
             if settings.MATCHER2 == "disk_lg" or self.ttier:
                 from .disklg import DiskLG
@@ -221,8 +224,11 @@ class Localiser:
             from .pnp import PnPRefiner
             self.pnp = PnPRefiner(log)
         self.tdem = None
+        self.tdem_bounds = None
+        self._tdem_oob_warned = False
         if self.ttier:
             self.tdem = self._t_dem()
+            self.tdem_bounds = self._dem_bounds(self.tdem)
             if settings.T_FAST_TIER and (settings.T_TIER_CKPT[settings.T_FAST_TIER]
                                          != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
                 raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
@@ -490,22 +496,57 @@ class Localiser:
         return out
 
     # -- fine: FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) ---------------------------------------------------------
+    class _FlatDem:
+        is_flat = True
+
+        def sample(self, lats, lons):
+            a = np.zeros(np.broadcast(np.asarray(lats), np.asarray(lons)).shape)
+            return float(a) if a.ndim == 0 else a
+
     @staticmethod
-    def _t_dem():
+    def _dem_bounds(dem):
+        """Geographic (lon_min, lat_min, lon_max, lat_max) covered by a DemSampler, or None if unavailable."""
+        tr = getattr(dem, "transform", None)
+        w, h = getattr(dem, "w", None), getattr(dem, "h", None)
+        if tr is None or w is None or h is None:
+            return None
+        a, b, c, d, e, f = tr[:6]
+        corners = ((0, 0), (w, 0), (0, h), (w, h))
+        lons = [a * col + b * row + c for col, row in corners]
+        lats = [d * col + e * row + f for col, row in corners]
+        return (min(lons), min(lats), max(lons), max(lats))
+
+    @classmethod
+    def _t_dem(cls):
         """His DemSampler(Copernicus tile, bbox=T_DEM_BBOX); a flat 0 m ground without the file (logged)."""
         from .pnp_pose import DemSampler
         path = settings.PNP_DEM
         if path and os.path.isfile(path):
             dem = DemSampler(path, bbox=settings.T_DEM_BBOX)
-            log(f"T tiers: DEM {os.path.basename(path)} {dem.arr.shape}")
+            b = cls._dem_bounds(dem)
+            bstr = f", lon=[{b[0]:.4f}, {b[2]:.4f}] lat=[{b[1]:.4f}, {b[3]:.4f}]" if b else ""
+            log(f"T tiers: DEM {os.path.basename(path)} {dem.arr.shape}{bstr}")
             return dem
-        log(f"T tiers: no DEM ({path}): flat ground at 0 m")
+        log(f"WARNING: T tiers: DEM file not found ({path}); falling back to flat ground at 0 m "
+            f"(any takeoff_dem_m datum will be disabled)")
+        return cls._FlatDem()
 
-        class _Flat:
-            def sample(self, lats, lons):
-                a = np.zeros(np.broadcast(np.asarray(lats), np.asarray(lons)).shape)
-                return float(a) if a.ndim == 0 else a
-        return _Flat()
+    def _t_dem_for(self, lat_sc, lon_sc):
+        """(dem, dem_active, dem_reason) for a frame's search centre: uses flat 0 m ground when the DEM file is
+        missing or (lat_sc, lon_sc) falls outside the loaded DEM tile (avoids clamping to the tile border)."""
+        if self.tdem is None or getattr(self.tdem, "is_flat", False):
+            return self._FlatDem(), False, "missing"
+        b = self.tdem_bounds
+        if b is not None:
+            lon_min, lat_min, lon_max, lat_max = b
+            if not (lat_min <= lat_sc <= lat_max and lon_min <= lon_sc <= lon_max):
+                if not self._tdem_oob_warned:
+                    log(f"WARNING: T tiers: search centre ({lat_sc:.4f}, {lon_sc:.4f}) is outside DEM bounds "
+                        f"lat=[{lat_min:.4f}, {lat_max:.4f}] lon=[{lon_min:.4f}, {lon_max:.4f}]; "
+                        f"falling back to flat ground at 0 m (any takeoff_dem_m datum will be disabled)")
+                    self._tdem_oob_warned = True
+                return self._FlatDem(), False, "out_of_bounds"
+        return self.tdem, True, "ok"
 
     def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
         """Manjot's cascade_v2 tier FINE_SCHEDULE on our candidates (coarse order). Returns his output dict."""
@@ -513,15 +554,25 @@ class Localiser:
         name = settings.FINE_SCHEDULE
         budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
         fast = settings.T_FAST_TIER
-        cfg_fast = ttiers.tier_cfg(settings.T_TIERS[fast]) if fast else None
         if fast and settings.T_FAST_MIN_LEFT_S and budget.left() < settings.T_FAST_MIN_LEFT_S:
             name = fast   # too little time left after the coarse stage: the fast tier for the whole fine stage
-        env = {"matcher": self.matcher2, "maps": self.maps, "dem": self.tdem, "evaluate": self.evaluate_matches}
+        dem, dem_active, dem_reason = self._t_dem_for(lat_sc, lon_sc)
+        cfg = ttiers.tier_cfg(settings.T_TIERS[name])
+        cfg_fast = ttiers.tier_cfg(settings.T_TIERS[fast]) if fast else None
+        if not dem_active:
+            # Flat 0 m ground has z_fp = 0: keeping a non-zero takeoff_dem_m override would bias
+            # agl_expected_m by +takeoff_dem_m and reject valid altitudes.
+            if cfg.takeoff_dem_m is not None:
+                cfg.takeoff_dem_m = None
+            if cfg_fast is not None and cfg_fast.takeoff_dem_m is not None:
+                cfg_fast.takeoff_dem_m = None
+        env = {"matcher": self.matcher2, "maps": self.maps, "dem": dem, "evaluate": self.evaluate_matches}
         out = ttiers.run_on_list(env, q, meta, g, lat_sc, lon_sc, [(c[0], c[1]) for c in cands],
-                                 ttiers.tier_cfg(settings.T_TIERS[name]), {}, budget=budget, mark=self._mark,
+                                 cfg, {}, budget=budget, mark=self._mark,
                                  cfg_fast=cfg_fast if name != fast else None,
                                  fast_left_s2=settings.T_FAST_MIN_LEFT_S2_S)
         info["t"] = {"tier": name, "fast": "all" if name != settings.FINE_SCHEDULE else out.get("fast"),
+                     "dem_active": dem_active, "dem_reason": dem_reason,
                      "stage": out["stage"], "cand_idx": out["cand_idx"], "inliers": int(out["inliers"]),
                      "reproj_px": out["reproj_px"], "ops": out["ops"],
                      "orin_model_s": round(ttiers.calibrated_orin_nx_15w_s(out["ops"]), 3),
