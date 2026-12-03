@@ -12,9 +12,10 @@
 #       --entrypoint /opt/sd/code/preprocess team4389:endterm-gpu /raw /art
 #
 # Default: CUDA 12.8 builds of the same torch 2.8.0 / torchvision 0.23.0. They carry kernels for sm_70 .. sm_120
-# (Volta to Blackwell) and need an NVIDIA driver >= 570. The CUDA 12.6 builds that match the Jetson stack have no
-# Blackwell (sm_120) kernels. ideaForge shares the exact server specification on 4 Dec 2026. For an older driver
-# (>= 560, no Blackwell GPU), build the cu126 flavour; only the platform layer changes:
+# (Volta to Blackwell). Blackwell needs an NVIDIA driver >= 570; older GPUs run them on an older CUDA 12 driver through
+# minor-version compatibility (tested: H100 with driver 550). The CUDA 12.6 builds that match the Jetson stack have no
+# Blackwell (sm_120) kernels. ideaForge shares the exact server specification on 4 Dec 2026. If the image does not start
+# on that driver (no Blackwell GPU), build the cu126 flavour; only the platform layer changes:
 #   docker build -t team4389:endterm-gpu \
 #     --build-arg CUDA_BASE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04 \
 #     --build-arg TORCH_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torch-2.8.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=6bf3c0085af4176137f216c39995dede9beda9af1307fd1dee2305f4f351eb42" \
