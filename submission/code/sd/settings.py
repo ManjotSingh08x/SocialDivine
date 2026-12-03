@@ -45,6 +45,16 @@ FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (di
 # test 0/38 false positives with no right tile in the top 4).
 FALLBACK_MIN_INLIERS = 25
 FALLBACK_MIN_RATIO = 1.4
+# Stage-3 PnP veto (fix-orin-issues): a fallback pick is answered only if PnP on its inliers passes the T6 gates
+# (sd/pnp.py: altitude within 25 % of the metadata, attitude within 15 deg of the IMU, median reprojection <= 2.5 px,
+# shift <= 200 m, >= 15 PnP inliers) - the gates PnP already uses, no new threshold. Chosen on tune100 only
+# (FALLBACK_STUDY, every window of 4 coarse candidates): 3 of 4 wrong gated picks refused, 0 of 52 right ones; the two
+# Orin wrong answers (269b691d alt_rel 0.33, syn_000600 alt_rel 0.41) both fail it. The PnP result is used only to
+# refuse here; the answer's position is still refined by PnP only below PNP_MAX_ALT_M.
+FALLBACK_PNP_VETO = True
+FALLBACK_PNP_VETO_MAX_ALT_M = 1e9    # the veto applies below this AGL (tune100: right picks pass PnP up to 1943 m)
+FALLBACK_STUDY = False               # offline tuning only (sd/localise._fallback_study): stage 3 on every window of 4
+FALLBACK_STUDY_K = 16                # coarse candidates (first FALLBACK_STUDY_K), logged as info["s3_study"]
 
 # ---- FINE_SCHEDULE "akul_final": Akul's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
 # his test320 numbers were measured with (uncommitted /tmp/run_test320_rogue_final.py + score_ood_champion.py, cache
@@ -355,6 +365,24 @@ DEADLINE_S = 29.0                    # start a candidate only if elapsed + the s
 HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if nothing accepted) whatever localise is
                                      # doing. SPEC limit 30 s; harness vs serve clock on the Orin: max 7 ms over 840
                                      # frames. Orin syn400 had 4 late answers (33-38 s) without it
+
+# ---- host memory on the Orin (sd/hostmem.py; no setting here changes a computed value) ----------------------------
+MAP_PAGECACHE_DROP = True            # after each frame drop the map GeoTIFFs' cached pages (NvMap ENOMEM, stalls)
+NUMPY_HUGEPAGE = False               # numpy's MADV_HUGEPAGE on big arrays: direct compaction stalls of 10-20 s
+PYRAMID_IN_RAM = True                # map pyramid (preprocess/pyramid/*.npy, 3.1 GB) read into RAM at start-up instead of
+                                     # memory-mapped: Orin NVMe reads of single pages stalled 20-24 s (fix_syn800)
+CUFFT_PLAN_CACHE_MAX = 32            # torch cuFFT plan cache (default 4096: grew with every frame's new sizes); None = keep
+CUDA_EMPTY_CACHE_MB = 2048           # after a frame, torch.cuda.empty_cache() when the caching allocator holds more than
+                                     # this (Orin: reserved 1.7 -> 3.3 GB over 100 frames, the cached blocks of the
+                                     # largest crops); None = never
+
+# ---- diagnostics (sd/diag.py; logging only, answers do not depend on these) --------------------------------------
+DIAG = True                          # per-frame info["diag"]: memory / allocator / map-read timing / kernel counters
+DIAG_SLOW_READ_S = 0.5               # a map read slower than this is listed in info["diag"]["slow_reads"]
+DIAG_WATCH_READ_S = 2.0              # a map read running this long: one "[diag] stall" snapshot (stacks, tasks, vmstat)
+DIAG_WATCH_AGAIN_S = 5.0             # ... and a second one this much later if still running
+DIAG_WATCH_FRAME_S = 8.0             # no stage of the frame ended for this long: snapshot
+DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvMap ...) timed into info["diag"]["stderr"]
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
