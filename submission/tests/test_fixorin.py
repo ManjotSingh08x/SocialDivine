@@ -107,3 +107,39 @@ def test_pyramid_in_ram_renders_identically(tmp_path):
             assert np.array_equal(i0, i1) and np.array_equal(v0, v1)
     finally:
         settings.PYRAMID_IN_RAM = old
+
+
+NEW_SETTINGS_OFF = {"FALLBACK_PNP_VETO": False, "MAP_PAGECACHE_DROP": False, "NUMPY_HUGEPAGE": True,
+                    "CUFFT_PLAN_CACHE_MAX": None, "CUDA_EMPTY_CACHE_MB": None, "PYRAMID_IN_RAM": False,
+                    "DIAG": False, "DIAG_STDERR_TEE": False, "FALLBACK_STUDY": False}
+
+
+def test_every_new_setting_can_be_switched_off_by_overrides(tmp_path):
+    """SD_OVERRIDES / code/overrides.json turn each fix-orin-issues setting off (= disk-lg-jetson behaviour)."""
+    import json
+    import subprocess
+    p = tmp_path / "ov.json"
+    p.write_text(json.dumps(NEW_SETTINGS_OFF))
+    code = ("import json; from sd import settings as s; "
+            f"print(json.dumps({{k: getattr(s, k) for k in {sorted(NEW_SETTINGS_OFF)!r}}}))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=os.path.join(HERE, "..", "code"), check=True,
+                         capture_output=True, text=True, env=dict(os.environ, SD_OVERRIDES=str(p))).stdout
+    assert json.loads(out.strip().splitlines()[-1]) == NEW_SETTINGS_OFF
+
+
+def test_policy_off_changes_nothing():
+    old = {k: getattr(settings, k) for k in NEW_SETTINGS_OFF}
+    try:
+        for k, v in NEW_SETTINGS_OFF.items():
+            setattr(settings, k, v)
+        import numpy.core.multiarray as ma
+        before = ma._set_madvise_hugepage(True)
+        ma._set_madvise_hugepage(before)
+        assert "numpy_hugepage" not in hostmem.apply_process_policy(lambda *a: None)
+        assert hostmem.after_frame(types.SimpleNamespace()) == {}
+        info = {}
+        diag.frame_end(info)
+        assert info == {}
+    finally:
+        for k, v in old.items():
+            setattr(settings, k, v)
