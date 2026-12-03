@@ -67,9 +67,12 @@ AKUL_S1_GEOM = {"margin": 0.10, "upsample": 1.0, "long_side": 960}      # arm TE
 AKUL_TIER2_THR = 40                     # 0-ms tier 2 after a stage with no accept (cascade.select_stage1_tier2)
 AKUL_TIER2_MIN_RATIO = 2.0
 AKUL_S2 = True                          # stage 2 "up15_subpx": same weights, sub-pixel keypoints, 9 LG layers
-AKUL_S2_K = 4                           # coarse top 4, first accept at MIN_INLIERS_DISK, then tier 2 on those 4
+AKUL_S2_K = 16                          # coarse top 16 (was 4), first accept at MIN_INLIERS_DISK, then tier 2 on them.
+                                        # 4 -> 16 for S2 and S3 (branch more-candidates, kratos, main 0c32cf4): real400 2984 -> 3030,
+                                        # 345 -> 351 answered, 0 wrong, +5/-0 frames; syn800 7796 identical 800/800; tune100 754 both.
+                                        # Coarse top 32 (TOP_K = AKUL_S1_K = 32) on top of this: 3016 with 2 wrong, so TOP_K stays 16
 AKUL_S2_GEOM = {"margin": 0.10, "upsample": 1.5, "long_side": 960}      # crop re-rendered at gq / 1.5
-AKUL_S3_K = 4                           # stage 3: XoFTR on the coarse top 4, fallback_pick(FALLBACK_MIN_*)
+AKUL_S3_K = 16                          # stage 3: XoFTR on the coarse top 16 (was 4), fallback_pick(FALLBACK_MIN_*); deadline-aware
 AKUL_S3_GEOM = {"margin": 0.05, "gsd_margin": 0.5, "upsample": 1.5, "long_side": 960}  # ablation T8_xoftr m0.05_g0.50
 AKUL_RESERVE_S = 6.5                    # stage 1 starts no candidate after DEADLINE_S - this (room for stages 2-3)
 AKUL_S3_RESERVE_S = 4.0                 # stage 2 starts no candidate after DEADLINE_S - this (room for stage 3)

@@ -446,7 +446,7 @@ class Localiser:
                 j, ratio = tier2_pick(res2, settings.AKUL_TIER2_THR, settings.AKUL_TIER2_MIN_RATIO)
                 if j is not None:
                     ans, by = dict(res2[j], ok=True, fail=[]), "disk_lg_up15_t2"
-        # stage 3: XoFTR on the coarse top 4
+        # stage 3: XoFTR on the coarse top AKUL_S3_K
         rejected = max(res1, key=lambda r: r["inliers"]) if res1 else None
         if ans is None:
             G3 = self._geom(q, g, settings.AKUL_S3_GEOM)
