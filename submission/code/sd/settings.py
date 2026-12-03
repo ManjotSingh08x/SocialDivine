@@ -179,7 +179,7 @@ XOFTR_REPO = os.environ.get("SD_XOFTR_REPO", os.path.join(CODE_DIR, "XoFTR"))
 
 # ---- map handling -------------------------------------------------------
 STRETCH_PERCENTILES = (2.0, 98.0)    # global map stretch, computed once in preprocess
-PYRAMID_FACTORS = (4, 8, 16, 32, 64)  # decimated uint8 copies of the map kept in preprocess/
+PYRAMID_FACTORS = (4, 8, 16, 32, 64, 128, 256)  # 2-step hierarchical uint8 overview pyramids (up to 3,000 m AGL)
 MAX_NATIVE_DECIMATION = 3            # coarser than this -> read the pyramid instead of the GeoTIFF
 
 # ---- coarse retrieval (DINOv3 CLS on 256 x 256 tiles) -------------------
@@ -195,12 +195,18 @@ CAEVL_CANNY_QUERY = (30, 90)
 CAEVL_QUERY_BLUR = 1.0               # Gaussian sigma (px) before the query's Canny; 0 = off
 TILE_PX = 256
 TILE_STRIDE_FRACTION = 0.5           # stride = 0.5 * tile ground size (50 % overlap)
-# Tile GSD levels in m/px, sqrt(2) apart. Query previews are ~1.4-1.6x the camera GSD (AGL / fx):
-# dev altitudes 100-350 m (fx 200) give 0.7-2.6 m/px; the coarse levels cover high-altitude frames.
-TILE_GSD_LEVELS = (0.57, 0.8, 1.13, 1.6, 2.26, 3.2, 4.5, 6.4, 9.0, 12.8, 18.0)
+# Tile GSD levels in m/px, sqrt(2) apart (13 levels covering 100 m up to 3,000 m AGL including oblique tilt).
+TILE_GSD_LEVELS = (0.57, 0.8, 1.13, 1.6, 2.26, 3.2, 4.5, 6.4, 9.0, 12.8, 18.0, 25.6, 36.0)
 TILE_MIN_VALID = 0.6                 # drop tiles with less valid map than this
 TILE_BBOX = None                     # (west, south, east, north) WGS84: tile only inside it. Dev runs only (None = whole map)
-EMBED_BATCH = 32
+EMBED_BATCH = 32                     # legacy serial embed_tiles batch size (h_heldout / tests)
+PREPROCESS_PRE_CENTRE = True         # pre-centre tokens.npy in-place + record level_slices for 0-RAM mmap on Jetson
+PREPROCESS_BLOCK_M = 2500.0          # 2D spatial block size (m) for sequential SSD mmap reads
+PREPROCESS_WORKERS = None            # CPU workers for parallel tile render + Canny (None = min(16, cpu_count))
+PREPROCESS_COPY_WORKERS = None       # CPU workers for lossless DEFLATE map copy (None = min(8, cpu_count))
+PREPROCESS_PYR_WORKERS = None        # CPU workers for 2-step pyramid build (None = min(8, cpu_count))
+PREPROCESS_BATCH_SIZE = None         # GPU batch size (None = 256 CAEVL/MixVPR, 128 DINOv3)
+PREPROCESS_VERIFY = True             # Stage 4 lossless copy, pyramid & token verification after build
 SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of (lat_sc, lon_sc)
 SEARCH_MARGIN_M = 500.0
 # Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:

@@ -231,3 +231,76 @@ def test_multitile_dem_from_index_for_ttiers_and_pnp(monkeypatch, tmp_path):
     assert refiner.dem_for(33.5, 75.5) is refiner.dem
     assert refiner.dem_for(33.5, 76.5) is refiner.dem
     assert refiner.dem_for(27.1, 71.45) is None
+
+
+def test_build_run_end_to_end_feeds_localiser_mmap_and_dem(monkeypatch, tmp_path):
+    """sd.build.run (code/preprocess -> sd/map_proc) builds newest-first maps, dem/, pre-centred mmap tokens,
+    and passes verification, then loads cleanly into Localiser & PnPRefiner with pure mmap views and auto DEM."""
+    import rasterio
+    from rasterio.transform import from_origin
+    import torch
+    from sd import build
+    from sd.map_proc.encoders import CaevlCNN
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    out_dir = tmp_path / "artefacts"
+
+    rng = np.random.default_rng(42)
+    W = H = 640
+    # Two dated overlapping scenes: newer 20240316 must sort BEFORE older 20230310
+    prof = dict(driver="GTiff", width=W, height=H, count=1, dtype="uint16", nodata=0,
+                crs="EPSG:32643", transform=from_origin(500000.0, 3700000.0, 1.0, 1.0))
+    for name in ("cartosat3_pan_20230310_old.tif", "cartosat3_pan_20240316_new.tif"):
+        with rasterio.open(raw_dir / name, "w", **prof) as ds:
+            ds.write(rng.integers(200, 1800, (1, H, W), dtype=np.uint16))
+
+    # One DEM tile covering the UTM 43N scene (~lat 33.43, lon 75.0)
+    _write_dem_tif(raw_dir / "Copernicus_DSM_N33_E075_DEM.tif", 74.5, 34.0, 425.0, w=20, h=20, deg=0.05)
+
+    # Tiny valid CaevlCNN checkpoint
+    ckpt_path = tmp_path / "caevl.pt"
+    net = CaevlCNN(size=256, width=8, latent=32)
+    torch.save({"config": net.config(), "encoder": net.state_dict()}, ckpt_path)
+    qm_path = tmp_path / "caevl_qmean.json"
+    _write_query_mean(qm_path, 32, "caevl")
+
+    monkeypatch.setattr(settings, "RETRIEVAL_ENCODER", "caevl")
+    monkeypatch.setattr(settings, "CAEVL_WEIGHTS", str(ckpt_path))
+    monkeypatch.setattr(settings, "CAEVL_QUERY_MEAN", str(qm_path))
+    monkeypatch.setattr(settings, "TILE_GSD_LEVELS", (1.6, 3.2))
+    monkeypatch.setattr(settings, "PYRAMID_FACTORS", (4, 8))
+    monkeypatch.setattr(settings, "PREPROCESS_WORKERS", 2)
+    monkeypatch.setattr(settings, "PREPROCESS_COPY_WORKERS", 2)
+    monkeypatch.setattr(settings, "PREPROCESS_PYR_WORKERS", 2)
+    monkeypatch.setattr(settings, "PREPROCESS_BATCH_SIZE", 8)
+    monkeypatch.setattr(settings, "PREPROCESS_VERIFY", True)
+    monkeypatch.setattr(settings, "PNP_DEM", str(tmp_path / "missing_pokhran.tif"))
+
+    idx = build.run(map_dir=str(raw_dir), out_dir=str(out_dir), device="cpu", copy_map=True)
+
+    # 1. Newest scene first + DEM separated from satellite maps
+    assert [m["file"] for m in idx["maps"]] == ["cartosat3_pan_20240316_new.tif", "cartosat3_pan_20230310_old.tif"]
+    assert len(idx["dem"]) == 1 and idx["dem"][0]["file"] == "dem/Copernicus_DSM_N33_E075_DEM.tif"
+    assert idx["tokens_centred"] is True and idx["level_slices"]
+
+    # 2. Localiser loads pre-centred mmap views + auto DEM from index['dem']
+    tiles = np.load(out_dir / "tiles.npy")
+    loc = L.Localiser.__new__(L.Localiser)
+    loc.index = idx
+    loc.maps = mapsrc.MapSet.from_index(idx, str(out_dir / "map"), str(out_dir))
+    loc.levels = sorted(set(float(g) for g in tiles[:, 0]))
+    loc.thermal_mean = None
+    loc.by_level = {}
+    loc._load_tokens(str(out_dir), tiles, 0.0)
+    assert all(isinstance(v[2], np.memmap) for v in loc.by_level.values())
+
+    loc.tdem = loc._t_dem(idx, str(out_dir))
+    loc.tdem_bounds = loc._dem_bounds(loc.tdem)
+    loc._tdem_oob_warned = False
+    assert loc._t_dem_for(33.43, 75.0)[1:] == (True, "ok")
+    assert loc.tdem.sample(33.43, 75.0) == pytest.approx(425.0)
+
+    refiner = pnp.PnPRefiner(log=lambda *a: None, index=idx, preprocess_dir=str(out_dir))
+    assert refiner.dem_for(33.43, 75.0) is not None
+
