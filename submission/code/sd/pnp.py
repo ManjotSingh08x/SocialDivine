@@ -15,7 +15,8 @@ import cv2
 import numpy as np
 
 from . import settings
-from .pnp_pose import (DemSampler, R_BODY_FROM_CAM, body_to_ned, crop_px_to_local_ned,
+from .dem import dem_contains, load_dem_from_index
+from .pnp_pose import (R_BODY_FROM_CAM, body_to_ned, crop_px_to_local_ned,
                        northup_match_to_undistorted_uv, solve_pnp_pose)
 from .query import fnum
 
@@ -25,22 +26,25 @@ def _wrap_deg(a):
 
 
 class PnPRefiner:
-    def __init__(self, log=print):
+    def __init__(self, log=print, index=None, preprocess_dir=None):
         self.dem, self.bbox = None, settings.PNP_DEM_BBOX
-        path = settings.PNP_DEM
-        if path and os.path.isfile(path):
-            self.dem = DemSampler(path, bbox=self.bbox)
-            log(f"PnP: DEM {os.path.basename(path)} {self.dem.arr.shape}, "
-                f"{self.dem.arr.min():.1f}-{self.dem.arr.max():.1f} m")
+        dem, src = load_dem_from_index(index, preprocess_dir, settings.PNP_DEM,
+                                       bbox=self.bbox, log=log, prefix="PnP")
+        if src == "missing":
+            self.dem = None
         else:
-            log(f"PnP: no DEM ({path}): flat ground")
+            self.dem = dem
+            if src == "index":
+                self.bbox = None   # full tile(s) from index['dem']; dem_contains checks each tile's own bounds
 
     def dem_for(self, lat, lon):
-        """The DEM when (lat, lon) is inside its window; flat ground elsewhere (a map outside the DEM tile)."""
-        if self.dem is None or self.bbox is None:
-            return self.dem
-        lon_min, lat_min, lon_max, lat_max = self.bbox
-        return self.dem if (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max) else None
+        """The DEM when (lat, lon) is inside its coverage; flat ground elsewhere (a map outside the DEM tile)."""
+        if self.dem is None:
+            return None
+        if self.bbox is not None:
+            lon_min, lat_min, lon_max, lat_max = self.bbox
+            return self.dem if (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max) else None
+        return self.dem if dem_contains(self.dem, lat, lon) else None
 
     def __call__(self, meta, q_info, rw, rh, p0_inl, p1_inl, g_m, wc, hc, lat_c, lon_c, homog_lat, homog_lon):
         alt = float(fnum(meta, "alt"))

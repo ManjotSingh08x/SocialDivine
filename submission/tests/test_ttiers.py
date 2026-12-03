@@ -502,7 +502,7 @@ def test_ttier_init_skips_xoftr(monkeypatch, tmp_path):
     monkeypatch.setattr(L, "make_reranker", lambda *a, **kw: None)
     monkeypatch.setattr(L, "make_dsmac", lambda *a, **kw: None)
     monkeypatch.setattr(L, "pick_device", lambda d="auto": "cpu")
-    monkeypatch.setattr(L.Localiser, "_t_dem", classmethod(lambda cls: cls._FlatDem()))
+    monkeypatch.setattr(L.Localiser, "_t_dem", classmethod(lambda cls, *a, **kw: cls._FlatDem()))
 
     xoftr_calls, disk_calls, warmups = [], [], []
 

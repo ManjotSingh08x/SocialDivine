@@ -62,7 +62,7 @@ _U8_LUT = np.concatenate([[0.0], (np.arange(1, 256) - 1) / 254]).astype(np.float
 class MapSource:
     """One GeoTIFF of /data/map plus its stretch and (optional) pyramid."""
 
-    def __init__(self, path, stretch=None, pyramid=None):
+    def __init__(self, path, stretch=None, pyramid=None, pyramid_in_ram=None):
         self.path = path
         self.pyramid_paths = dict(pyramid or {})
         self.ds = rasterio.open(path)
@@ -73,10 +73,11 @@ class MapSource:
         w, s, e, n = transform_bounds(self.crs, geo.WGS84, *self.ds.bounds, densify_pts=21)
         self.bounds_wgs84 = (w, s, e, n)
         self.stretch = stretch or compute_stretch(self.ds, self.bands, self.nodata)
+        use_ram = settings.PYRAMID_IN_RAM if pyramid_in_ram is None else bool(pyramid_in_ram)
         self.pyramid = {}  # factor -> (H/f, W/f) uint8 (np.memmap, or in RAM); 0 = no data, 1..255 = 0..1
         for f, p in (pyramid or {}).items():
             if os.path.isfile(p):
-                if settings.PYRAMID_IN_RAM:
+                if use_ram:
                     # the same bytes, read once at start-up: a render never waits on a page fault into the file
                     # (Orin: single NVMe reads stalled 20-24 s inside the pyramid memmap, sd/hostmem.py)
                     self.pyramid[int(f)] = np.load(p)
@@ -185,12 +186,21 @@ class MapSet:
 
     @classmethod
     def from_index(cls, index, map_dir=None, preprocess_dir=None):
+        import sys
         map_dir = map_dir or settings.MAP_DIR
         preprocess_dir = preprocess_dir or settings.PREPROCESS_DIR
+        pyrs = [{f: os.path.join(preprocess_dir, p) for f, p in m.get("pyramid", {}).items()} for m in index["maps"]]
+        use_ram = bool(settings.PYRAMID_IN_RAM)
+        cap_mb = settings.PYRAMID_IN_RAM_MAX_MB
+        if use_ram and cap_mb is not None:
+            total_bytes = sum(os.path.getsize(p) for pyr in pyrs for p in pyr.values() if os.path.isfile(p))
+            if total_bytes > cap_mb * 1024 * 1024:
+                use_ram = False
+                print(f"WARNING: map pyramid total {total_bytes / (1024 * 1024):.0f} MiB exceeds "
+                      f"PYRAMID_IN_RAM_MAX_MB ({cap_mb} MiB); using mmap_mode='r'", file=sys.stderr, flush=True)
         out = []
-        for m in index["maps"]:
-            pyr = {f: os.path.join(preprocess_dir, p) for f, p in m.get("pyramid", {}).items()}
-            out.append(MapSource(os.path.join(map_dir, m["file"]), tuple(m["stretch"]), pyr))
+        for m, pyr in zip(index["maps"], pyrs):
+            out.append(MapSource(os.path.join(map_dir, m["file"]), tuple(m["stretch"]), pyr, pyramid_in_ram=use_ram))
         return cls(out)
 
     def render(self, lat0, lon0, gsd, w, h):
