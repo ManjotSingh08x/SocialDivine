@@ -1,25 +1,43 @@
 #!/usr/bin/env python3
-"""Automatic reference preprocessing (sd/build.py). Fully automatic, offline, no interactive input.
+"""Automatic reference preprocessing (sd/build.py -> sd/map_proc/). Fully automatic, offline, no interactive input.
 
-  preprocess <raw_reference_dir> <artefacts_dir>   end-term: reads every georeferenced raster under the raw reference
-                                                   folder, writes the artefacts both containers load, including map/
-                                                   (lossless copy of the rasters) and preprocess.log (timed steps)
-  preprocess                                       mid-term: reads /data/map, writes /data/preprocess (no map copy)
+  preprocess <raw_reference_dir> <artefacts_dir> [--dem-dir <dem_dir>]
+      end-term: discovers satellite rasters & DEMs under the raw reference folder, writes lossless map/ copies,
+      2-step overview pyramids (d4..d256), dem/, spatially blocked pre-centred mmap-ready tokens.npy (13 levels),
+      tiles.npy, sat_means.npz, index.json, and preprocess.log.
+  preprocess
+      mid-term: reads /data/map, writes /data/preprocess (no map copy).
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Cap BLAS/OMP threads BEFORE importing numpy/cv2/torch so parallel CPU workers do not oversubscribe cores.
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_v, "1")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-os.environ.setdefault("GDAL_CACHEMAX", "1024")
+os.environ.setdefault("GDAL_CACHEMAX", "256")
+
+CODE_DIR = os.path.dirname(os.path.abspath(__file__))
+if CODE_DIR not in sys.path:
+    sys.path.insert(0, CODE_DIR)
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if len(args) not in (0, 2):
-        sys.exit("usage: preprocess <raw_reference_dir> <artefacts_dir>   |   preprocess")
+    dem_dir = None
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--dem-dir" and i + 1 < len(args):
+            dem_dir = os.path.abspath(args[i + 1])
+            i += 2
+        else:
+            pos.append(args[i])
+            i += 1
+    if len(pos) not in (0, 2):
+        sys.exit("usage: preprocess <raw_reference_dir> <artefacts_dir> [--dem-dir <dir>]   |   preprocess")
     from sd import build
-    if args:
-        build.run(map_dir=os.path.abspath(args[0]), out_dir=os.path.abspath(args[1]), copy_map=True)
+    if pos:
+        build.run(map_dir=os.path.abspath(pos[0]), out_dir=os.path.abspath(pos[1]), copy_map=True, dem_dir=dem_dir)
     else:
-        build.run()
+        build.run(dem_dir=dem_dir)

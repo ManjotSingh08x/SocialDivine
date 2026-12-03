@@ -92,14 +92,20 @@ def resolve_devices(devices_arg="auto"):
 
 
 def _centre_level_inplace(tok_bin_path, count, dim, mean_f32):
-    """Centre and L2-normalize float16 tokens in-place in CENTRE_CHUNK_ROWS chunks (~256 MB RAM)."""
+    """Centre and L2-normalize float16 tokens in-place in CENTRE_CHUNK_ROWS chunks (~256 MB RAM).
+    For a 1-tile level (or any tile identical to the level mean), keep the original unit vector
+    instead of collapsing it to zeros."""
+    if count <= 1:
+        return
     mm = np.memmap(tok_bin_path, dtype=np.float16, mode="r+", shape=(count, dim))
     mu = mean_f32.astype(np.float32)[None, :]
     for i0 in range(0, count, CENTRE_CHUNK_ROWS):
         i1 = min(count, i0 + CENTRE_CHUNK_ROWS)
-        blk = mm[i0:i1].astype(np.float32) - mu
+        raw = mm[i0:i1].astype(np.float32)
+        blk = raw - mu
         norms = np.linalg.norm(blk, axis=1, keepdims=True)
-        blk /= np.maximum(norms, 1e-12)
+        degenerate = norms[:, 0] < 1e-6
+        blk = np.where(degenerate[:, None], raw, blk / np.maximum(norms, 1e-12))
         mm[i0:i1] = blk.astype(np.float16)
     mm.flush()
     del mm

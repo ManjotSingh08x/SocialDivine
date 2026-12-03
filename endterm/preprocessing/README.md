@@ -10,16 +10,14 @@ The command:
 
 It is fully automatic: no prompts, annotation or manual steps. Every model, weight and dependency is in the image.
 
-## What it does (code/sd/build.py)
-1. **Map copy:** finds every georeferenced raster under `<raw_reference_dir>` (`.tif`, `.jp2`, `.vrt`, recursively)
-   and writes a lossless copy into `<artefacts_dir>/map/`. The copy is DEFLATE with a horizontal predictor and 256 px
-   tiles, with the same pixels, georeferencing and nodata.
-2. **Pyramid:** a per-map grey stretch, then a uint8 pyramid (`pyramid/`).
-3. **Tiles:** a fixed tile grid at 11 ground-resolution levels (0.57 to 18 m/px; `tiles.npy`).
-4. **Descriptors:**
-   - the CAEVL descriptor of every tile (`tokens.npy`, float16);
-   - per-level descriptor means for centring (`sat_means.npz`);
-   - `index.json`.
+## What it does (`code/sd/build.py` + `code/sd/map_proc/`)
+1. **Discovery & DEM separation:** recursively finds every georeferenced raster under `<raw_reference_dir>` (`.tif`, `.jp2`, `.vrt`), separates elevation DEM tiles from satellite imagery (ordering dated scenes newest-first), and copies DEM tiles into `<artefacts_dir>/dem/` (recorded in `index.json["dem"]` for multi-tile DEM loading at inference).
+2. **Parallel lossless map copy:** writes a tiled 256×256 DEFLATE (`predictor=2`) lossless copy of every satellite raster into `<artefacts_dir>/map/` using bounded-RAM 1024-row strips.
+3. **Parallel 2-step hierarchical pyramid:** reads directly from `<raw_reference_dir>` (avoiding re-decompressing the DEFLATE copy) and builds `uint8` overview memmaps (`pyramid/m<i>_d{4..256}.npy`) covering up to 3,000 m AGL oblique flights.
+4. **Parallel tile rendering + Multi-GPU descriptors:**
+   - renders a 13-level √2 GSD tile ladder (`0.57` to `36.0 m/px`) in 2.5 km × 2.5 km spatial blocks across CPU workers (`tiles.npy`);
+   - embeds tiles on all visible GPUs and streams pre-centred, L2-normalised `float16` descriptors (`tokens.npy`) with `tokens_centred: true`, `level_slices`, and `sat_means.npz` so the 16 GB Jetson Orin NX opens `tokens.npy` via `mmap_mode="r"` with ~0 GB RAM even at 10,000 km²;
+   - writes `index.json` and runs automated lossless/pyramid/token verification.
 5. **Logs:** `preprocess.log`, timed steps written by the pipeline, and `run_preprocessing.log`, the start, end and
    total wall-clock time.
 

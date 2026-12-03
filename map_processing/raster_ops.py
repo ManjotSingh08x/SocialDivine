@@ -267,8 +267,18 @@ def is_dem_raster(path, ds):
     return False
 
 
+_SCENE_DATE_RE = re.compile(r"(?:^|[_\-/])(20\d{6})(?:[_\-/.]|$)")
+
+
+def _scene_sort_key(rel_path):
+    """Order newer satellite scenes first when a YYYYMMDD date is present; alphabetical otherwise."""
+    m = _SCENE_DATE_RE.search(rel_path)
+    return (-int(m.group(1)), rel_path) if m else (0, rel_path)
+
+
 def discover_rasters(raw_dir, dem_dir=None):
-    """Return (sat_rel_paths, dem_abs_paths) under raw_dir (+ optional dem_dir)."""
+    """Return (sat_rel_paths, dem_abs_paths) under raw_dir (+ optional dem_dir).
+    Satellite scenes with YYYYMMDD dates are ordered newest-first so fresher imagery wins overlaps."""
     sat_files, dem_files = [], []
     seen_dem = set()
     for p in sorted(glob.glob(os.path.join(raw_dir, "**", "*"), recursive=True)):
@@ -287,6 +297,7 @@ def discover_rasters(raw_dir, dem_dir=None):
                     sat_files.append(os.path.relpath(p, raw_dir))
         except rasterio.errors.RasterioIOError:
             pass
+    sat_files.sort(key=_scene_sort_key)
 
     if dem_dir and os.path.isdir(dem_dir):
         for p in sorted(glob.glob(os.path.join(dem_dir, "**", "*"), recursive=True)):
