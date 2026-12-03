@@ -17,6 +17,8 @@ from sd import settings, supervisor  # noqa: E402
 
 FAKE = r'''
 import csv, os, sys, time
+if os.environ.get("FAKE_START_FAIL"):
+    sys.exit(1)                                   # cannot start (missing file, import error): dies before READY
 time.sleep(0.3)                                   # start-up
 print("READY", flush=True)
 print("some library chatter on stdout", flush=True)
@@ -116,3 +118,16 @@ def test_slow_teardown_after_restart_exit_resends_next_row(monkeypatch, tmp_path
     sup, stamps = run(rows, monkeypatch, tmp_path)
     assert [s.split(",")[2] for s in results(stamps)] == ["match"] * 3
     assert sup.restarts == 1
+
+
+def test_worker_that_cannot_start_still_answers_every_row(monkeypatch, tmp_path):
+    """Dies before READY every time: after MAX_EARLY_DEATHS the supervisor stops restarting, prints READY and answers
+    every row no_match at once (a complete output instead of a hang)."""
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    monkeypatch.setattr(supervisor, "BACKOFF_S", 0.01)
+    monkeypatch.setattr(supervisor, "MAX_EARLY_DEATHS", 3)
+    t = time.time()
+    sup, stamps = run("filename,a\nok1.png,1\nok2.png,1\n", monkeypatch, tmp_path)
+    assert stamps[0][1] == "READY"
+    assert results(stamps) == ["RESULT,ok1.png,no_match,,,", "RESULT,ok2.png,no_match,,,"]
+    assert sup.broken and time.time() - t < 10
