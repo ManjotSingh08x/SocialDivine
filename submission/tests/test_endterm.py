@@ -74,7 +74,7 @@ def run(env, monkeypatch, csv_text, images_sub="images", columns_first=None):
         return list(csv.reader(f))
 
 
-def test_rows_in_order_and_format(env, monkeypatch):
+def test_rows_in_order_and_format(env, monkeypatch, capsys):
     rows = run(env, monkeypatch, "filename,lat_sc,lon_sc,alt,lat_gtruth,lon_gtruth\n"
                                  "b.png,27.1,71.5,500,1,1\nnomatch.png,27.2,71.5,500,1,1\na.png,27.3,71.5,500,1,1\n")
     assert rows[0] == ["filename", "status", "lat", "lon", "confidence"]
@@ -84,6 +84,9 @@ def test_rows_in_order_and_format(env, monkeypatch):
     assert len(rows) == 4
     ref = env[0]
     assert os.environ["SD_PREPROCESS"] == str(ref) and os.environ["SD_MAP"] == str(ref / "map")
+    timed = [ln.split() for ln in capsys.readouterr().err.splitlines() if ln.startswith("[endterm] row ")]
+    assert [t[3:5] for t in timed] == [["b.png", "match"], ["nomatch.png", "no_match"], ["a.png", "match"]]
+    assert all(0 <= float(t[5]) < 2.3 and t[6] == "s" for t in timed)   # one latency per row, under the backstop
 
 
 def test_crash_and_hang_cost_one_row_each(env, monkeypatch):
