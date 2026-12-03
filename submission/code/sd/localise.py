@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from . import centring, diag, geo, settings
+from .dem import FlatDem, dem_bounds, dem_contains, load_dem_from_index
 from .dsmac import interleave, make_dsmac
 from .mapsrc import MapSet, load_index
 from .models import MinimaMatcher, XoFTRMatcher, make_encoder, pick_device, seed_all, warmup
@@ -140,9 +141,62 @@ class Localiser:
             self._tl.append((stage, round(start - self._t0, 3), round(time.time() - self._t0, 3)))
         diag.progress(stage)
 
+    @staticmethod
+    def _level_slice(slices, g, n_rows):
+        """Return validated (a, b) slice for level g from index['level_slices'], or None."""
+        if not slices:
+            return None
+        sl = slices.get(str(g))
+        if sl is None:
+            for k, v in slices.items():
+                try:
+                    if math.isclose(float(k), g, rel_tol=1e-6, abs_tol=1e-6):
+                        sl = v
+                        break
+                except (TypeError, ValueError):
+                    continue
+        if sl is None or len(sl) != 2:
+            return None
+        a, b = int(sl[0]), int(sl[1])
+        return (a, b) if (0 <= a < b <= n_rows) else None
+
     def _load_tokens(self, pre, tiles, t):
-        """COARSE "default": tokens.npy (RETRIEVAL_ENCODER), centred per level, kept per level as TOKENS_DTYPE."""
+        """COARSE "default": tokens.npy (RETRIEVAL_ENCODER), centred per level, kept per level as TOKENS_DTYPE.
+
+        When index.json sets `tokens_centred: true` (map_processing/build_map.py), tokens.npy is already centred and
+        L2-normalised in contiguous level slices: keep pure mmap_mode='r' views (~0 GB RAM, no double-centring, no
+        full-file isfinite scan that would fault gigabytes into Linux page cache on Jetson Orin NX).
+        """
+        built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
+        if built_with != settings.RETRIEVAL_ENCODER:
+            raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
+                             f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
         tokens = np.load(os.path.join(pre, "tokens.npy"), mmap_mode="r")  # (N, D) float16, L2-normalised
+        pre_centred = bool(self.index.get("tokens_centred", False))
+        if pre_centred:
+            if not settings.CENTRE_DESCRIPTORS:
+                raise ValueError("preprocess/tokens.npy is pre-centred (tokens_centred=true) but "
+                                 "CENTRE_DESCRIPTORS is False")
+            self.thermal_mean = centring.load_thermal_mean(centring.query_mean_path(), tokens.shape[1],
+                                                           settings.RETRIEVAL_ENCODER)
+            slices = self.index.get("level_slices")
+            self.by_level = {}
+            for g in self.levels:
+                sl = self._level_slice(slices, g, len(tokens))
+                if sl is not None:
+                    a, b = sl
+                    self.by_level[g] = (tiles[a:b, 1].copy(), tiles[a:b, 2].copy(), tokens[a:b])
+                else:
+                    sel = np.flatnonzero(np.isclose(tiles[:, 0], g))
+                    if sel.size > 0 and sel[-1] - sel[0] + 1 == sel.size:
+                        a, b = int(sel[0]), int(sel[-1]) + 1
+                        self.by_level[g] = (tiles[a:b, 1].copy(), tiles[a:b, 2].copy(), tokens[a:b])
+                    else:
+                        self.by_level[g] = (tiles[sel, 1].copy(), tiles[sel, 2].copy(), tokens[sel])
+            log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
+                f"centring on (pre-centred mmap) ({time.time() - t:.1f} s)")
+            return
+
         if not np.isfinite(tokens).all():
             raise ValueError("preprocess/tokens.npy has non-finite values: re-run code/preprocess")
         # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
@@ -163,10 +217,6 @@ class Localiser:
             del toks
         log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
             f"centring {'on' if settings.CENTRE_DESCRIPTORS else 'off'} ({time.time() - t:.1f} s)")
-        built_with = self.index.get("settings", {}).get("RETRIEVAL_ENCODER", "dinov3")
-        if built_with != settings.RETRIEVAL_ENCODER:
-            raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
-                             f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
 
     def __init__(self, preprocess_dir=None, map_dir=None, device="auto"):
         seed_all(settings.SEED)
@@ -178,18 +228,17 @@ class Localiser:
         t = time.time()
         pre = preprocess_dir or settings.PREPROCESS_DIR
         self.index = load_index(pre)
-        self.maps = MapSet.from_index(self.index, map_dir, pre)
-        tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
         if settings.COARSE not in ("default", "h_heldout"):
             raise ValueError(f"COARSE {settings.COARSE!r} not in ('default', 'h_heldout')")
-        self.levels = sorted(set(float(g) for g in tiles[:, 0]))
-        self.thermal_mean, self.by_level, self.hh = None, {}, None
-        if settings.COARSE == "default":
-            self._load_tokens(pre, tiles, t)
-        else:
-            log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
-                f"coarse mode h_heldout ({time.time() - t:.1f} s)")
         self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
+        if self.ttier:
+            if settings.T_FAST_TIER and (settings.T_TIER_CKPT[settings.T_FAST_TIER]
+                                         != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
+                raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
+            if settings.MIN_INLIER_RATIO > 0:
+                raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
+        # Load & warm up GPU models BEFORE opening large map pyramids / tiles / tokens so Linux page cache
+        # does not starve NvMap CUDA allocations on Jetson Orin NX.
         self.encoder = make_encoder(device=device)
         self.matcher = None
         if not self.ttier:
@@ -198,15 +247,6 @@ class Localiser:
                 self.matcher = XoFTRMatcher(checkpoint=ck, device=device)
             else:
                 self.matcher = MinimaMatcher(settings.MATCHER, device)
-        self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
-        if settings.COARSE == "h_heldout":
-            from .hh.pipeline import HHCoarse
-            self.hh = HHCoarse(pre, tiles, self.index, self.maps, map_dir, device=pick_device(device), log=log,
-                               cancel=self.cancel)
-            self.reranker = self.dsmac = None
-        else:
-            self.reranker = make_reranker(self.maps, device, self.cancel)
-            self.dsmac = make_dsmac(self.maps, device, self.cancel)
         if self.matcher is not None:
             warmup(self.encoder, self.matcher, log)
         self.matcher2 = None
@@ -222,21 +262,34 @@ class Localiser:
             else:
                 self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
             warmup(self.encoder, self.matcher2, log)
+        self.maps = MapSet.from_index(self.index, map_dir, pre)
+        tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
+        self.levels = sorted(set(float(g) for g in tiles[:, 0]))
+        self.thermal_mean, self.by_level, self.hh = None, {}, None
+        if settings.COARSE == "default":
+            self._load_tokens(pre, tiles, t)
+        else:
+            log(f"index: {len(tiles)} tiles, levels {self.levels}, {len(self.maps.sources)} map file(s), "
+                f"coarse mode h_heldout ({time.time() - t:.1f} s)")
+        self.cancel = threading.Event()   # set by code/run at HARD_DEADLINE_S: stop at the next check, answer is sent
+        if settings.COARSE == "h_heldout":
+            from .hh.pipeline import HHCoarse
+            self.hh = HHCoarse(pre, tiles, self.index, self.maps, map_dir, device=pick_device(device), log=log,
+                               cancel=self.cancel)
+            self.reranker = self.dsmac = None
+        else:
+            self.reranker = make_reranker(self.maps, device, self.cancel)
+            self.dsmac = make_dsmac(self.maps, device, self.cancel)
         self.pnp = None
         if settings.FINE_SCHEDULE == "akul_final" and settings.PNP:
             from .pnp import PnPRefiner
-            self.pnp = PnPRefiner(log)
+            self.pnp = PnPRefiner(log, index=self.index, preprocess_dir=pre)
         self.tdem = None
         self.tdem_bounds = None
         self._tdem_oob_warned = False
         if self.ttier:
-            self.tdem = self._t_dem()
+            self.tdem = self._t_dem(self.index, pre)
             self.tdem_bounds = self._dem_bounds(self.tdem)
-            if settings.T_FAST_TIER and (settings.T_TIER_CKPT[settings.T_FAST_TIER]
-                                         != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
-                raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
-            if settings.MIN_INLIER_RATIO > 0:
-                raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
 
     # -- coarse ------------------------------------------------------------------
     def query_descriptor(self, preview, valid=None):
@@ -568,56 +621,29 @@ class Localiser:
         return out
 
     # -- fine: FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) ---------------------------------------------------------
-    class _FlatDem:
-        is_flat = True
-
-        def sample(self, lats, lons):
-            a = np.zeros(np.broadcast(np.asarray(lats), np.asarray(lons)).shape)
-            return float(a) if a.ndim == 0 else a
-
-    @staticmethod
-    def _dem_bounds(dem):
-        """Geographic (lon_min, lat_min, lon_max, lat_max) covered by a DemSampler, or None if unavailable."""
-        tr = getattr(dem, "transform", None)
-        w, h = getattr(dem, "w", None), getattr(dem, "h", None)
-        if tr is None or w is None or h is None:
-            return None
-        a, b, c, d, e, f = tr[:6]
-        corners = ((0, 0), (w, 0), (0, h), (w, h))
-        lons = [a * col + b * row + c for col, row in corners]
-        lats = [d * col + e * row + f for col, row in corners]
-        return (min(lons), min(lats), max(lons), max(lats))
+    _FlatDem = FlatDem
+    _dem_bounds = staticmethod(dem_bounds)
 
     @classmethod
-    def _t_dem(cls):
-        """His DemSampler(Copernicus tile, bbox=T_DEM_BBOX); a flat 0 m ground without the file (logged)."""
-        from .pnp_pose import DemSampler
-        path = settings.PNP_DEM
-        if path and os.path.isfile(path):
-            dem = DemSampler(path, bbox=settings.T_DEM_BBOX)
-            b = cls._dem_bounds(dem)
-            bstr = f", lon=[{b[0]:.4f}, {b[2]:.4f}] lat=[{b[1]:.4f}, {b[3]:.4f}]" if b else ""
-            log(f"T tiers: DEM {os.path.basename(path)} {dem.arr.shape}{bstr}")
-            return dem
-        log(f"WARNING: T tiers: DEM file not found ({path}); falling back to flat ground at 0 m "
-            f"(any takeoff_dem_m datum will be disabled)")
-        return cls._FlatDem()
+    def _t_dem(cls, index=None, preprocess_dir=None):
+        """Load DEM tile(s) from index['dem'] (map_processing) or fallback to settings.PNP_DEM; else FlatDem (0 m)."""
+        dem, _ = load_dem_from_index(index, preprocess_dir, settings.PNP_DEM,
+                                     bbox=settings.T_DEM_BBOX, log=log, prefix="T tiers")
+        return dem
 
     def _t_dem_for(self, lat_sc, lon_sc):
         """(dem, dem_active, dem_reason) for a frame's search centre: uses flat 0 m ground when the DEM file is
-        missing or (lat_sc, lon_sc) falls outside the loaded DEM tile (avoids clamping to the tile border)."""
+        missing or (lat_sc, lon_sc) falls outside all loaded DEM tiles (avoids clamping to a tile border)."""
         if self.tdem is None or getattr(self.tdem, "is_flat", False):
             return self._FlatDem(), False, "missing"
-        b = self.tdem_bounds
-        if b is not None:
-            lon_min, lat_min, lon_max, lat_max = b
-            if not (lat_min <= lat_sc <= lat_max and lon_min <= lon_sc <= lon_max):
-                if not self._tdem_oob_warned:
-                    log(f"WARNING: T tiers: search centre ({lat_sc:.4f}, {lon_sc:.4f}) is outside DEM bounds "
-                        f"lat=[{lat_min:.4f}, {lat_max:.4f}] lon=[{lon_min:.4f}, {lon_max:.4f}]; "
-                        f"falling back to flat ground at 0 m (any takeoff_dem_m datum will be disabled)")
-                    self._tdem_oob_warned = True
-                return self._FlatDem(), False, "out_of_bounds"
+        if not dem_contains(self.tdem, lat_sc, lon_sc, self.tdem_bounds):
+            if not self._tdem_oob_warned:
+                b = self.tdem_bounds or dem_bounds(self.tdem)
+                bstr = f" lat=[{b[1]:.4f}, {b[3]:.4f}] lon=[{b[0]:.4f}, {b[2]:.4f}]" if b else ""
+                log(f"WARNING: T tiers: search centre ({lat_sc:.4f}, {lon_sc:.4f}) is outside DEM bounds{bstr}; "
+                    f"falling back to flat ground at 0 m (any takeoff_dem_m datum will be disabled)")
+                self._tdem_oob_warned = True
+            return self._FlatDem(), False, "out_of_bounds"
         return self.tdem, True, "ok"
 
     def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
