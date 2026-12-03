@@ -23,7 +23,7 @@ from rasterio.enums import ColorInterp, Resampling
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
-from . import geo, settings
+from . import diag, geo, settings
 
 CTRL = 17  # control points per axis for the crop -> map pixel mapping
 
@@ -73,10 +73,17 @@ class MapSource:
         w, s, e, n = transform_bounds(self.crs, geo.WGS84, *self.ds.bounds, densify_pts=21)
         self.bounds_wgs84 = (w, s, e, n)
         self.stretch = stretch or compute_stretch(self.ds, self.bands, self.nodata)
-        self.pyramid = {}  # factor -> np.memmap (H/f, W/f) uint8; 0 = no data, 1..255 = 0..1
+        self.pyramid = {}  # factor -> (H/f, W/f) uint8 (np.memmap, or in RAM); 0 = no data, 1..255 = 0..1
         for f, p in (pyramid or {}).items():
             if os.path.isfile(p):
-                self.pyramid[int(f)] = np.load(p, mmap_mode="r")
+                if settings.PYRAMID_IN_RAM:
+                    # the same bytes, read once at start-up: a render never waits on a page fault into the file
+                    # (Orin: single NVMe reads stalled 20-24 s inside the pyramid memmap, sd/hostmem.py)
+                    self.pyramid[int(f)] = np.load(p)
+                    from .hostmem import drop_file_cache
+                    drop_file_cache([p])                 # the copy in RAM replaces the page-cache copy
+                else:
+                    self.pyramid[int(f)] = np.load(p, mmap_mode="r")
 
     # -- reading -----------------------------------------------------------
     def _native(self, c0, r0, c1, r1, q):
@@ -123,7 +130,8 @@ class MapSource:
             my = (row / f - pr0 - 0.5)
         else:
             q = int(min(settings.MAX_NATIVE_DECIMATION, max(1, math.floor(s))))
-            src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
+            with diag.Read("gdal", (os.path.basename(os.path.dirname(self.path)), c1 - c0, r1 - r0, q)):
+                src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
             mx = (col - c0) / sx - 0.5
             my = (row - r0) / sy - 0.5
         # only the output window this file can cover: control points that land inside the source block, plus one
@@ -160,6 +168,11 @@ class MapSet:
     def __init__(self, sources):
         self.sources = sources
 
+    def drop_page_cache(self):
+        """Drop the map files' pages from the kernel's page cache (sd/hostmem.py, MAP_PAGECACHE_DROP)."""
+        from .hostmem import drop_file_cache
+        drop_file_cache([s.path for s in self.sources])
+
     def clone(self):
         """The same maps through new dataset handles (a rasterio handle must not be shared between threads); the
         read-only pyramid memmaps are shared, not re-opened (file descriptors). Renders are identical to this set's."""
@@ -181,6 +194,10 @@ class MapSet:
         return cls(out)
 
     def render(self, lat0, lon0, gsd, w, h):
+        with diag.Read("render", (round(float(gsd), 3), w, h)):
+            return self._render(lat0, lon0, gsd, w, h)
+
+    def _render(self, lat0, lon0, gsd, w, h):
         img = np.zeros((h, w), np.float32)
         valid = np.zeros((h, w), bool)
         half_m = 0.5 * math.hypot(w, h) * gsd
