@@ -242,6 +242,36 @@ DSMAC_INTERLEAVE = 16
 DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chosen on tune100 (36 frames below 4.5 m/px): R@1/4/16/32
                                      # 0.667/0.806/0.889/0.917 vs 0.639/0.778/0.889/0.917 at 1.6, DSMAC 3.7 vs 8.1 s median (kratos);
                                      # test400 (145 frames): 0.683/0.821/0.890/0.910 vs 0.676/0.800/0.883/0.910, 3.5 vs 8.4 s
+# ---- coarse mode ---------------------------------------------------------
+# "default": the stage above (RETRIEVAL_ENCODER tokens.npy -> centred cosine -> NMS -> DSMAC il_16 -> sd/rerank.py).
+# "h_heldout": Akul/Manjot's H_heldout as run by coarse-retrieval-explore fusion_sweep/online_bench.py, pool
+# c2:dsmac, input mode B (sd/hh/, ported function by function): CAEVL + CNN-VLAD on the native-aspect preview at the
+# cover level, z-fused 0.75/0.25 centred cosines -> NMS -> 200 -> DSMAC (preview template, >= 3.2 m/px) il_8 -> 128
+# -> CFOG + phase congruency (GPU) + RIFT (CPU processes) -> zw(-log rank, CFOG peak, RIFT inliers). Reference test320
+# (kratos, their run): R@1 0.762, R@16 0.925 with the @B-fitted weights. Needs preprocess/tokens_hh_<variant>_*.npy
+# (code/preprocess --hh). The DINOv3/CAEVL tokens.npy, RERANK* and DSMAC_* settings are not used in this mode.
+COARSE = "default"
+HH_VARIANT = "heldout"               # CAEVL weights: "heldout" (trained without tiles of the dev search discs) | "all"
+HH_CAEVL_WEIGHTS = {"heldout": os.path.join(MODELS_DIR, "caevl", "caevl_heldout_vicregl.pt"),
+                    "all": os.path.join(MODELS_DIR, "caevl", "caevl_all_scenes_vicregl.pt")}   # all = caevl.pt
+HH_VLAD_DIR = {"heldout": os.path.join(MODELS_DIR, "caevl", "caevl_heldout_vicregl_conv3_c64"),
+               "all": os.path.join(MODELS_DIR, "caevl", "caevl_all_scenes_vicregl_conv3_c64")}
+HH_QUERY_MEANS = os.path.join(CODE_DIR, "sd", "hh", "query_means.json")   # tune-180 native@cover means, per variant
+HH_PART_WEIGHTS = (0.75, 0.25)       # CAEVL, CNN-VLAD (configs/caevl/frozen/c2_heldout.json)
+HH_LIST = 200                        # retrieval list after NMS (EVAL_MAX_K) and the interleave's NMS limit
+HH_POOL = 128                        # candidates reranked
+HH_DSMAC = True
+HH_IL = 8                            # il_8: DSMAC peaks interleaved with the retrieval list
+HH_DSMAC_MIN_GSD = 3.2               # Orin: 1.6 m/px needs ~6 GB below 300 m (OOM), 3.2: <= 1.8 GB, R@16 0.931 -> 0.925
+HH_RERANK = True
+HH_FUSION_WEIGHTS = (0.4, 0.3, 0.3)  # pipe / CFOG / RIFT, fitted on tune180 for c2:dsmac@B (frozen/online_weights.json);
+                                     # frozen H_heldout (fusion_sweep, cached pools): (0.4, 0.4, 0.2)
+HH_BATCH = 16                        # candidates per GPU CFOG / phase-congruency chunk
+HH_RENDER_WORKERS = 3                # processes rendering the candidates (0 = in-process)
+HH_RIFT_WORKERS = 3                  # processes for RIFT keypoints / descriptors / matching (0 = in-process)
+HH_MMAP = True                       # stores memory-mapped (False: loaded into RAM, 2 x 1.46 GB on the full map)
+HH_CHECK_WEIGHTS = True              # refuse a store built with another checkpoint (sha256 in hh_manifest.json)
+
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine

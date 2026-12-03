@@ -12,6 +12,13 @@
 > 3. **GPU memory on the Orin.** Recoverable `NvMapMemAllocInternalTagged … error 12` (ENOMEM) messages appear
 >    (0–8 per run, no crash since PR #16). Whole-machine used memory also climbs slowly during a run
 >    (8.6 → 9.9 GB over 400 frames; the same climb existed before this branch).
+>
+> **To test: the `COARSE="h_heldout"` profile (PR #15, opt-in, off by default).** Only a kratos smoke has been run
+> on the dev-area store: 20 frames gave 154 points with 0 wrong, and 10 frames with T9 gave 92 points. Still to do:
+> build the full-map hh store (`code/preprocess` with `COARSE=h_heldout`, about 2.9 GB per weight variant), copy it to
+> the Orin, then run real400 and syn800 on the Orin and on kratos, alone and with T8/T9/T10. Check points, wrong
+> answers, timing and memory against the default coarse stage. Recall on our map is 0.906 for h_heldout vs 0.934
+> for the default.
 
 Thermal UAV image localisation on a satellite map, for a Jetson Orin NX at 15 W. **The submission is
 `submission/`** (code, Docker environment, test scripts). The `geoloc/` prototype further down is the

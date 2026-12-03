@@ -172,11 +172,18 @@ def run(map_dir=None, out_dir=None, device="auto", copy_map=False):
         map_dir = os.path.join(out_dir, "map")
     seed_all(settings.SEED)
     # GPU memory first: on Jetson, page cache from reading a large map can starve NvMap allocations
-    enc = make_encoder(device=device)
+    hh = None
+    if settings.COARSE == "h_heldout":   # sd/hh stores instead of tokens.npy (the default coarse stage's)
+        from .hh.build import Writer
+        from .models import pick_device
+        enc, hh = None, Writer([settings.HH_VARIANT], pick_device(device))
+    else:
+        enc = make_encoder(device=device)
     index = build_maps(map_dir, out_dir, log)
-    log(f"encoder {settings.RETRIEVAL_ENCODER} on {enc.device} ({enc.dtype})")
+    log(f"encoder {settings.RETRIEVAL_ENCODER} on {enc.device} ({enc.dtype})" if enc is not None else
+        f"coarse h_heldout: CAEVL + CNN-VLAD stores, variant {settings.HH_VARIANT}")
     maps = MapSet.from_index(index, map_dir, out_dir)
-    embed_tiles(index, maps, enc, out_dir, log)
+    embed_tiles(index, maps, enc, out_dir, log, hh=hh)
     log(f"done in {time.time() - t_all:.0f} s")
 
 
@@ -205,8 +212,10 @@ def build_maps(map_dir, out_dir, log=print):
     return index
 
 
-def embed_tiles(index, maps, enc, out_dir, log=print):
-    """Tile grid at every TILE_GSD_LEVELS level -> tiles.npy, tokens.npy, sat_means.npz, index.json."""
+def embed_tiles(index, maps, enc, out_dir, log=print, hh=None):
+    """Tile grid at every TILE_GSD_LEVELS level -> tiles.npy, tokens.npy, sat_means.npz, index.json.
+    hh (sd/hh/build.Writer): also the h_heldout stores from the same rendered tiles; enc None: no tokens.npy."""
+    t_all = time.time()
     rows, toks = [], []
     T = settings.TILE_PX
     for g in settings.TILE_GSD_LEVELS:
@@ -228,18 +237,25 @@ def embed_tiles(index, maps, enc, out_dir, log=print):
             if not sel:
                 continue
             t1 = time.time()
-            toks.append(enc(np.stack([s[3] for s in sel]), np.stack([s[4] for s in sel])).astype(np.float16))
+            if enc is not None:
+                toks.append(enc(np.stack([s[3] for s in sel]), np.stack([s[4] for s in sel])).astype(np.float16))
+            if hh is not None:
+                hh.add(np.stack([s[3] for s in sel]))
             t_embed += time.time() - t1
             rows += [(g, la, lo, fr) for la, lo, fr, _, _ in sel]
             kept += len(sel)
         log(f"level {g} m/px: {kept}/{len(centres)} tiles ({time.time() - t:.0f} s)")
     if not rows:
         raise SystemExit("no tiles with enough valid map")
-    tiles, tokens = np.array(rows, np.float64), np.concatenate(toks)
+    tiles = np.array(rows, np.float64)
     np.save(os.path.join(out_dir, "tiles.npy"), tiles)
-    np.save(os.path.join(out_dir, "tokens.npy"), tokens)
-    levels, _ = write_sat_means(out_dir, tiles, tokens)  # from the stored float16 tokens, as serve loads them
-    log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
+    if enc is not None:
+        tokens = np.concatenate(toks)
+        np.save(os.path.join(out_dir, "tokens.npy"), tokens)
+        levels, _ = write_sat_means(out_dir, tiles, tokens)  # from the stored float16 tokens, as serve loads them
+        log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
+    if hh is not None:
+        hh.save(out_dir, tiles, time.time() - t_all, log)
     with open(os.path.join(out_dir, "index.json"), "w") as f:
         json.dump(index, f, indent=1)
     log(f"{len(rows)} tiles")
