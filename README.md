@@ -1,28 +1,21 @@
 # SocialDivine
 
 > [!WARNING]
-> **Orin issues (2026-12-03, pipeline at `disk-lg-jetson` a9bafb1 / PR #13): status on branch `fix-orin-issues`.**
-> Evidence: PR #22 (`fix-orin-issues` into `disk-lg-jetson`) (Orin + kratos runs, frame-level identity, diagnostics).
-> 1. **FIXED: one wrong answer per dev set** (real400 `269b691d…`, syn800 `syn_000600`, both stage-3 XoFTR fallback).
->    `FALLBACK_PNP_VETO` (on): a fallback pick is answered only if PnP on its inliers passes the existing T6 gates.
->    Chosen on tune100 only. Orin: real400 2925 → 2945, syn800 → 0 wrong; kratos test400/syn800 unchanged (2984 / 7796,
->    0 wrong, identical frame by frame).
-> 2. **DIAGNOSED, MITIGATED: rare Orin stalls.** Root cause: single NVMe reads on the Orin's SSD (WD Green SN350) that
->    complete only after 20–24 s (`/proc/diskstats`; thread in D state in `wait_on_page_bit_common`, CPUs idle, 3–4 GB
->    free, no kernel timeout). Not memory pressure or throttling. `PYRAMID_IN_RAM` (on, +3 GB RAM) keeps the pyramid
->    (DSMAC discs, rerank tiles, coarse crops: both caught stalls) off the disk during frames; fine-crop GeoTIFF reads
->    can still wait on the drive (an SSD/APST question for the hardware, not fixable in code).
-> 3. **FIXED: memory climb; NvMap ENOMEM messages depend on `PYRAMID_IN_RAM`.** The climb was torch's cuFFT plan cache
->    (+9 plans per frame, `CUFFT_PLAN_CACHE_MAX` 32) and cached GPU blocks (`CUDA_EMPTY_CACHE_MB` 2048). NvMap lines come
->    from one 640 MB stage-2 U-Net allocation at high altitude that the caching allocator retries (recovered, answers
->    identical): 0 with the pyramid memory-mapped, 4 frames per real400 with `PYRAMID_IN_RAM` (3 GB less free memory).
->
-> **To test: the `COARSE="h_heldout"` profile (PR #15, opt-in, off by default).** Only a kratos smoke has been run
-> on the dev-area store: 20 frames gave 154 points with 0 wrong, and 10 frames with T9 gave 92 points. Still to do:
-> build the full-map hh store (`code/preprocess` with `COARSE=h_heldout`, about 2.9 GB per weight variant), copy it to
-> the Orin, then run real400 and syn800 on the Orin and on kratos, alone and with T8/T9/T10. Check points, wrong
-> answers, timing and memory against the default coarse stage. Recall on our map is 0.906 for h_heldout vs 0.934
-> for the default.
+> **Open items (as of `v1_prefinal`, 2026-12-03).** Fixed items are recorded in PR #22 and the `v1_prefinal` release notes.
+> 1. **Orin NVMe read stalls: only partly mitigated.** The Orin's SSD (WD Green SN350) sometimes completes a single
+>    read only after 20–24 s. `PYRAMID_IN_RAM` keeps the map pyramid off the disk during frames. Fine-crop reads from
+>    the full-resolution GeoTIFF can still stall and push a frame to the hard deadline. A complete fix is outside the
+>    code: a different SSD, or NVMe power-saving off (`nvme_core.default_ps_max_latency_us=0`, needs sudo and a reboot).
+> 2. **NvMap ENOMEM retries with `PYRAMID_IN_RAM` on.** One 640 MB stage-2 DISK allocation on high-altitude frames
+>    fails once and is retried. It recovers and the answers are identical, but costs 0.2–0.8 s on that frame. That is
+>    4 frames per real400 run, and peak memory is about 12.9 of 15.6 GB. With the pyramid memory-mapped there are none.
+>    Possible fix: avoid that allocation (for example torch `expandable_segments`), with an identity check.
+> 3. **To test: the `COARSE="h_heldout"` profile (PR #15, opt-in, off by default).** Only a kratos smoke has been run
+>    on the dev-area store: 20 frames gave 154 points with 0 wrong, and 10 frames with T9 gave 92 points. Still to do:
+>    build the full-map hh store (`code/preprocess` with `COARSE=h_heldout`, about 2.9 GB per weight variant), copy it
+>    to the Orin, then run real400 and syn800 on the Orin and on kratos, alone and with T8/T9/T10. Check points, wrong
+>    answers, timing and memory against the default coarse stage. Recall on our map is 0.906 for h_heldout vs 0.934
+>    for the default.
 
 Thermal UAV image localisation on a satellite map, for a Jetson Orin NX at 15 W. **The submission is
 `submission/`** (code, Docker environment, test scripts). The `geoloc/` prototype further down is the
