@@ -485,3 +485,135 @@ def test_fast_fallback_switches_stage2_to_t8(monkeypatch):
             else:
                 assert out["fast"] is False and "s2_up15_ff" not in tags and "s2a_blur" in tags
     assert hits[True] > 5 and hits[False] > 5
+
+
+# ---- Localiser fixes: skip unused XoFTR, DEM warning / OOB guard, T10 flat takeoff_dem_m ---------------------------
+
+def test_ttier_init_skips_xoftr(monkeypatch, tmp_path):
+    """FINE_SCHEDULE t8/t9/t10 must not load or warm up XoFTR (only DISK+LG is used)."""
+    import sd.disklg as disklg_mod
+    from sd import localise as L
+
+    np.save(tmp_path / "tiles.npy", np.array([[1.0, 27.1, 71.45, 1.0]], dtype=np.float64))
+    monkeypatch.setattr(L, "load_index", lambda pre: {"settings": {"RETRIEVAL_ENCODER": settings.RETRIEVAL_ENCODER}})
+    monkeypatch.setattr(L.MapSet, "from_index", staticmethod(lambda idx, m, p: types.SimpleNamespace(sources=[])))
+    monkeypatch.setattr(L.Localiser, "_load_tokens", lambda self, pre, tiles, t: None)
+    monkeypatch.setattr(L, "make_encoder", lambda device="auto": "ENC")
+    monkeypatch.setattr(L, "make_reranker", lambda *a, **kw: None)
+    monkeypatch.setattr(L, "make_dsmac", lambda *a, **kw: None)
+    monkeypatch.setattr(L, "pick_device", lambda d="auto": "cpu")
+    monkeypatch.setattr(L.Localiser, "_t_dem", classmethod(lambda cls: cls._FlatDem()))
+
+    xoftr_calls, disk_calls, warmups = [], [], []
+
+    class _FakeXoFTR:
+        def __init__(self, *a, **kw):
+            xoftr_calls.append((a, kw))
+
+    class _FakeDiskLG:
+        def __init__(self, *a, **kw):
+            disk_calls.append((a, kw))
+
+    monkeypatch.setattr(L, "XoFTRMatcher", _FakeXoFTR)
+    monkeypatch.setattr(disklg_mod, "DiskLG", _FakeDiskLG)
+    monkeypatch.setattr(L, "warmup", lambda enc, m, log_fn=print: warmups.append((enc, m)))
+    monkeypatch.setattr(settings, "FINE_SCHEDULE", "t9")
+    monkeypatch.setattr(settings, "PNP_DEM", str(tmp_path / "missing.tif"))
+
+    loc = L.Localiser(preprocess_dir=str(tmp_path), map_dir=str(tmp_path), device="cpu")
+    assert loc.ttier is True
+    assert loc.matcher is None
+    assert len(xoftr_calls) == 0
+    assert len(disk_calls) == 1
+    assert len(warmups) == 1 and warmups[0][1] is loc.matcher2
+
+
+def test_tdem_missing_warns_and_clears_takeoff_override(monkeypatch, tmp_path):
+    """Missing DEM logs a WARNING, falls back to 0 m flat ground, and clears any takeoff_dem_m override."""
+    from sd import localise as L
+
+    logs = []
+    monkeypatch.setattr(L, "log", lambda *a: logs.append(" ".join(str(x) for x in a)))
+    monkeypatch.setattr(settings, "PNP_DEM", str(tmp_path / "does_not_exist.tif"))
+    monkeypatch.setattr(settings, "FINE_SCHEDULE", "t10")
+    monkeypatch.setitem(settings.T_TIERS, "t10", {**settings.T_TIERS["t10"], "takeoff_dem_m": 191.0})
+
+    loc = L.Localiser.__new__(L.Localiser)
+    loc.matcher2 = loc.maps = loc.cancel = None
+    loc._mark = lambda *a, **kw: None
+    loc.evaluate_matches = None
+    loc.tdem = loc._t_dem()
+    loc.tdem_bounds = loc._dem_bounds(loc.tdem)
+    loc._tdem_oob_warned = False
+
+    assert getattr(loc.tdem, "is_flat", False) is True
+    assert any("WARNING:" in m and "DEM file not found" in m for m in logs)
+
+    seen = {}
+
+    def _fake_run(env, q, meta, g, lat_sc, lon_sc, cands, cfg, fcache, **kw):
+        seen["dem"] = env["dem"]
+        seen["takeoff_dem_m"] = cfg.takeoff_dem_m
+        return {"answered": False, "stage": "none", "cand_idx": -1, "inliers": 0, "reproj_px": float("nan"),
+                "ops": {"qprep": 0, "render_std": 0, "render_quad_area": 0, "feat_065": 0, "feat_10": 0,
+                        "feat_15": 0, "lg_065": 0, "lg_10": 0, "lg_15": 0, "rc_dual": 0}}
+
+    monkeypatch.setattr(O, "run_on_list", _fake_run)
+    info = {}
+    loc.fine_t({}, {}, 1.0, [(27.1, 71.45, 0.5)], 27.1, 71.45, None, info)
+    assert getattr(seen["dem"], "is_flat", False) is True
+    assert seen["takeoff_dem_m"] is None
+    assert settings.T_TIERS["t10"]["takeoff_dem_m"] == 191.0   # settings dict is never mutated
+    assert info["t"]["dem_active"] is False and info["t"]["dem_reason"] == "missing"
+
+
+def test_tdem_oob_guard_warns_and_falls_back_flat(monkeypatch):
+    """Outside DEM tile bounds, _t_dem_for warns once, returns flat 0 m ground, and clears takeoff_dem_m."""
+    from sd import localise as L
+
+    class _FakeDem:
+        # 1 deg x 1 deg tile covering lon [71.0, 72.0], lat [27.0, 28.0]
+        transform = (0.01, 0.0, 71.0, 0.0, -0.01, 28.0)
+        w, h = 100, 100
+
+        def sample(self, lats, lons):
+            return 205.0
+
+    logs = []
+    monkeypatch.setattr(L, "log", lambda *a: logs.append(" ".join(str(x) for x in a)))
+    monkeypatch.setattr(settings, "FINE_SCHEDULE", "t10")
+    monkeypatch.setitem(settings.T_TIERS, "t10", {**settings.T_TIERS["t10"], "takeoff_dem_m": 191.0})
+
+    loc = L.Localiser.__new__(L.Localiser)
+    loc.matcher2 = loc.maps = loc.cancel = None
+    loc._mark = lambda *a, **kw: None
+    loc.evaluate_matches = None
+    loc.tdem = _FakeDem()
+    loc.tdem_bounds = loc._dem_bounds(loc.tdem)
+    loc._tdem_oob_warned = False
+    assert loc.tdem_bounds == pytest.approx((71.0, 27.0, 72.0, 28.0))
+
+    seen = []
+
+    def _fake_run(env, q, meta, g, lat_sc, lon_sc, cands, cfg, fcache, **kw):
+        seen.append((env["dem"], cfg.takeoff_dem_m))
+        return {"answered": False, "stage": "none", "cand_idx": -1, "inliers": 0, "reproj_px": float("nan"),
+                "ops": {"qprep": 0, "render_std": 0, "render_quad_area": 0, "feat_065": 0, "feat_10": 0,
+                        "feat_15": 0, "lg_065": 0, "lg_10": 0, "lg_15": 0, "rc_dual": 0}}
+
+    monkeypatch.setattr(O, "run_on_list", _fake_run)
+
+    # Inside Pokhran tile: real DEM active, takeoff_dem_m override is preserved
+    info_in = {}
+    loc.fine_t({}, {}, 1.0, [(27.15, 71.45, 0.5)], 27.15, 71.45, None, info_in)
+    assert seen[0][0] is loc.tdem and seen[0][1] == 191.0
+    assert info_in["t"]["dem_active"] is True and info_in["t"]["dem_reason"] == "ok"
+
+    # Outside Pokhran tile (e.g. Ladakh): warns once, flat 0 m DEM, takeoff_dem_m cleared
+    info_oob1, info_oob2 = {}, {}
+    loc.fine_t({}, {}, 1.0, [(34.15, 77.58, 0.5)], 34.15, 77.58, None, info_oob1)
+    loc.fine_t({}, {}, 1.0, [(34.20, 77.60, 0.5)], 34.20, 77.60, None, info_oob2)
+    assert getattr(seen[1][0], "is_flat", False) is True and seen[1][1] is None
+    assert info_oob1["t"]["dem_active"] is False and info_oob1["t"]["dem_reason"] == "out_of_bounds"
+    assert info_oob2["t"]["dem_active"] is False and info_oob2["t"]["dem_reason"] == "out_of_bounds"
+    assert sum("WARNING:" in m and "outside DEM bounds" in m for m in logs) == 1
