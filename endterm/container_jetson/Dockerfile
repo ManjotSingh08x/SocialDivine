@@ -42,8 +42,15 @@ COPY models /opt/sd/models
 COPY code /opt/sd/code
 ENV SD_MODELS=/opt/sd/models HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/tmp/hf TORCH_HOME=/tmp/torch \
     PYTHONDONTWRITEBYTECODE=1
-RUN python3 -c "import sys; sys.path.insert(0, '/opt/sd/code'); import torch, cv2, rasterio, kornia; \
-from sd import settings; import os; assert os.path.isdir(os.path.join(settings.XOFTR_REPO, 'src')), settings.XOFTR_REPO; \
-print('image OK | torch', torch.__version__, '| models', settings.MODELS_DIR)"
+RUN python3 -c "import os, sys; sys.path.insert(0, '/opt/sd/code'); \
+import torch, cv2, rasterio, kornia, scipy; \
+from sd import build, disklg, render_compare_pnp, settings, ttiers; \
+assert settings.FINE_SCHEDULE == 't11', settings.FINE_SCHEDULE; \
+assert settings.T_FAST_TIER == 't11_fast', settings.T_FAST_TIER; \
+assert settings.RETRIEVAL_ENCODER == 'caevl', settings.RETRIEVAL_ENCODER; \
+assert os.path.isfile(settings.CAEVL_WEIGHTS), settings.CAEVL_WEIGHTS; \
+assert os.path.isfile(settings.DISK_LG_WEIGHTS), settings.DISK_LG_WEIGHTS; \
+assert os.path.isfile(os.path.join(settings.MODELS_DIR, 'disklg', settings.T_TIER_CKPT['t11'])); \
+print('image OK | torch', torch.__version__, '| scipy', scipy.__version__, '| schedule', settings.FINE_SCHEDULE, '| models', settings.MODELS_DIR)"
 WORKDIR /opt/sd
 ENTRYPOINT ["/opt/sd/code/run"]

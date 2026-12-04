@@ -17,9 +17,8 @@ MATCHER = os.environ.get("SD_MATCHER", "xoftr")
 # Optional second matcher run per candidate before MATCHER ("" = off). sp_lg finds a different set of frames than the
 # fine-tuned XoFTR (440 held-out frames: 50 frames XoFTR misses), so each candidate goes through MATCHER2 first (fast),
 # and through MATCHER only when MATCHER2 did not accept it. MIN_INLIERS2: its own threshold (different inlier scale).
-MATCHER2 = os.environ.get("SD_MATCHER2", "disk_lg")  # Akul epipolar DISK + LightGlue p67 (FINE_SCHEDULE akul_final). Orin harness:
-                                     # real400 2915 pts / syn800 7747 (was sp_lg 1974 / 6548). "sp_lg" = previous default
-                                     # (440 held-out frames: 1354 -> 1722 points, 0 wrong, max 23.6 s)
+MATCHER2 = os.environ.get("SD_MATCHER2", "disk_lg")  # Default FINE_SCHEDULE "t11" loads DISK + LightGlue p100 via T_TIER_CKPT;
+                                     # MATCHER / MATCHER2 / DISK_LG_CKPT (p67) apply only to legacy schedules ("akul_final" / "two_pass").
 SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
 MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
 # MATCHER2 = "disk_lg": DISK + LightGlue retrained on synthetic thermal <-> Cartosat pairs (Akul, fine_retrieval_exp,
@@ -56,12 +55,9 @@ FALLBACK_PNP_VETO_MAX_ALT_M = 1e9    # the veto applies below this AGL (tune100:
 FALLBACK_STUDY = False               # offline tuning only (sd/localise._fallback_study): stage 3 on every window of 4
 FALLBACK_STUDY_K = 16                # coarse candidates (first FALLBACK_STUDY_K), logged as info["s3_study"]
 
-# ---- FINE_SCHEDULE "t9": T9's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
-# his test320 numbers were measured with (uncommitted /tmp/run_test320_rogue_final.py + score_ood_champion.py, cache
-# meta), + Manjot's fine_ret_cascade T2 nadir refit and T6 PnP. Geometry dicts: crop margin (tiles per side), match
-# upsample (g_m >= query GSD / upsample), long-side cap of the satellite crop, and gsd_margin (g_m computed as if the
-# margin were this; fine_sweep/live.gsd_margin_geometry) - the serve's MATCH_UPSAMPLE / CROP_MARGIN_TILES /
-# MATCH_LONG_SIDE(_LOW) do not apply to this schedule.
+# ---- Legacy FINE_SCHEDULE "akul_final" (superseded by default "t11" below): kept for comparison only.
+# Geometry dicts: crop margin (tiles per side), match upsample (g_m >= query GSD / upsample), long-side cap of the
+# satellite crop, and gsd_margin (g_m computed as if the margin were this; fine_sweep/live.gsd_margin_geometry).
 AKUL_S1_K = 16                                                           # stage 1: DISK+LG first accept over the top 16
 AKUL_S1_GEOM = {"margin": 0.10, "upsample": 1.0, "long_side": 960}      # arm TEST320_p67 "m0.10" s0
 AKUL_TIER2_THR = 40                     # 0-ms tier 2 after a stage with no accept (cascade.select_stage1_tier2)
@@ -168,13 +164,36 @@ T_TIERS = {
             "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
             "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
             "p1_inv_st": 600.0},
+    # Fast-fallback counterpart of T11: skips 4-corner quads (Rung 4/5) and trims S1/S2b to 16/20 under tight
+    # wall-clock budgets while keeping every A1-A6c unseen-drone/compass/distractor safety guard intact.
+    "t11_fast": {"name": "T11_FAST", "crop_margin": 0.1, "match_long_side": 1440,
+                 "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 1.5,
+                 "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
+                 "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
+                 "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
+                 "s2c_enabled": False, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
+                 "s2d_enabled": False, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
+                 "s2cd_min_alt_m": 0.0, "s2cd_min_footprint_m": 1250.0, "s2c_render_at_own_scale": True,
+                 "quad_bigpatch_batch": True, "ops_budget_enabled": False,
+                 "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
+                 "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
+                 "rc_min_inliers_refine": 40,
+                 "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
+                 "s1_veto_alt_rel_tol": 0.2, "s1_veto_min_grid_occ": 0.25, "s1_veto_use_p1_rot": True,
+                 "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
+                 "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
+                 "verify_max_rot_deg": 7.0, "verify_max_yaw_deg": 25.0, "pnp_max_shift_rel_alt": 0.25,
+                 "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
+                 "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
+                 "p1_inv_st": 600.0},
 }
 # Model per tier: DISK "epipolar" (DISK_LG_WEIGHTS) + this LightGlue checkpoint (models/disklg/), all 9 layers, run as
 # his harness ran it (fre FreLG fp16=True: DISK U-Net and LightGlue under CUDA fp16 autocast, keypoints / descriptor
 # sampling in fp32; T_DISK_AMP False = fp32). p100 = fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p100.pt,
 # sha256 0cb435ea... (manifest model_spec). "akul_final" keeps DISK_LG_CKPT (p67).
 T_TIER_CKPT = {"t8": "lg_disk_epipolar_v1_p100.pt", "t9": "lg_disk_epipolar_v1_p100.pt",
-               "t10": "lg_disk_epipolar_v1_p100.pt", "t11": "lg_disk_epipolar_v1_p100.pt"}
+               "t10": "lg_disk_epipolar_v1_p100.pt", "t11": "lg_disk_epipolar_v1_p100.pt",
+               "t11_fast": "lg_disk_epipolar_v1_p100.pt"}
 T_DISK_AMP = True
 T_DEM_BBOX = None                    # his DemSampler(dem, bbox=None): the whole Copernicus tile (PNP_DEM file)
 # His Orin NX 15 W op-count latency model (calibrated_orin_nx_15w_s) and its fixed limits (23.1 / 22.4 / 23.0 / 22.9 s
@@ -188,8 +207,8 @@ T_OPS_BUDGET = True
 T_PASS2_MAX_RENDER_PX = 960          # cap Pass-2 Sat-on-DEM render long side (identity on 320x256, prevents HD OOM)
 T_PASS2_MAX_POLISH_PX = 1152         # cap Pass-2 2.0x polish long side (identity on 320x256, safe on 640x512/1280x1024)
 T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "rc": 1.05, "rc20": 1.2, "render_quad": 2.0}
-# Fast fallback: run tier T_FAST_TIER ("t9") instead of T11 when coarse/S1 leaves too little time for quad fallbacks.
-T_FAST_TIER = "t9"                   # fallback tier when time left < T_FAST_MIN_LEFT_S / T_FAST_MIN_LEFT_S2_S (None = off)
+# Fast fallback: run tier T_FAST_TIER ("t11_fast") instead of T11 when coarse/S1 leaves too little time for quad fallbacks.
+T_FAST_TIER = "t11_fast"             # fallback tier when time left < T_FAST_MIN_LEFT_S / T_FAST_MIN_LEFT_S2_S (None = off)
 T_FAST_MIN_LEFT_S = 14.0
 T_FAST_MIN_LEFT_S2_S = 10.0
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))

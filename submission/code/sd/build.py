@@ -26,7 +26,7 @@ import numpy as np
 import rasterio
 
 from . import geo, settings
-from .centring import SAT_MEANS_FILE, write_sat_means
+from .centring import SAT_MEANS_FILE, file_sha256, write_sat_means
 from .map_proc import embed as mp_embed
 from .map_proc import raster_ops as mp_raster
 from .map_proc import verify as mp_verify
@@ -105,15 +105,25 @@ def tile_centres(maps, gsd):
     return out
 
 
-def _encoder_args_from_settings():
-    """Map settings.RETRIEVAL_ENCODER + model paths into sd.map_proc.embed arguments."""
+def _encoder_args_from_settings(out_dir=None, log=None):
+    """Map settings.RETRIEVAL_ENCODER + model paths into sd.map_proc.embed arguments.
+
+    Checks `<out_dir>/models/<encoder>.pt` first so post-freeze fine-tuned retrieval weights placed in the
+    artefacts folder are used to embed the map (matching Localiser's artefacts-bundled model lookup).
+    """
     enc = settings.RETRIEVAL_ENCODER
-    if enc == "caevl":
-        return "caevl", settings.CAEVL_WEIGHTS, settings.DINOV3_DIR
+    if enc in ("caevl", "mixvpr"):
+        default_w = settings.CAEVL_WEIGHTS if enc == "caevl" else getattr(settings, "MIXVPR_WEIGHTS", settings.CAEVL_WEIGHTS)
+        weights = default_w
+        if out_dir:
+            art_w = os.path.join(out_dir, "models", f"{enc}.pt")
+            if os.path.isfile(art_w):
+                weights = art_w
+                if log is not None:
+                    log(f"encoder: using artefacts-bundled weights {art_w}")
+        return enc, weights, settings.DINOV3_DIR
     if enc in ("dinov3", "dinov3_canny"):
         return enc, settings.DINOV3_DIR, settings.DINOV3_DIR
-    if enc == "mixvpr":
-        return "mixvpr", getattr(settings, "MIXVPR_WEIGHTS", settings.CAEVL_WEIGHTS), settings.DINOV3_DIR
     raise ValueError(f"unsupported RETRIEVAL_ENCODER for preprocess: {enc!r}")
 
 
@@ -243,7 +253,8 @@ def run(map_dir=None, out_dir=None, device="auto", copy_map=False, dem_dir=None)
         index, raw_index = build_maps(raw_dir, out_dir, log=log, copy_map=copy_map, dem_dir=dem_dir)
         dt_maps = time.time() - t12
 
-        enc_kind, weights_path, dinov3_dir = _encoder_args_from_settings()
+        enc_kind, weights_path, dinov3_dir = _encoder_args_from_settings(out_dir=out_dir, log=log)
+        weights_sha256 = file_sha256(weights_path) if (weights_path and os.path.isfile(weights_path)) else None
         cpu = os.cpu_count() or 8
         workers = settings.PREPROCESS_WORKERS or min(16, cpu)
         pre_centre = bool(settings.PREPROCESS_PRE_CENTRE and settings.CENTRE_DESCRIPTORS)
@@ -278,6 +289,7 @@ def run(map_dir=None, out_dir=None, device="auto", copy_map=False, dem_dir=None)
             "encoder": embed_info["encoder"],
             "encoder_arch": embed_info["encoder_arch"],
             "weights": os.path.basename(weights_path) if weights_path else None,
+            "weights_sha256": weights_sha256,
             "copy_map": bool(copy_map),
             "total_tiles": int(embed_info["total_tiles"]),
             "dim": int(embed_info["dim"]),

@@ -34,7 +34,7 @@ case "$PLAT" in
 esac
 
 step "0. host state"
-for v in MODELS DATA XOFTR; do [ -d "${!v:-}" ] || abort "$v=${!v:-} is not a folder"; done
+for v in MODELS DATA; do [ -d "${!v:-}" ] || abort "$v=${!v:-} is not a folder"; done
 [ -f "$DATA/metadata.csv" ] || abort "$DATA/metadata.csv missing"
 if [ "$PLAT" = jetson ]; then
   mode="$(nvpmodel -q 2>/dev/null | sed -nE 's/^NV Power Mode: *//p')"
@@ -55,7 +55,7 @@ fi
 ok "host state ($(hostname), $PLAT, $RUNNER)"
 
 step "1. package"
-[ -d "$S/submission/code/XoFTR/src" ] || cp -r "$XOFTR" "$S/submission/code/XoFTR"
+[ -z "${XOFTR:-}" ] || [ ! -d "$XOFTR" ] || [ -d "$S/submission/code/XoFTR/src" ] || cp -r "$XOFTR" "$S/submission/code/XoFTR"
 if bash "$S/endterm/make_package.sh" "$P" "$MODELS" > package.log 2>&1; then ok "package"; else
   tail -5 package.log; abort "package (package.log)"; fi
 CODE="$P/container_$PLAT/code"

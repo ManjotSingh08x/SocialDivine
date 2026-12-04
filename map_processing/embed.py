@@ -5,6 +5,7 @@ Completely decoupled from mid-term submission/code/: uses standalone raster_ops.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import multiprocessing as mp
 import os
@@ -156,12 +157,20 @@ def embed_all_levels(
     maps_meta = MapSet.from_index(raw_index, raw_dir, out_dir)
     tmp_dir = os.path.join(out_dir, "_tmp_embed")
     os.makedirs(tmp_dir, exist_ok=True)
+    weights_sha = None
+    if weights and os.path.isfile(weights):
+        h = hashlib.sha256()
+        with open(weights, "rb") as wf:
+            for chunk in iter(lambda: wf.read(1 << 20), b""):
+                h.update(chunk)
+        weights_sha = h.hexdigest()
     run_sig = {
         "kind": kind,
         "arch": r0.arch,
         "encoder_spec": encoder_spec,
         "encoder_dir": os.path.abspath(encoder_dir) if encoder_dir else None,
         "weights": os.path.abspath(weights) if weights else None,
+        "weights_sha256": weights_sha,
         "pre_centre": bool(pre_centre),
         "block_m": float(block_m),
         "bbox": list(bbox) if bbox else None,

@@ -1,4 +1,4 @@
-"""FINE_SCHEDULE "t8" / "t9" / "t10": Manjot's cascade_v2 tiers on our live coarse candidates.
+"""FINE_SCHEDULE "t11" (default) / "t11_fast" / "t8" / "t9" / "t10": cascade_v2 tiers on live coarse candidates.
 
 Port of fine_ret_cascade_integration/cascade_v2_engine.py (0f1532d, sha256 2bf1fdad...; spec: frozen/
 t8_t9_t10_test320_manifest.json). Function for function:
@@ -934,9 +934,10 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     if out is not None:
                         return _fin(out)
 
-    # ---- BLOCK 3 (Stage 2b): Deeper coarse ranks #17..#20 (T9, T10) ----
-    if cfg.s2b_enabled and cfg.s2b_k_tail_max > cfg.s1_k:
-        for idx in range(cfg.s1_k, min(cfg.s2b_k_tail_max, len(cands_latlon))):
+    # ---- BLOCK 3 (Stage 2b): Deeper coarse ranks after Stage 1 (never re-running ranks already checked in Stage 1) ----
+    s2b_start = max(int(cfg.s1_k), len(s1_outs))
+    if cfg.s2b_enabled and cfg.s2b_k_tail_max > s2b_start:
+        for idx in range(s2b_start, min(cfg.s2b_k_tail_max, len(cands_latlon))):
             if not _start("stage2b_tail_raw", 1.0):
                 break
             la, lo = cands_latlon[idx]

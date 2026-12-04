@@ -1,4 +1,5 @@
-"""Per-image localisation: coarse retrieval (DINOv3) -> fine matching (XoFTR) -> UAV lat/lon.
+"""Per-image localisation: coarse retrieval (CAEVL -> DSMAC -> CFOG/RIFT rerank) -> T11 fine matching
+(DISK+LightGlue + satellite-on-DEM stratified MAP-PnP) -> UAV lat/lon.
 
 Every answer depends only on the image, its metadata row, the map,
 preprocess/, models/ and code/ (SPEC section 6): nothing is kept between
@@ -177,6 +178,14 @@ class Localiser:
         pre_centred = bool(self.index.get("tokens_centred", False))
         enc_w = getattr(self, "_encoder_weights_path", None)
         enc_art = bool(getattr(self, "_encoder_from_artefacts", False))
+        built_sha = (self.index.get("builder") or {}).get("weights_sha256")
+        if built_sha and enc_w and os.path.isfile(enc_w):
+            active_sha = centring.file_sha256(enc_w)
+            if active_sha != built_sha:
+                raise ValueError(
+                    f"preprocess tokens were embedded with weights_sha256={built_sha[:12]}..., "
+                    f"but active encoder {enc_w} has sha256={active_sha[:12]}...: re-run code/preprocess"
+                )
         if pre_centred:
             if not settings.CENTRE_DESCRIPTORS:
                 raise ValueError("preprocess/tokens.npy is pre-centred (tokens_centred=true) but "
