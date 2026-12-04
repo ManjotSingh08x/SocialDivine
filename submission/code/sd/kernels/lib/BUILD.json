@@ -1,0 +1,15 @@
+{
+ "sm87": {
+  "built": "2026-12-05 02:13:36",
+  "cuda": "12.6",
+  "nvcc": "Build cuda_12.6.r12.6/compiler.34714021_0",
+  "sha256": "c785f0e462a4f665c699a5da977b8d5a56dcfeba4d81d07f8e5ed8fcc3c2b6dc",
+  "sources": {
+   "dsmac_peaks.cu": "14db71ecc97deed2ed491f4cd630750191bce2eacd6bb7915a639a14aed2357d",
+   "ping.cu": "ae708885437ac8a9d55aa0784fab15bfb642981c2f1c05d18d8e5a83e16e6f69",
+   "retrieval.cpp": "d687bd4a10c76099af49cffe8523f91e06391ec4ca27eaf87798c9fdcf31413e",
+   "sdk_ops.cpp": "13c8274342c300478ceb6129ff97940678247d4bc69d967177d97c163e51abda"
+  },
+  "torch": "2.8.0"
+ }
+}
