@@ -21,7 +21,7 @@ import torch.nn.functional as F
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "code"))
 
-from sd import kernels  # noqa: E402
+from sd import kernels, settings  # noqa: E402
 import sd.dsmac as sdm  # noqa: E402
 
 CUDA = torch.cuda.is_available()
@@ -30,6 +30,12 @@ needs_lib = pytest.mark.skipif(OPS is None, reason=f"sd/kernels library unavaila
 DUMPS = sorted(glob.glob(os.path.join(os.path.expanduser(os.environ.get("SD_KERNEL_DUMPS", "/nonexistent")),
                                       "*.npz")))
 needs_dumps = pytest.mark.skipif(not DUMPS, reason="SD_KERNEL_DUMPS not set or empty")
+
+
+@pytest.fixture(autouse=True)
+def python_reference(monkeypatch):
+    """sdm.peaks must run its Python body here (settings.KERNELS turns the kernel on in production)."""
+    monkeypatch.setattr(settings, "KERNELS", {})
 
 
 def ref_window_max(S, ok, nms_px):
@@ -80,8 +86,13 @@ def test_synthetic_bit_identical(H, W, nms_px, okp, ties):
 
 
 @needs_lib
-def test_peaks_ignores_kernels_setting_by_default():
-    assert not kernels.enabled("dsmac_peaks")   # settings.KERNELS is empty: sdm.peaks stays the reference
+def test_setting_switches_peaks(monkeypatch):
+    assert not kernels.enabled("dsmac_peaks")   # fixture: reference path
+    S = torch.randn(300, 280, device="cuda")
+    ok = torch.rand(300, 280, device="cuda") < 0.8
+    ref = sdm.peaks(S, ok, 40.0, 16)
+    monkeypatch.setitem(settings.KERNELS, "dsmac_peaks", True)
+    assert kernels.enabled("dsmac_peaks") and sdm.peaks(S, ok, 40.0, 16) == ref
 
 
 # ---- real frames --------------------------------------------------------------------------------------------
