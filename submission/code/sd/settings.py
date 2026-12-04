@@ -36,7 +36,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 # FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
 # DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
 # candidate before the next one), kept for comparison only.
-FINE_SCHEDULE = "akul_final"          # | "t8" | "t9" | "t10" (T_TIERS below; DISK+LG only) | "two_pass" | "interleave"
+FINE_SCHEDULE = "t9"          # | "t8" | "t9" | "t10" | "t11" (T_TIERS below; DISK+LG only) | "two_pass" | "interleave"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
 # Pass 2 decision = Akul's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
@@ -56,7 +56,7 @@ FALLBACK_PNP_VETO_MAX_ALT_M = 1e9    # the veto applies below this AGL (tune100:
 FALLBACK_STUDY = False               # offline tuning only (sd/localise._fallback_study): stage 3 on every window of 4
 FALLBACK_STUDY_K = 16                # coarse candidates (first FALLBACK_STUDY_K), logged as info["s3_study"]
 
-# ---- FINE_SCHEDULE "akul_final": Akul's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
+# ---- FINE_SCHEDULE "t9": T9's fine_retrieval_exp FINAL_JETSON_PIPELINE.md (a0c7243) at the crop geometries
 # his test320 numbers were measured with (uncommitted /tmp/run_test320_rogue_final.py + score_ood_champion.py, cache
 # meta), + Manjot's fine_ret_cascade T2 nadir refit and T6 PnP. Geometry dicts: crop margin (tiles per side), match
 # upsample (g_m >= query GSD / upsample), long-side cap of the satellite crop, and gsd_margin (g_m computed as if the
@@ -144,13 +144,33 @@ T_TIERS = {
             # Pokhran self-supervised calibration (manifest t10_pokhran_calibration, full tune, zero GT): drone-specific
             "boresight_pitch_deg": 0.525, "boresight_roll_deg": -0.212, "focal_scale": 0.9758, "takeoff_dem_m": None,
             "p1_inv_st": 1500.0},
+    # T11: zero-hardcode T9 base + Rung 4 (stage2c_quad_ff065) & Rung 5 (stage2d_quad_raw15) enabled at higher
+    # altitudes (alt >= s2cd_min_alt_m = 800 m). Keeps T9 verification gates and zero Pokhran sensor calibration.
+    "t11": {"name": "T11", "crop_margin": 0.1, "match_long_side": 1440,
+            "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 0.0,
+            "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
+            "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
+            "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
+            "s2c_enabled": True, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
+            "s2d_enabled": True, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
+            "s2cd_min_alt_m": 800.0,
+            "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
+            "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
+            "rc_min_inliers_refine": 40,
+            "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
+            "s1_veto_alt_rel_tol": 0.2,
+            "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
+            "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
+            "verify_max_rot_deg": 7.0,
+            "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
+            "p1_inv_st": 600.0},
 }
 # Model per tier: DISK "epipolar" (DISK_LG_WEIGHTS) + this LightGlue checkpoint (models/disklg/), all 9 layers, run as
 # his harness ran it (fre FreLG fp16=True: DISK U-Net and LightGlue under CUDA fp16 autocast, keypoints / descriptor
 # sampling in fp32; T_DISK_AMP False = fp32). p100 = fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p100.pt,
 # sha256 0cb435ea... (manifest model_spec). "akul_final" keeps DISK_LG_CKPT (p67).
 T_TIER_CKPT = {"t8": "lg_disk_epipolar_v1_p100.pt", "t9": "lg_disk_epipolar_v1_p100.pt",
-               "t10": "lg_disk_epipolar_v1_p100.pt"}
+               "t10": "lg_disk_epipolar_v1_p100.pt", "t11": "lg_disk_epipolar_v1_p100.pt"}
 T_DISK_AMP = True
 T_DEM_BBOX = None                    # his DemSampler(dem, bbox=None): the whole Copernicus tile (PNP_DEM file)
 # His Orin NX 15 W op-count latency model (calibrated_orin_nx_15w_s) and its fixed limits (23.1 / 22.4 / 23.0 / 22.9 s
@@ -186,8 +206,10 @@ MAX_NATIVE_DECIMATION = 3            # coarser than this -> read the pyramid ins
 # Tile/query descriptor: "dinov3" (validated) | "caevl" (sd/caevl.py, Canny edges -> CNN, trained on the map's
 # tiles only: fine_tuning/caevl/) | "dinov3_canny" (DINOv3 on the same edge maps; ablation). preprocess/tokens.npy
 # must come from the same encoder: Localiser checks index.json.
-RETRIEVAL_ENCODER = "caevl"               # xeon-optimize default; needs models/caevl/caevl.pt + sd/caevl_query_mean.json
+RETRIEVAL_ENCODER = "caevl"               # default; needs models/caevl/caevl.pt + sd/caevl_query_mean.json. "mixvpr": needs
+                                          # models/mixvpr/mixvpr_all_scenes_vicregl.pt + sd/mixvpr_query_mean.json (re-run preprocess)
 CAEVL_WEIGHTS = os.path.join(MODELS_DIR, "caevl", "caevl.pt")
+MIXVPR_WEIGHTS = os.path.join(MODELS_DIR, "mixvpr", "mixvpr_all_scenes_vicregl.pt")
 CAEVL_CANNY_TILE = (70, 200)         # paper's thresholds (uint8); the encoder is trained on these tile edges
 # query side, picked on the pokhran tuning split (180 frames) from a 14-point grid; LWIR edges are weaker and noisier:
 # test split R@16 0.397 vs 0.331 for (70, 200) without blur, sign test p = 0.0016
@@ -223,6 +245,7 @@ THERMAL_MEAN = os.path.join(CODE_DIR, "sd", "thermal_mean.json")
 # mean; both encoders give 1024-d descriptors, so each mean file names its encoder and centring.load_thermal_mean
 # refuses a mismatch. Written by tools/query_mean.py from the tuning frames only.
 CAEVL_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "caevl_query_mean.json")
+MIXVPR_QUERY_MEAN = os.path.join(CODE_DIR, "sd", "mixvpr_query_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile sizes
 # Handcrafted rerank of the coarse pool (sd/rerank.py): retrieval keeps its top RERANK_N after NMS, CFOG + RIFT
 # reorder them by z(cosine, CFOG peak, RIFT inliers), the first TOP_K go to fine matching. fine_tuning/caevl README,
@@ -375,10 +398,9 @@ HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if not
 # ---- host memory on the Orin (sd/hostmem.py; no setting here changes a computed value) ----------------------------
 MAP_PAGECACHE_DROP = True            # after each frame drop the map GeoTIFFs' cached pages (NvMap ENOMEM, stalls)
 NUMPY_HUGEPAGE = False               # numpy's MADV_HUGEPAGE on big arrays: direct compaction stalls of 10-20 s
-PYRAMID_IN_RAM = True                # map pyramid (preprocess/pyramid/*.npy, 3.1 GB) read into RAM at start-up instead of
-                                     # memory-mapped: Orin NVMe reads of single pages stalled 20-24 s (fix_syn800)
-PYRAMID_IN_RAM_MAX_MB = 4096         # auto-fallback to mmap_mode="r" when total pyramid size exceeds this cap
-                                     # (Pokhran: ~3.1 GB fits in RAM; 10,000 km2 map_processing: ~16.3 GiB -> mmap); None = no cap
+PYRAMID_IN_RAM = False               # 10,000 km2-safe default: keep pyramids memory-mapped (16.3 GiB at 10k km2
+                                     # would OOM a 16 GB Orin NX if read into RAM; set True only on small dev maps)
+PYRAMID_IN_RAM_MAX_MB = 4096         # safety cap if PYRAMID_IN_RAM=True: auto-fallback to mmap_mode="r" above cap; None = no cap
 CUFFT_PLAN_CACHE_MAX = 32            # torch cuFFT plan cache (default 4096: grew with every frame's new sizes); None = keep
 CUDA_EMPTY_CACHE_MB = 2048           # after a frame, torch.cuda.empty_cache() when the caching allocator holds more than
                                      # this (Orin: reserved 1.7 -> 3.3 GB over 100 frames, the cached blocks of the

@@ -304,3 +304,32 @@ def test_build_run_end_to_end_feeds_localiser_mmap_and_dem(monkeypatch, tmp_path
     refiner = pnp.PnPRefiner(log=lambda *a: None, index=idx, preprocess_dir=str(out_dir))
     assert refiner.dem_for(33.43, 75.0) is not None
 
+
+def test_10k_safe_defaults_and_scenes_index_date_sort(tmp_path):
+    """10,000 km2-safe defaults: PYRAMID_IN_RAM is False, PREPROCESS_PRE_CENTRE is True; scenes_index.csv sorts newest-first."""
+    import rasterio
+    from rasterio.transform import from_origin
+    from sd.map_proc.raster_ops import discover_rasters
+
+    assert settings.PYRAMID_IN_RAM is False
+    assert settings.PREPROCESS_PRE_CENTRE is True
+    assert settings.MAP_PAGECACHE_DROP is True
+    assert settings.NUMPY_HUGEPAGE is False
+
+    raw = tmp_path / "cartosat"
+    for folder in ("scene_old", "scene_mid", "scene_new"):
+        d = raw / folder
+        d.mkdir(parents=True)
+        with rasterio.open(d / "BAND.tif", "w", driver="GTiff", width=64, height=64, count=1, dtype="uint16",
+                           crs="EPSG:32642", transform=from_origin(735000.0, 3014000.0, 1.0, 1.0)) as ds:
+            ds.write(np.ones((1, 64, 64), dtype=np.uint16))
+    (raw / "scenes_index.csv").write_text(
+        "folder,product_id,date_of_pass\n"
+        "scene_old,1,11-Dec-2021\n"
+        "scene_mid,2,10-Mar-2023\n"
+        "scene_new,3,27-Mar-2024\n"
+    )
+    sats, dems = discover_rasters(str(raw))
+    assert dems == []
+    assert sats == ["scene_new/BAND.tif", "scene_mid/BAND.tif", "scene_old/BAND.tif"]
+

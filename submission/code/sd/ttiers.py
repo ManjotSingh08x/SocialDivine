@@ -809,8 +809,9 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 if out is not None:
                     return _fin(out)
 
-    # ---- BLOCK 4 (Stage 2c & 2d): 4-corner shifted crops (T10 only) ----
-    if cfg.s2c_enabled:
+    # ---- BLOCK 4 (Stage 2c & 2d): 4-corner shifted crops (T10; T11 gated by alt >= s2cd_min_alt_m) ----
+    s2cd_min_alt = float(getattr(cfg, "s2cd_min_alt_m", 0.0) or 0.0)
+    if cfg.s2c_enabled and alt_i >= s2cd_min_alt:
         stop_c = False
         for idx, (la, lo) in enumerate(cands_latlon[: cfg.s2c_k]):
             if stop_c or _ops_over(ops, 22.9):
@@ -832,7 +833,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     if out is not None:
                         return _fin(out)
 
-    if cfg.s2d_enabled:
+    if cfg.s2d_enabled and alt_i >= s2cd_min_alt:
         hit_deadline = False
         for idx, (la, lo) in enumerate(cands_latlon[: cfg.s2d_k]):
             if hit_deadline or _ops_over(ops, 22.9):
