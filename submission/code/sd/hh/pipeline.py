@@ -1,4 +1,4 @@
-"""Coarse mode "h_heldout": port of Akul/Manjot's H_heldout configuration as run (and Orin-benchmarked) by
+"""Coarse mode "h_heldout": port of the team's H_heldout configuration as run (and Orin-benchmarked) by
 coarse-retrieval-explore/fusion_sweep/online_bench.py, pool c2:dsmac, input mode B (render every candidate).
 
 Per frame (q = sd.query.prepare output, the same maths as cre.querying.prepare_frame):

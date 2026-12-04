@@ -18,16 +18,16 @@ MATCHER = os.environ.get("SD_MATCHER", "xoftr")
 # fine-tuned XoFTR (440 held-out frames: 50 frames XoFTR misses), so each candidate goes through MATCHER2 first (fast),
 # and through MATCHER only when MATCHER2 did not accept it. MIN_INLIERS2: its own threshold (different inlier scale).
 MATCHER2 = os.environ.get("SD_MATCHER2", "disk_lg")  # Default FINE_SCHEDULE "t11" loads DISK + LightGlue p100 via T_TIER_CKPT;
-                                     # MATCHER / MATCHER2 / DISK_LG_CKPT (p67) apply only to legacy schedules ("akul_final" / "two_pass").
+                                     # MATCHER / MATCHER2 / DISK_LG_CKPT (p67) apply only to legacy schedules ("legacy_final" / "two_pass").
 SP_LG_FAST = True                    # sp_lg: in-memory, query features cached (False: MINIMA's from_paths, same maths)
 MIN_INLIERS2 = 30                    # its accepted answers there all had >= 34 inliers (25..33: none)
-# MATCHER2 = "disk_lg": DISK + LightGlue retrained on synthetic thermal <-> Cartosat pairs (Akul, fine_retrieval_exp,
+# MATCHER2 = "disk_lg": DISK + LightGlue retrained on synthetic thermal <-> Cartosat pairs (fine_retrieval_exp,
 # run lg_disk_epipolar_v1 at 67 %: official DISK "epipolar" weights + retrained LightGlue; 180 tune frames 6.43 points at
 # 30 inliers vs 5.11 for official DISK-LG, safe threshold 80 = 6.55). Vendored in sd/disklg (no kornia / lightglue needed).
 DISK_LG_WEIGHTS = os.path.join(MODELS_DIR, "disklg", "epipolar-save.pth")
 DISK_LG_CKPT = os.path.join(MODELS_DIR, "disklg", "lg_disk_epipolar_v1_p67.pt")
 DISK_LG_MAX_KP = 2048
-DISK_LG_IMPL = "ref"                 # "ref" = kornia 0.9.2 / lightglue maths verbatim (bit-identical to Akul FreLG, 22/22 real pairs) | "fast" (1-ulp descriptor diffs: NOT identical)
+DISK_LG_IMPL = "ref"                 # "ref" = kornia 0.9.2 / lightglue maths verbatim (bit-identical to team FreLG, 22/22 real pairs) | "fast" (1-ulp descriptor diffs: NOT identical)
 DISK_LG_FP16 = False                 # fp16 U-Net (only with "fast"); not the validated maths
 MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: the run's safe threshold (tune, wrong <= 0.5 %)
 # Fine-stage schedule with MATCHER2 set. "two_pass" (default): pass 1 runs MATCHER2 (DISK+LG) on every candidate in
@@ -38,7 +38,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 FINE_SCHEDULE = "t11"          # | "t8" | "t9" | "t10" | "t11" (T_TIERS below; DISK+LG only) | "two_pass" | "interleave"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
-# Pass 2 decision = Akul's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
+# Pass 2 decision = the team's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
 # the candidate with the most inliers among those passing every non-inlier check with >= FALLBACK_MIN_INLIERS, and only
 # if top-1 / max(1, top-2) inliers over the evaluated crops >= FALLBACK_MIN_RATIO (rejects tied distractors: his stress
 # test 0/38 false positives with no right tile in the top 4).
@@ -55,29 +55,29 @@ FALLBACK_PNP_VETO_MAX_ALT_M = 1e9    # the veto applies below this AGL (tune100:
 FALLBACK_STUDY = False               # offline tuning only (sd/localise._fallback_study): stage 3 on every window of 4
 FALLBACK_STUDY_K = 16                # coarse candidates (first FALLBACK_STUDY_K), logged as info["s3_study"]
 
-# ---- Legacy FINE_SCHEDULE "akul_final" (superseded by default "t11" below): kept for comparison only.
+# ---- Legacy FINE_SCHEDULE "legacy_final" (superseded by default "t11" below): kept for comparison only.
 # Geometry dicts: crop margin (tiles per side), match upsample (g_m >= query GSD / upsample), long-side cap of the
 # satellite crop, and gsd_margin (g_m computed as if the margin were this; fine_sweep/live.gsd_margin_geometry).
-AKUL_S1_K = 16                                                           # stage 1: DISK+LG first accept over the top 16
-AKUL_S1_GEOM = {"margin": 0.10, "upsample": 1.0, "long_side": 960}      # arm TEST320_p67 "m0.10" s0
-AKUL_TIER2_THR = 40                     # 0-ms tier 2 after a stage with no accept (cascade.select_stage1_tier2)
-AKUL_TIER2_MIN_RATIO = 2.0
-AKUL_S2 = True                          # stage 2 "up15_subpx": same weights, sub-pixel keypoints, 9 LG layers
-AKUL_S2_K = 4                           # coarse top 4, first accept at MIN_INLIERS_DISK, then tier 2 on those 4
-AKUL_S2_GEOM = {"margin": 0.10, "upsample": 1.5, "long_side": 960}      # crop re-rendered at gq / 1.5
-AKUL_S3_K = 4                           # stage 3: XoFTR on the coarse top 4, fallback_pick(FALLBACK_MIN_*)
-AKUL_S3_GEOM = {"margin": 0.05, "gsd_margin": 0.5, "upsample": 1.5, "long_side": 960}  # ablation T8_xoftr m0.05_g0.50
-AKUL_RESERVE_S = 6.5                    # stage 1 starts no candidate after DEADLINE_S - this (room for stages 2-3)
-AKUL_S3_RESERVE_S = 4.0                 # stage 2 starts no candidate after DEADLINE_S - this (room for stage 3)
-REFIT = True                            # Manjot T2: after any answer, one tight crop centred on the estimate
+LEGACY_S1_K = 16                                                           # stage 1: DISK+LG first accept over the top 16
+LEGACY_S1_GEOM = {"margin": 0.10, "upsample": 1.0, "long_side": 960}      # arm TEST320_p67 "m0.10" s0
+LEGACY_TIER2_THR = 40                     # 0-ms tier 2 after a stage with no accept (cascade.select_stage1_tier2)
+LEGACY_TIER2_MIN_RATIO = 2.0
+LEGACY_S2 = True                          # stage 2 "up15_subpx": same weights, sub-pixel keypoints, 9 LG layers
+LEGACY_S2_K = 4                           # coarse top 4, first accept at MIN_INLIERS_DISK, then tier 2 on those 4
+LEGACY_S2_GEOM = {"margin": 0.10, "upsample": 1.5, "long_side": 960}      # crop re-rendered at gq / 1.5
+LEGACY_S3_K = 4                           # stage 3: XoFTR on the coarse top 4, fallback_pick(FALLBACK_MIN_*)
+LEGACY_S3_GEOM = {"margin": 0.05, "gsd_margin": 0.5, "upsample": 1.5, "long_side": 960}  # ablation T8_xoftr m0.05_g0.50
+LEGACY_RESERVE_S = 6.5                    # stage 1 starts no candidate after DEADLINE_S - this (room for stages 2-3)
+LEGACY_S3_RESERVE_S = 4.0                 # stage 2 starts no candidate after DEADLINE_S - this (room for stage 3)
+REFIT = True                            # T2: after any answer, one tight crop centred on the estimate
 REFIT_GEOM = {"margin": 0.05, "upsample": 1.0, "long_side": 960}        # stage-1 matcher, "m0.05", upsample 1.0
 REFIT_MIN_INLIERS = 60                  # replaces the estimate when every check passes with >= this many inliers
-PNP = True                              # Manjot T6: 6-DoF PnP on the final crop's inliers (sd/pnp.py)
+PNP = True                              # T6: 6-DoF PnP on the final crop's inliers (sd/pnp.py)
 PNP_DEM = os.path.join(MODELS_DIR, "dem", "Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif")  # flat ground if missing
 PNP_DEM_BBOX = (71.38, 27.00, 71.56, 27.22)     # lon_min, lat_min, lon_max, lat_max (= his DemSampler window)
 PNP_MAX_ALT_M = 1200.0                  # PnP only below this AGL (his test320 bands: +1.0 to +1.1 below, -0.34 above)
 
-# ---- FINE_SCHEDULE "t8" | "t9" | "t10": Manjot's cascade_v2 tiers (fine_ret_cascade_integration/cascade_v2_engine.py,
+# ---- FINE_SCHEDULE "t8" | "t9" | "t10": the team's cascade_v2 tiers (fine_ret_cascade_integration/cascade_v2_engine.py,
 # 0f1532d; port in sd/ttiers.py) on OUR live coarse candidates. Stage 1 DISK+LG 1.0x raw over the top s1_k, each accept
 # vetoed by a satellite-on-DEM projection + 2-step stratified MAP-PnP ("3D sanity veto"), B_INSIDE post-check, then the
 # tier's fallbacks (T8: 1.5x flat-field/CLAHE on the top 4; T9/T10: 0.65x zoom-out (ff_clahe top 10, raw top 4) + tail
@@ -86,7 +86,7 @@ PNP_MAX_ALT_M = 1200.0                  # PnP only below this AGL (his test320 b
 # One dict per tier, values copied exactly from frozen/t8_t9_t10_test320_manifest.json "frozen_configs" (keys = his
 # CascadeV2Config fields; tests/test_ttiers.py asserts equality). Change one key with overrides.json / SD_OVERRIDES,
 # e.g. {"T_TIERS.t9.verify_min_pnp_inliers": 150} (dotted key = one entry of a dict setting).
-# MATCHER2 / MIN_INLIERS_DISK / REFIT / PNP / AKUL_* / XoFTR do not apply to these schedules; DEADLINE_S does.
+# MATCHER2 / MIN_INLIERS_DISK / REFIT / PNP / LEGACY_* / XoFTR do not apply to these schedules; DEADLINE_S does.
 T_TIERS = {
     "t8": {"name": "T8", "crop_margin": 0.1, "match_long_side": 1440,
            "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 0.0,
@@ -190,7 +190,7 @@ T_TIERS = {
 # Model per tier: DISK "epipolar" (DISK_LG_WEIGHTS) + this LightGlue checkpoint (models/disklg/), all 9 layers, run as
 # his harness ran it (fre FreLG fp16=True: DISK U-Net and LightGlue under CUDA fp16 autocast, keypoints / descriptor
 # sampling in fp32; T_DISK_AMP False = fp32). p100 = fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p100.pt,
-# sha256 0cb435ea... (manifest model_spec). "akul_final" keeps DISK_LG_CKPT (p67).
+# sha256 0cb435ea... (manifest model_spec). "legacy_final" keeps DISK_LG_CKPT (p67).
 T_TIER_CKPT = {"t8": "lg_disk_epipolar_v1_p100.pt", "t9": "lg_disk_epipolar_v1_p100.pt",
                "t10": "lg_disk_epipolar_v1_p100.pt", "t11": "lg_disk_epipolar_v1_p100.pt",
                "t11_fast": "lg_disk_epipolar_v1_p100.pt"}
@@ -278,11 +278,11 @@ RERANK_N = 128
 # Signals: pipe = -log(rank in the pool), cos = retrieval cosine (a DSMAC peak takes its nearest tile's), cfog = CFOG
 # peak, rift = RIFT inliers; weighted sum of per-frame z-scores. cos/cfog/rift 1/1/1 on the DSMAC pool, tune100: R@1
 # 0.76, R@16 0.93 (the best of a 0.1-grid over all four was 0.78 / 0.93, within 2 frames: not worth fitting). Row I's
-# pipe/cfog/rift 0.1/0.8/0.1 (Manjot's split) gave R@1 0.63 here and 0.647 on test400 (vs 0.750 for 1/1/1 without DSMAC).
+# pipe/cfog/rift 0.1/0.8/0.1 (the team's split) gave R@1 0.63 here and 0.647 on test400 (vs 0.750 for 1/1/1 without DSMAC).
 RERANK_SIGNALS = ("cos", "cfog", "rift")
 RERANK_WEIGHTS = (1.0, 1.0, 1.0)
 # DSMAC (sd/dsmac.py): gradient-orientation correlation over the whole search disc; its first DSMAC_INTERLEAVE peaks
-# are interleaved with the retrieval list before the rerank (0 = off; 16 = Manjot's il_16). ON: on the Orin the rerank
+# are interleaved with the retrieval list before the rerank (0 = off; 16 = the team's il_16). ON: on the Orin the rerank
 # scores only the first ~53 of its pool within RERANK_BUDGET_S, and DSMAC puts the right tile among them. Same 236
 # real test frames, equal-weight rerank, Orin 15 W: DSMAC on (TOP_K 16) 1098 points vs off (TOP_K 32) 1047, 0 wrong
 # either way; 13 frames lost without it, all matched on the first candidate with it. (Offline, with every pool entry
@@ -294,7 +294,7 @@ DSMAC_MIN_GSD = 3.2                  # correlate at max(level, this) m/px. Chose
                                      # test400 (145 frames): 0.683/0.821/0.890/0.910 vs 0.676/0.800/0.883/0.910, 3.5 vs 8.4 s
 # ---- coarse mode ---------------------------------------------------------
 # "default": the stage above (RETRIEVAL_ENCODER tokens.npy -> centred cosine -> NMS -> DSMAC il_16 -> sd/rerank.py).
-# "h_heldout": Akul/Manjot's H_heldout as run by coarse-retrieval-explore fusion_sweep/online_bench.py, pool
+# "h_heldout": the team's H_heldout as run by coarse-retrieval-explore fusion_sweep/online_bench.py, pool
 # c2:dsmac, input mode B (sd/hh/, ported function by function): CAEVL + CNN-VLAD on the native-aspect preview at the
 # cover level, z-fused 0.75/0.25 centred cosines -> NMS -> 200 -> DSMAC (preview template, >= 3.2 m/px) il_8 -> 128
 # -> CFOG + phase congruency (GPU) + RIFT (CPU processes) -> zw(-log rank, CFOG peak, RIFT inliers). Reference test320

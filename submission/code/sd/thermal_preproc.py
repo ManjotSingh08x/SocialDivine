@@ -1,4 +1,4 @@
-# Vendored verbatim from fine_ret_cascade_integration/thermal_preproc.py (Manjot, 0f1532d, sha256 775c2c56...).
+# Vendored verbatim from fine_ret_cascade_integration/thermal_preproc.py (0f1532d, sha256 775c2c56...).
 # No change (tests/test_ttiers.py checks the body against the original).
 #!/usr/bin/env python3
 """Zero-training, altitude-agnostic LWIR thermal restoration (T8/T9/T10).

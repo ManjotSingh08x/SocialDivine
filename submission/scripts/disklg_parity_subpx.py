@@ -1,6 +1,6 @@
-"""Parity of DiskLG(subpx=True) vs Akul's stage-2 'up15_subpx' matcher: fre.feats.load(disk, subpixel=True,
+"""Parity of DiskLG(subpx=True) vs the team's stage-2 'up15_subpx' matcher: fre.feats.load(disk, subpixel=True,
 epipolar) + lgtrain.make_lg(depth_confidence=-1, width_confidence=-1), on real pipeline pairs.
-PYTHONPATH=pkgs:rs:akul TORCH_HOME=torchhome python parity_subpx.py pairs.npz WEIGHTS_DIR"""
+PYTHONPATH=pkgs:rs:legacy TORCH_HOME=torchhome python parity_subpx.py pairs.npz WEIGHTS_DIR"""
 import os, sys
 import numpy as np, torch
 sys.path.insert(0, os.path.expanduser("~/SocialDivine-disk/submission/code"))
