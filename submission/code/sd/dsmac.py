@@ -23,7 +23,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import geo, settings
+from . import geo, kernels, settings
 
 MIN_VALID = 0.6      # usable position: >= 60 % valid map under the template (cre)
 
@@ -86,7 +86,10 @@ def orient_scores(I, Vi, T, Vt):
 
 
 def peaks(S, ok, nms_px, k):
-    """Greedy NMS over local maxima -> [(y, x)] top-left positions, best first (cre/dsmac.peaks)."""
+    """Greedy NMS over local maxima -> [(y, x)] top-left positions, best first (cre/dsmac.peaks).
+    KERNELS["dsmac_peaks"]: the same in sd/kernels/csrc/dsmac_peaks.cu (bit-identical, tests/test_kernels_dsmac.py)."""
+    if S.is_cuda and kernels.enabled("dsmac_peaks"):
+        return [(int(y), int(x)) for y, x in kernels.load().dsmac_peaks(S, ok, float(nms_px), int(k)).tolist()]
     S = torch.where(ok, S, torch.full_like(S, -1e9))
     r = max(1, int(nms_px))
     # separable (2r+1)^2 max filter: rows then columns, identical to one square max_pool2d at O(r) instead of O(r^2)
