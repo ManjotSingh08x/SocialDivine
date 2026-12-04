@@ -106,7 +106,7 @@ rclone lsf gdrive:socialdivine/fre/runs/ | grep DONE                            
 rclone copy gdrive:socialdivine/fre/results_pilot/milestones /tmp/ms && cat /tmp/ms/REPORT.md
 ```
 
-**To move a job elsewhere** (kratos GPU, pragyan H100 at `chayan@192.168.184.71`, using `~/flame/fre_h100_*.sh`):
+**To move a job elsewhere** (kratos GPU, pragyan H100 at `${H100_HOST}`, using `~/flame/fre_h100_*.sh`):
 1. Stop the keeper.
 2. Stop the Colab VM.
 3. Run the same `train.py lg` command with `FRE_SYNC_CMD` set. It resumes from the Drive checkpoint once the old owner's lock goes stale, or at once if the lock is `released`.

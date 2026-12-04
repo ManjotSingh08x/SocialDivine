@@ -1,6 +1,6 @@
 """DSMAC: correlate the north-up thermal frame against the map over the whole search disc (coarse stage).
 
-Port of coarse-retrieval-explore/cre/dsmac.py (Manjot), "orient" variant only: gradient-orientation correlation
+Port of coarse-retrieval-explore/cre/dsmac.py, "orient" variant only: gradient-orientation correlation
 (doubled-angle complex gradients, normalised by the local map gradient energy under the template), computed with
 FFTs in torch. Its peaks (NMS at half a tile) are interleaved with the retrieval list before the rerank
 (Localiser.candidates, DSMAC_INTERLEAVE):

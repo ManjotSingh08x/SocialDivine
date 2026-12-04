@@ -1,4 +1,4 @@
-"""DISK + LightGlue fine matcher (Akul's fine_retrieval_exp, vendored so the Orin needs no kornia >= 0.7 / lightglue).
+"""DISK + LightGlue fine matcher (the team's fine_retrieval_exp, vendored so the Orin needs no kornia >= 0.7 / lightglue).
 
 Reference: coarse-retrieval-explore/fine_retrieval_exp/exp.py FreLG with feature "disk", the official DISK network
 (frozen; weights "epipolar" or "depth"), LightGlue retrained on synthetic thermal <-> Cartosat pairs (fre/lgtrain.py),
@@ -245,7 +245,7 @@ class DiskLG:
     @torch.no_grad()
     def featnet_extract(self, img, mask, subpixel=False, amp=False):
         """= fre.feats.FeatNet("disk", "frozen", max_kp, subpixel=subpixel, fp16=amp).extract(img, mask) through its
-        dense -> detect -> describe branch (the branch FreLG(fp16=True) always takes; Manjot's cascade_v2 harness):
+        dense -> detect -> describe branch (the branch FreLG(fp16=True) always takes; the team's cascade_v2 harness):
         fill -> zero-pad to /16 -> DISK heatmap + dense descriptors (under CUDA fp16 autocast when amp) -> crop ->
         heatmap_to_keypoints on the fp32 heatmap (nms 5, threshold 0) -> optional parabolic sub-pixel refinement ->
         descriptors bilinearly sampled (align_corners=True) from the fp32-cast dense map (autocast as the reference),
@@ -402,7 +402,7 @@ class DiskLG:
             lg.conf.filter_threshold, lg.conf.mp = old_ft, old_mp
 
     def match_feats(self, q, s, filter_threshold=0.1, amp=False):
-        """LightGlue (all 9 layers) on pre-extracted feature dicts = Manjot's cascade_v2_engine.match_preextracted_disk
+        """LightGlue (all 9 layers) on pre-extracted feature dicts = the team's cascade_v2_engine.match_preextracted_disk
         on FreLG(adaptive=False, fp16=amp): filter_threshold set for this call, mixed precision (LightGlue's mp flag)
         and an outer CUDA fp16 autocast when amp. -> {"p0", "p1", "scores"} (float64, float64, float32)."""
         lg = self.lg_full
@@ -435,7 +435,7 @@ class DiskLG:
     @torch.no_grad()
     def __call__(self, img0, mask0, img1, mask1, subpx=False):
         """(query, satellite crop) -> (p0 (N,2), p1 (N,2), scores (N,)) in each image's pixel coordinates.
-        subpx=True: Akul's stage-2 variant (sub-pixel keypoints + LightGlue with all 9 layers)."""
+        subpx=True: the team's stage-2 variant (sub-pixel keypoints + LightGlue with all 9 layers)."""
         t = time.perf_counter()
         a = np.ascontiguousarray(img0, np.float32)
         key = (a.shape, bool(subpx), hashlib.blake2b(a.tobytes() + np.packbits(mask0).tobytes(), digest_size=16).digest())

@@ -1,4 +1,4 @@
-"""6-DoF PnP position refinement of an accepted fine-stage answer (Manjot's T6, fine_ret_cascade_integration):
+"""6-DoF PnP position refinement of an accepted fine-stage answer (the team's T6, fine_ret_cascade_integration):
 
 the accepted crop's homography inliers (query north-up pixels p0 <-> satellite crop pixels p1) are turned into
 undistorted sensor pixels (inverting query.north_up + the matcher resize with the nominal metadata pose) and 3D local

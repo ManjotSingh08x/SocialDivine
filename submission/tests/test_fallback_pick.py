@@ -1,4 +1,4 @@
-"""sd.localise.fallback_pick (pass 2 of the two-pass fine stage) == Akul's fine_retrieval_exp/cascade.py
+"""sd.localise.fallback_pick (pass 2 of the two-pass fine stage) == the team's fine_retrieval_exp/cascade.py
 select_stage2_xoftr, on random XoFTR result sets (inlier counts, geometric failures, missing fits, ties).
 
     python -m pytest -q tests/test_fallback_pick.py
