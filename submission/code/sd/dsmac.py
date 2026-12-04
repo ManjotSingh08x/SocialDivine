@@ -63,26 +63,48 @@ def orient_scores(I, Vi, T, Vt):
     n = M.sum().clamp_min(1)
     Mf = torch.conj(torch.fft.rfft2(M, s=shape))
     valid_frac = (_rcorr(Vi, Mf, shape)[:oh, :ow] / n).contiguous()
-    gx, gy = _grad(I)
-    mag = torch.sqrt(gx * gx + gy * gy) * Vi
-    ang2 = 2 * torch.atan2(gy, gx)
-    del gx, gy
-    e_i = _rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
-    del Mf
-    Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
-    Gi[:H, :W] = torch.polar(mag, ang2)
-    del mag, ang2
-    tx, ty = _grad(T)
-    tmag = torch.sqrt(tx * tx + ty * ty) * M
-    Gt = torch.zeros(shape, dtype=torch.complex64, device=I.device)
-    Gt[:h, :w] = torch.polar(tmag, 2 * torch.atan2(ty, tx))
-    e_t = (tmag * tmag).sum().clamp_min(1e-8)
+    if I.is_cuda and kernels.enabled("dsmac_grad"):
+        # sd/kernels dsmac_grad: blur + Sobel + mag / atan2 / polar in two kernels per image, bit-identical to the
+        # branch below under the production cuDNN flags (tests/test_kernels_dsmac_grad.py). Inline, not a helper,
+        # so every `del` frees what the reference frees at the same point (a helper's caller kept Mf alive through
+        # the FFTs: +1 spectrum, ~62 MB on a 3.9k disc). mag*mag is freed before the complex FFT input exists.
+        ops = kernels.load()
+        g = torch.from_numpy(_GAUSS).to(I)
+        Vi = Vi.contiguous()
+        xb = ops.gauss7(I, g, GRAD_MODE)
+        mag2 = ops.sobel_orient(xb, Vi, shape[0], shape[1], GRAD_MODE, False, 2)[1]
+        e_i = _rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+        del mag2, Mf
+        Gi = ops.sobel_orient(xb, Vi, shape[0], shape[1], GRAD_MODE, False, 1)[0]
+        del xb
+        tb = ops.gauss7(T.contiguous(), g, GRAD_MODE)
+        Gt, tmag2, _, _ = ops.sobel_orient(tb, M.contiguous(), shape[0], shape[1], GRAD_MODE, False, 3)
+        e_t = tmag2.sum().clamp_min(1e-8)
+        del tb, tmag2
+    else:
+        gx, gy = _grad(I)
+        mag = torch.sqrt(gx * gx + gy * gy) * Vi
+        ang2 = 2 * torch.atan2(gy, gx)
+        del gx, gy
+        e_i = _rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+        del Mf
+        Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
+        Gi[:H, :W] = torch.polar(mag, ang2)
+        del mag, ang2
+        tx, ty = _grad(T)
+        tmag = torch.sqrt(tx * tx + ty * ty) * M
+        Gt = torch.zeros(shape, dtype=torch.complex64, device=I.device)
+        Gt[:h, :w] = torch.polar(tmag, 2 * torch.atan2(ty, tx))
+        e_t = (tmag * tmag).sum().clamp_min(1e-8)
     Gi = torch.fft.fft2(Gi)
     Gi *= torch.conj(torch.fft.fft2(Gt))
     del Gt
     num = torch.fft.ifft2(Gi).real[:oh, :ow]
     del Gi
     return num / torch.sqrt(e_i * e_t), valid_frac
+
+
+GRAD_MODE = 0   # sd/kernels/csrc/dsmac_grad.cu accumulation mode (tests/test_kernels_dsmac_grad.py picks it)
 
 
 def peaks(S, ok, nms_px, k):
