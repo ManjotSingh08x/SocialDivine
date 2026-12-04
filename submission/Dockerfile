@@ -6,7 +6,9 @@
 # cuDNN, TensorRT, Python 3.10). Thus, you can delete step 1 and install
 # the packages that you need.
 #
-# On a Jetson, build it like any image:
+# On a Jetson, build the Jetson image like any image (a plain
+# `docker build` works only for the Jetson image, because the default
+# BASE_IMAGE below is the Jetson base):
 #   docker build -t myteam:dev .
 # This needs BuildKit, because the RUN steps use --mount=type=cache: Docker
 # with the buildx plugin (check with `docker buildx version`). Without it,
@@ -14,18 +16,19 @@
 # own packages include the plugin; Ubuntu's docker.io package may not.
 # The pinned versions below are the defaults, the same as in
 # base/versions.env. On a PC, base/build.sh cross-builds for the Orin and
-# builds the x86 version:
-#   base/build.sh starter-arm64 --context ../myteam --tag myteam:dev
-#   base/build.sh starter-x86 --context ../myteam --tag myteam:x86
+# builds the GPU-server (x86) image. Run it from the kit root:
+#   base/build.sh starter-arm64 --context myteam --tag myteam:dev
+#   base/build.sh starter-x86 --context myteam --tag myteam:x86
 #
 # Rebuild the image only when your dependencies change. Changes to code
 # and weights need no rebuild.
 ARG BASE_IMAGE=uav-geoloc-base:jp6-arm64
+# A build has no GPU, so CUDA extensions that you compile during the build
+# need the GPU architectures, given explicitly: the Orin on arm64; on x86,
+# common PC GPUs and the Blackwell GPU server (12.0).
 FROM ${BASE_IMAGE} AS base-amd64
+ENV TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0;12.0"
 FROM ${BASE_IMAGE} AS base-arm64
-# A cross-build has no GPU, so CUDA extensions that you compile during
-# the build need the architecture of the Orin, given explicitly. On x86,
-# PyTorch finds the architecture of your GPU.
 ENV TORCH_CUDA_ARCH_LIST=8.7
 FROM base-${TARGETARCH}
 
@@ -34,8 +37,8 @@ ARG TORCH_WHL_ARM64="https://pypi.jetson-ai-lab.io/jp6/cu126/+f/62a/1beee9f2f147
 ARG TORCHVISION_WHL_ARM64="https://pypi.jetson-ai-lab.io/jp6/cu126/+f/907/c4c1933789645/torchvision-0.23.0-cp310-cp310-linux_aarch64.whl#sha256=907c4c1933789645ebb20dd9181d40f8647978e6bd30086ae7b01febb937d2d1"
 ARG CUSPARSELT_URL_ARM64="https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/linux-aarch64/libcusparse_lt-linux-aarch64-0.7.1.0-archive.tar.xz"
 ARG CUSPARSELT_SHA256_ARM64="d3b0a660fd552e0bd9a4491b15299d968674833483d5f164cfea35e70646136c"
-ARG TORCH_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torch-2.8.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=6bf3c0085af4176137f216c39995dede9beda9af1307fd1dee2305f4f351eb42"
-ARG TORCHVISION_WHL_X86="https://download-r2.pytorch.org/whl/cu126/torchvision-0.23.0%2Bcu126-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=29750c7b2236e1714823b3441a64c498d84366672c9f09a87d72bd2be8867080"
+ARG TORCH_WHL_X86="https://download-r2.pytorch.org/whl/cu128/torch-2.8.0%2Bcu128-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=0c96999d15cf1f13dd7c913e0b21a9a355538e6cfc10861a17158320292f5954"
+ARG TORCHVISION_WHL_X86="https://download-r2.pytorch.org/whl/cu128/torchvision-0.23.0%2Bcu128-cp310-cp310-manylinux_2_28_x86_64.whl#sha256=460bc8d70f63bdb433a7351decc2c1ae1903f7f378e4a7614fc8e8c97a5c36aa"
 ARG NUMPY_VERSION="1.26.4"
 ARG OPENCV_VERSION="4.10.0.84"
 
@@ -51,7 +54,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 #   - arm64: NVIDIA's Jetson wheels (Python 3.10 only). `pip install torch`
 #     from pypi.org is CPU-only on arm64. torch >= 2.6 also needs
 #     cuSPARSELt, which JetPack 6 does not ship.
-#   - amd64: the CUDA 12.6 wheels from download.pytorch.org.
+#   - amd64: the CUDA 12.8 wheels from download.pytorch.org (with sm_120
+#     kernels for the Blackwell GPU server).
 #   pip checks each wheel against the #sha256= in its URL.
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eu; \
