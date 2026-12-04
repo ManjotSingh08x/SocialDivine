@@ -158,17 +158,27 @@ class DSMAC:
         R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
 
         def run(dev, im, vl, tpl, vt):
-            t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)  # noqa: E731
+            t = lambda a: (a.to(dev, torch.float32) if torch.is_tensor(a)  # noqa: E731
+                           else torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev))
             return orient_scores(t(im), t(vl), t(tpl), t(vt))
 
+        gpu_render = self.device.type == "cuda" and kernels.enabled("render")
         S = vfrac = None
         th = tw = S_px = 0
         for attempt in range(2):
             T, Vt = template(q, gsd_c)
             th, tw = T.shape
             S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
-            img, val = self.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-            if not val.any() or not Vt.any() or (self.cancel is not None and self.cancel.is_set()):
+            img = val = None
+            if gpu_render:   # KERNELS["render"]: bit-identical to maps.render (tests/test_kernels_render.py)
+                try:
+                    img, val = self.maps.render_gpu(lat_sc, lon_sc, gsd_c, S_px, S_px, self.device)
+                except torch.OutOfMemoryError:
+                    img = val = None
+                    torch.cuda.empty_cache()
+            if img is None:
+                img, val = self.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+            if not bool(val.any()) or not Vt.any() or (self.cancel is not None and self.cancel.is_set()):
                 return [], {"dsmac_peaks": 0}
             try:
                 S, vfrac = run(self.device, img, val, T, Vt)
