@@ -25,6 +25,9 @@ Supported `--blocks`:
                           (2) syn800 (800 frames, zero-regression & 0-wrong check),
                           (3) Real Pokhran +20 deg compass-storm stress test (seed 42, test400).
   - datum_audit         : Empirical audit of visual PnP cam_agl_m vs alt_raw vs agl_b4_flyable.
+  - kernel_quad         : Speedup-kernels 400-frame held-out test comparison (`T9`, `T9+`, `T12`,
+                          `T12+`, NO Dahisar!) with strict paired regression audit and full
+                          11-stage uncapped latency breakdown + VRAM & kernel load telemetry.
   - final_blind_dahisar : OPT-IN ONLY (requires `--allow-final-blind-dahisar` AND verified
                           `frozen_t12_manifest.json`). Evaluates T12 vs T11 vs T9 on Dahisar
                           (>300 m slice and full 500 frames).
@@ -96,6 +99,20 @@ BANDS_4 = ["0-300 m", "300-1000 m", "1000-2000 m", ">=2000 m"]
 COARSE_SWEEP_ARMS_D1 = ["C0", "C1", "C2_k3", "C2_k5", "C2_k6", "C2_k9", "C2_k15", "C3", "C4"]
 COARSE_SWEEP_ARMS_SYN = ["C0", "C1", "C2_k9", "C3"]
 LADDER_IDS = ["C0", "C1", "C2_best", "C3", "C4", "C5", "C6", "C7"]
+KERNEL_QUAD_ARMS = ["T9", "T9+", "T12", "T12+"]
+KERNEL_QUAD_STAGES_11 = (
+    "prepare",
+    "caevl_encode",
+    "caevl_search_nms",
+    "flatfield",
+    "dsmac_fft",
+    "dsmac_peaks",
+    "rerank",
+    "t_fine_base",
+    "b6_stage2e",
+    "b7_patch_polish",
+    "total",
+)
 
 B6_GRID_MIN_INL = [150, 170, 200]
 B6_GRID_MAX_REPROJ = [1.52, 1.70, 1.90]
@@ -121,9 +138,10 @@ SWEEP_GRID_DESCS = {
 # Environment Setup (Per-Worker GPU Binding & Single-Thread Discipline)
 # ---------------------------------------------------------------------------
 
-def _ensure_parent_paths() -> None:
-    """Insert T12_DIR, PYDEPS, and CODE (with local repo fallback) onto sys.path."""
-    code_path = CODE if os.path.isdir(CODE) else str(T12_DIR.parents[1] / "submission" / "code")
+def _ensure_parent_paths(code_dir: Optional[str] = None) -> None:
+    """Insert T12_DIR, PYDEPS, and active CODE (with local repo fallback) onto sys.path."""
+    active_code = str(code_dir or os.environ.get("T12_CODE", CODE))
+    code_path = active_code if os.path.isdir(active_code) else str(T12_DIR.parents[1] / "submission" / "code")
     for p in (str(T12_DIR), str(PYDEPS), code_path):
         if os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
@@ -135,6 +153,7 @@ def _setup_env(
     map_dir: str = MAP,
     store_dir: str = STORE_CAEVL,
     models_dir: str = MODELS,
+    code_dir: Optional[str] = None,
 ):
     """Bind spawned worker strictly to `gpu_id` and enforce 1-thread BLAS/OMP/CV2/Torch."""
     for ev in (
@@ -160,7 +179,8 @@ def _setup_env(
     except RuntimeError:
         pass
 
-    for p in (str(T12_DIR), str(PYDEPS), str(CODE)):
+    active_code = str(code_dir or os.environ.get("T12_CODE", CODE))
+    for p in (str(T12_DIR), str(PYDEPS), active_code):
         if p not in sys.path:
             sys.path.insert(0, p)
 
@@ -2296,6 +2316,419 @@ def run_block_datum_audit(out_dir: Path, gpus: Sequence[int], workers_per_gpu: i
 
 
 # ---------------------------------------------------------------------------
+# Block 6b: kernel_quad (T9 vs T9+ vs T12 vs T12+ on 400 Held-Out Test Frames)
+# ---------------------------------------------------------------------------
+
+def _lat_stats_5(vals: Sequence[float]) -> Dict[str, Optional[float]]:
+    """Compute mean, median, p90, p95, max latency statistics (seconds)."""
+    arr = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+    if not arr:
+        return {"mean": None, "median": None, "p90": None, "p95": None, "max": None}
+    return {
+        "mean": round(float(np.mean(arr)), 5),
+        "median": round(float(np.median(arr)), 5),
+        "p90": round(float(np.percentile(arr, 90)), 5),
+        "p95": round(float(np.percentile(arr, 95)), 5),
+        "max": round(float(np.max(arr)), 5),
+    }
+
+
+def _worker_kernel_quad_arm(args):
+    wid, gpu_id, items, arm_name, cfg_t12, code_dir = args
+    sd_settings, torch = _setup_env(gpu_id, map_dir=MAP, store_dir=STORE_CAEVL, code_dir=code_dir)
+    from sd import geo as sd_geo, query as sd_query, ttiers
+    from sd.localise import Localiser
+    import t12_blocks as t12
+
+    k_init = t12.set_kernel_mode(bool(cfg_t12.get("use_kernels", False)))
+    loc = Localiser(STORE_CAEVL, MAP, device="cuda")
+    tier_name = str(cfg_t12.get("base_tier", "t11"))
+
+    rows: List[Dict[str, Any]] = []
+    t_start = time.perf_counter()
+
+    for fi, item in enumerate(items):
+        lat_sc, lon_sc = float(item["lat_sc"]), float(item["lon_sc"])
+        lat_gt, lon_gt = float(item["lat_gt"]), float(item["lon_gt"])
+        dem, _, _ = loc._t_dem_for(lat_sc, lon_sc)
+        env = {"matcher": loc.matcher2, "maps": loc.maps, "dem": dem, "evaluate": loc.evaluate_matches}
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+
+        t_frame0 = time.perf_counter()
+
+        # Stage 1: prepare (image read, undistort, north-up, optional B4 flyable-DEM AGL)
+        t_prep0 = time.perf_counter()
+        meta_eff, q_eff, to_eff, b4_info = _prepare_frame_for_cfg(sd_query, t12, item, dem, cfg_t12)
+        t_prepare = time.perf_counter() - t_prep0
+
+        # Stages 2-7: coarse (caevl_encode, caevl_search_nms, flatfield, dsmac_fft, dsmac_peaks, rerank)
+        g, cands, cinfo = t12.run_coarse_t12(loc, q_eff, meta_eff, cfg_t12, pool=128, top_k=28)
+        tile_m = float(sd_settings.TILE_PX * g)
+        ce, cn = q_eff["centre_offset_m"]
+        fp_gt_lat, fp_gt_lon = sd_geo.local_to_latlon(ce, cn, lat_gt, lon_gt)
+        hrank = _hit_rank(cands, float(fp_gt_lat), float(fp_gt_lon), 0.5 * tile_m * math.sqrt(2.0))
+
+        # Stages 8-10: fine (t_fine_base, b6_stage2e, b7_patch_polish)
+        base_tcfg = ttiers.tier_cfg(dict(sd_settings.T_TIERS[tier_name]))
+        base_tcfg.ops_budget_enabled = False
+        base_tcfg.takeoff_dem_m = to_eff
+        cands_ll = [(float(c[0]), float(c[1])) for c in cands[:28]]
+        out = t12.run_fine_t12(env, q_eff, meta_eff, g, lat_sc, lon_sc, cands_ll, base_tcfg, cfg_t12, coarse_info=cinfo)
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            peak_vram_mb = round(float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0), 1)
+        else:
+            peak_vram_mb = 0.0
+
+        t_total = time.perf_counter() - t_frame0
+
+        answered = bool(out.get("answered")) and math.isfinite(float(out.get("est_lat", float("nan"))))
+        if answered:
+            err_m = _geodesic_m(float(out["est_lat"]), float(out["est_lon"]), lat_gt, lon_gt)
+            _, es, pts, is_wrong = _score_err(err_m, float(item["alt_m"]), float(item["fx"]))
+        else:
+            err_m, es, pts, is_wrong = None, None, 0, False
+
+        dsmac_s = float(cinfo.get("dsmac_s", 0.0))
+        dsmac_peaks_s = float(cinfo.get("dsmac_peaks_s", 0.0))
+        dsmac_fft_s = max(0.0, dsmac_s - dsmac_peaks_s)
+        kinfo = cinfo.get("kernels") or k_init
+
+        rows.append({
+            "arm": arm_name,
+            "base_tier": tier_name,
+            "use_kernels": bool(cfg_t12.get("use_kernels", False)),
+            "seed": item["seed"],
+            "split": item["split"],
+            "filename": item["filename"],
+            "alt_m": round(float(item["alt_m"]), 2),
+            "band4": item["band4"],
+            "hit_rank": hrank,
+            "answered": answered,
+            "stage": str(out.get("stage", "rejected")),
+            "cand_idx": int(out.get("cand_idx", -1)),
+            "est_lat": float(out["est_lat"]) if answered else None,
+            "est_lon": float(out["est_lon"]) if answered else None,
+            "err_m": round(err_m, 4) if err_m is not None else None,
+            "err_sig": round(es, 4) if es is not None else None,
+            "pts": int(pts),
+            "severe_wrong": bool(is_wrong),
+            "b4_active": bool(b4_info.get("b4_active", False)),
+            "peak_vram_mb": peak_vram_mb,
+            "kernels": kinfo,
+            "stage_s": {
+                "prepare": round(t_prepare, 5),
+                "caevl_encode": round(float(cinfo.get("caevl_encode_s", 0.0)), 5),
+                "caevl_search_nms": round(float(cinfo.get("caevl_search_nms_s", 0.0)), 5),
+                "flatfield": round(float(cinfo.get("ff_s", 0.0)), 5),
+                "dsmac_fft": round(dsmac_fft_s, 5),
+                "dsmac_peaks": round(dsmac_peaks_s, 5),
+                "rerank": round(float(cinfo.get("rerank_s", 0.0)), 5),
+                "t_fine_base": round(float(out.get("t11_fine_s", 0.0)), 5),
+                "b6_stage2e": round(float(out.get("b6_s", 0.0)), 5),
+                "b7_patch_polish": round(float(out.get("b7_s", 0.0)), 5),
+                "total": round(t_total, 5),
+            },
+        })
+        if (fi + 1) % 25 == 0 or (fi + 1) == len(items):
+            print(
+                f"[kernel_quad:{arm_name} w{wid} gpu{gpu_id}] {fi + 1}/{len(items)} "
+                f"({time.perf_counter() - t_start:.1f}s)",
+                flush=True,
+            )
+    return rows
+
+
+def _summarize_kernel_quad_slice(rows: Sequence[Dict[str, Any]], label: str) -> Dict[str, Any]:
+    n = len(rows)
+    if n == 0:
+        return {"label": label, "n": 0}
+    ans = [r for r in rows if r.get("answered")]
+    errs = [float(r["err_m"]) for r in ans if r.get("err_m") is not None and math.isfinite(float(r["err_m"]))]
+    pts_sum = sum(int(r.get("pts", 0)) for r in rows)
+    ranks = [r.get("hit_rank") for r in rows]
+
+    latency_11 = {
+        st: _lat_stats_5([float((r.get("stage_s") or {}).get(st, 0.0)) for r in rows])
+        for st in KERNEL_QUAD_STAGES_11
+    }
+    vrams = [float(r["peak_vram_mb"]) for r in rows if r.get("peak_vram_mb") is not None]
+    k_first = next((r.get("kernels") for r in rows if isinstance(r.get("kernels"), dict)), {})
+    ret_used_n = sum(1 for r in rows if bool((r.get("kernels") or {}).get("retrieval_used", False)))
+
+    return {
+        "label": label,
+        "n": n,
+        "answered": len(ans),
+        "avail_pct": round(100.0 * len(ans) / n, 2),
+        "points": int(pts_sum),
+        "points_max": int(10 * n),
+        "avg_pts": round(float(pts_sum) / n, 4),
+        "n_10pt": sum(1 for r in ans if int(r.get("pts", 0)) == 10),
+        "le50": sum(1 for e in errs if e <= 50.0),
+        "le100": sum(1 for e in errs if e <= 100.0),
+        "le250": sum(1 for e in errs if e <= 250.0),
+        "gt250": sum(1 for e in errs if e > 250.0),
+        "severe_wrong": sum(1 for r in ans if bool(r.get("severe_wrong", False))),
+        "med_err_m": round(float(np.median(errs)), 3) if errs else None,
+        "p90_err_m": round(float(np.percentile(errs, 90)), 3) if errs else None,
+        "R@1": round(100.0 * sum(1 for rk in ranks if rk is not None and 0 < int(rk) <= 1) / n, 2),
+        "R@16": round(100.0 * sum(1 for rk in ranks if rk is not None and 0 < int(rk) <= 16) / n, 2),
+        "R@24": round(100.0 * sum(1 for rk in ranks if rk is not None and 0 < int(rk) <= 24) / n, 2),
+        "R@28": round(100.0 * sum(1 for rk in ranks if rk is not None and 0 < int(rk) <= 28) / n, 2),
+        "latency_11_stages_s": latency_11,
+        "peak_vram_mb": {
+            "mean": round(float(np.mean(vrams)), 1) if vrams else None,
+            "p95": round(float(np.percentile(vrams, 95)), 1) if vrams else None,
+            "max": round(float(np.max(vrams)), 1) if vrams else None,
+        },
+        "kernels_loaded": {
+            "requested": bool(k_first.get("requested", False)),
+            "loaded": bool(k_first.get("loaded", False)),
+            "arch": k_first.get("arch"),
+            "retrieval_active": bool(k_first.get("retrieval_active", False)),
+            "dsmac_peaks_active": bool(k_first.get("dsmac_peaks_active", False)),
+            "retrieval_used_frames": int(ret_used_n),
+            "error": k_first.get("error"),
+        },
+        "stages": dict(Counter(str(r.get("stage", "rejected")) for r in rows)),
+    }
+
+
+def _summarize_kernel_quad_arm(rows: Sequence[Dict[str, Any]], arm_name: str) -> Dict[str, Any]:
+    out = _summarize_kernel_quad_slice(rows, f"kernel_quad:{arm_name}")
+    out["by_band4"] = {
+        b: _summarize_kernel_quad_slice([r for r in rows if r.get("band4") == b], f"kernel_quad:{arm_name}:{b}")
+        for b in BANDS_4
+    }
+    return out
+
+
+def _paired_regression_audit(
+    base_rows: Sequence[Dict[str, Any]],
+    plus_rows: Sequence[Dict[str, Any]],
+    base_name: str,
+    plus_name: str,
+) -> Dict[str, Any]:
+    """Strict per-frame paired regression & speedup audit between `plus` and `base` arms."""
+    m_base = {r["filename"]: r for r in base_rows}
+    m_plus = {r["filename"]: r for r in plus_rows}
+    common = sorted(set(m_base.keys()) & set(m_plus.keys()))
+
+    ans_match = 0
+    both_ans = 0
+    only_base = 0
+    only_plus = 0
+    stage_match = 0
+    coord_diffs: List[float] = []
+    pts_base = 0
+    pts_plus = 0
+    wr_base = 0
+    wr_plus = 0
+
+    for fn in common:
+        rb, rp = m_base[fn], m_plus[fn]
+        pts_base += int(rb.get("pts", 0))
+        pts_plus += int(rp.get("pts", 0))
+        wr_base += 1 if (rb.get("answered") and rb.get("severe_wrong")) else 0
+        wr_plus += 1 if (rp.get("answered") and rp.get("severe_wrong")) else 0
+        ab, ap = bool(rb.get("answered")), bool(rp.get("answered"))
+        if ab == ap:
+            ans_match += 1
+        if ab and ap:
+            both_ans += 1
+            if str(rb.get("stage")) == str(rp.get("stage")):
+                stage_match += 1
+            d_m = _geodesic_m(float(rb["est_lat"]), float(rb["est_lon"]), float(rp["est_lat"]), float(rp["est_lon"]))
+            coord_diffs.append(d_m)
+        elif ab and not ap:
+            only_base += 1
+        elif ap and not ab:
+            only_plus += 1
+
+    def _sp(stage_key: str, stat_fn) -> Optional[float]:
+        vb = [float((m_base[fn].get("stage_s") or {}).get(stage_key, 0.0)) for fn in common]
+        vp = [float((m_plus[fn].get("stage_s") or {}).get(stage_key, 0.0)) for fn in common]
+        if not vb or not vp:
+            return None
+        sb, sp = float(stat_fn(vb)), float(stat_fn(vp))
+        return round(sb / max(sp, 1e-6), 3) if sb > 0.0 else 1.0
+
+    max_cd = round(float(max(coord_diffs)), 5) if coord_diffs else 0.0
+    med_cd = round(float(np.median(coord_diffs)), 5) if coord_diffs else 0.0
+    p95_cd = round(float(np.percentile(coord_diffs, 95)), 5) if coord_diffs else 0.0
+    delta_pts = int(pts_plus - pts_base)
+    delta_wrong = int(wr_plus - wr_base)
+
+    # Zero point drop, zero extra severe wrong, and coordinate parity (<= 1.0 m max diff)
+    reg_pass = bool(
+        len(common) > 0
+        and delta_pts >= 0
+        and delta_wrong <= 0
+        and ans_match == len(common)
+        and max_cd <= 1.0
+    )
+    strict_exact = bool(len(common) > 0 and ans_match == len(common) and max_cd <= 0.05)
+
+    return {
+        "pair": f"{plus_name}_vs_{base_name}",
+        "n_paired": len(common),
+        "delta_pts": delta_pts,
+        "delta_wrong": delta_wrong,
+        "answer_match_count": int(ans_match),
+        "answer_match_str": f"{ans_match}/{len(common)}",
+        "both_answered_count": int(both_ans),
+        "only_base_answered": int(only_base),
+        "only_plus_answered": int(only_plus),
+        "stage_match_count": int(stage_match),
+        "max_coord_diff_m": max_cd,
+        "median_coord_diff_m": med_cd,
+        "p95_coord_diff_m": p95_cd,
+        "speedup_total_mean_x": _sp("total", np.mean),
+        "speedup_total_median_x": _sp("total", np.median),
+        "speedup_total_p95_x": _sp("total", lambda a: np.percentile(a, 95)),
+        "speedup_caevl_search_nms_x": _sp("caevl_search_nms", np.mean),
+        "speedup_dsmac_peaks_x": _sp("dsmac_peaks", np.mean),
+        "regression_pass": reg_pass,
+        "strict_exact_parity": strict_exact,
+    }
+
+
+def run_block_kernel_quad(
+    out_dir: Path,
+    gpus: Sequence[int],
+    workers_per_gpu: int,
+    *,
+    seed: int = 42,
+    code_dir: Optional[str] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate T9, T9+, T12, T12+ on 400 Pokhran held-out test frames (NO Dahisar!)."""
+    active_code = str(code_dir or os.environ.get("T12_CODE", CODE))
+    print(
+        f"=== BLOCK 7: kernel_quad (T9 vs T9+ vs T12 vs T12+ on test400 seed={seed}, code_dir={active_code}) ===",
+        flush=True,
+    )
+    _ensure_parent_paths(active_code)
+    import t12_blocks as t12
+
+    sub_dir = out_dir / "kernel_quad"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    items = _load_d1_items([int(seed)], split_filter="test400")
+
+    # Use frozen_t12_manifest.json hyperparameters when present, else C7 defaults
+    mpath = out_dir / "frozen_t12_manifest.json"
+    if mpath.is_file():
+        manifest = _load_and_verify_manifest(out_dir)
+        sel = dict(manifest["selected_config"])
+        t12_src = "frozen_t12_manifest"
+        manifest_sha = manifest["sha256"]
+        cfg_t12 = dict(sel, id="T12", base_tier="t11", use_kernels=False, opt_rc_qfeat_cache=False, opt_share_b7_render=False)
+        cfg_t12p = dict(sel, id="T12+", base_tier="t11", use_kernels=True, opt_rc_qfeat_cache=True, opt_share_b7_render=True)
+    else:
+        t12_src = "c7_defaults"
+        manifest_sha = None
+        cfg_t12 = t12.make_config("T12")
+        cfg_t12p = t12.make_config("T12+")
+
+    arm_cfgs = {
+        "T9": t12.make_config("T9"),
+        "T9+": t12.make_config("T9+"),
+        "T12": cfg_t12,
+        "T12+": cfg_t12p,
+    }
+
+    rows_by_arm: Dict[str, List[Dict[str, Any]]] = {}
+    arms_summary: Dict[str, Any] = {}
+    for arm_name in KERNEL_QUAD_ARMS:
+        safe_arm = arm_name.replace("+", "plus")
+        ckpt = sub_dir / f"kernel_quad_seed{seed}_{safe_arm}.jsonl"
+        if ckpt.is_file() and not force:
+            rows = _read_jsonl(ckpt)
+            print(f"[kernel_quad] Resumed {ckpt.name} ({len(rows)} rows)", flush=True)
+        else:
+            rows = _dispatch_list(
+                _worker_kernel_quad_arm,
+                items,
+                (arm_name, arm_cfgs[arm_name], active_code),
+                gpus,
+                workers_per_gpu,
+            )
+            _write_jsonl_atomic(ckpt, rows)
+        rows_by_arm[arm_name] = rows
+        s = _summarize_kernel_quad_arm(rows, arm_name)
+        arms_summary[arm_name] = s
+        lt = s["latency_11_stages_s"]
+        kl = s["kernels_loaded"]
+        print(
+            f"  [{arm_name:4s}] pts={s['points']:4d}/{s['points_max']} (avg {s['avg_pts']:.3f}) "
+            f"avail={s['avail_pct']:5.2f}% wrong={s['severe_wrong']} med={s['med_err_m']}m | "
+            f"tot={lt['total']['mean']:.3f}s (p95 {lt['total']['p95']:.3f}s) "
+            f"nms={lt['caevl_search_nms']['mean']:.4f}s pk={lt['dsmac_peaks']['mean']:.4f}s | "
+            f"kernels_loaded={kl['loaded']} ({kl['arch']}) vram_max={s['peak_vram_mb']['max']}MB",
+            flush=True,
+        )
+
+    audit_t9 = _paired_regression_audit(rows_by_arm["T9"], rows_by_arm["T9+"], "T9", "T9+")
+    audit_t12 = _paired_regression_audit(rows_by_arm["T12"], rows_by_arm["T12+"], "T12", "T12+")
+
+    for tag, aud in (("T9+ vs T9", audit_t9), ("T12+ vs T12", audit_t12)):
+        print(
+            f"  [AUDIT {tag:11s}] pass={aud['regression_pass']} | dPts={aud['delta_pts']:+d} "
+            f"dWrong={aud['delta_wrong']:+d} ans_match={aud['answer_match_str']} "
+            f"max_diff={aud['max_coord_diff_m']:.4f}m med_diff={aud['median_coord_diff_m']:.4f}m | "
+            f"speedup tot={aud['speedup_total_mean_x']}x nms={aud['speedup_caevl_search_nms_x']}x "
+            f"pk={aud['speedup_dsmac_peaks_x']}x",
+            flush=True,
+        )
+
+    def _pair_delta(a_name: str, b_name: str) -> Dict[str, Any]:
+        sa, sb = arms_summary[a_name], arms_summary[b_name]
+        ta = sa["latency_11_stages_s"]["total"]["mean"] or 0.0
+        tb = sb["latency_11_stages_s"]["total"]["mean"] or 0.0
+        return {
+            "delta_pts": int(sb["points"] - sa["points"]),
+            "delta_avail_pct": round(float(sb["avail_pct"] - sa["avail_pct"]), 2),
+            "delta_wrong": int(sb["severe_wrong"] - sa["severe_wrong"]),
+            "delta_med_err_m": (
+                round(float(sb["med_err_m"] - sa["med_err_m"]), 3)
+                if (sa["med_err_m"] is not None and sb["med_err_m"] is not None)
+                else None
+            ),
+            "speedup_total_mean_x": round(ta / max(tb, 1e-6), 3) if ta > 0.0 else None,
+        }
+
+    result = {
+        "dataset": "d1_pokhran_test400",
+        "seed": int(seed),
+        "n_frames": len(items),
+        "code_dir": active_code,
+        "t12_config_source": t12_src,
+        "manifest_sha256": manifest_sha,
+        "arms_order": KERNEL_QUAD_ARMS,
+        "stages_11": list(KERNEL_QUAD_STAGES_11),
+        "configs": arm_cfgs,
+        "arms": arms_summary,
+        "regression_audit": {
+            "T9+_vs_T9": audit_t9,
+            "T12+_vs_T12": audit_t12,
+        },
+        "comparisons": {
+            "T12_vs_T9": _pair_delta("T9", "T12"),
+            "T12+_vs_T9": _pair_delta("T9", "T12+"),
+            "T12+_vs_T9+": _pair_delta("T9+", "T12+"),
+        },
+    }
+    _write_json_atomic(sub_dir / "kernel_quad_400.json", result)
+    _write_json_atomic(out_dir / "kernel_quad_400.json", result)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Block 6: final_blind_dahisar (OPT-IN ONLY + Requires Frozen T12 Manifest!)
 # ---------------------------------------------------------------------------
 
@@ -2417,9 +2850,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="coarse_sweep,tune_b6_b7,opt_bench,heldout_test,datum_audit",
         help=(
             "Comma-separated ablation blocks to execute: "
-            "coarse_sweep, tune_b6_b7, opt_bench, heldout_test, datum_audit, final_blind_dahisar"
+            "coarse_sweep, tune_b6_b7, opt_bench, heldout_test, datum_audit, kernel_quad, final_blind_dahisar"
         ),
     )
+    ap.add_argument("--code-dir", default=CODE, help="Code directory containing sd/ (e.g. /tmp/sd_eval_vineet/code_6146a18).")
+    ap.add_argument("--kernel-quad-seed", type=int, default=42, help="Seed for 400-frame test400 kernel_quad benchmark (default: 42).")
     ap.add_argument("--gpus", default="0,1,2,3", help="Comma-separated GPU IDs (default: 0,1,2,3).")
     ap.add_argument("--workers-per-gpu", type=int, default=2, help="Parallel worker processes per GPU (default: 2).")
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR, help="Checkpoint & summary output directory.")
@@ -2439,9 +2874,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    global CODE
     args = parse_args(argv)
+    CODE = str(args.code_dir)
+    os.environ["T12_CODE"] = CODE
+
     blocks = [b.strip() for b in args.blocks.split(",") if b.strip()]
-    valid_blocks = {"coarse_sweep", "tune_b6_b7", "opt_bench", "heldout_test", "datum_audit", "final_blind_dahisar"}
+    valid_blocks = {
+        "coarse_sweep", "tune_b6_b7", "opt_bench", "heldout_test",
+        "datum_audit", "kernel_quad", "final_blind_dahisar",
+    }
     unknown = [b for b in blocks if b not in valid_blocks]
     if unknown:
         raise ValueError(f"Unknown --blocks value(s): {unknown}. Allowed: {sorted(valid_blocks)}")
@@ -2469,6 +2911,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         run_block_heldout_test(args.out_dir, gpus, args.workers_per_gpu, force=args.force)
     if "datum_audit" in blocks:
         run_block_datum_audit(args.out_dir, gpus, args.workers_per_gpu, force=args.force)
+    if "kernel_quad" in blocks:
+        run_block_kernel_quad(
+            args.out_dir,
+            gpus,
+            args.workers_per_gpu,
+            seed=int(args.kernel_quad_seed),
+            code_dir=CODE,
+            force=args.force,
+        )
     if "final_blind_dahisar" in blocks:
         run_block_final_blind_dahisar(
             args.out_dir,
