@@ -60,43 +60,74 @@ def _latlon_to_local(lat: float, lon: float, lat0: float, lon0: float) -> Tuple[
 
 
 class DemSampler:
-    """Fast in-memory bilinear GeoTIFF DEM sampler (EPSG:4326, e.g. Copernicus GLO-30)."""
+    """Fast in-memory bilinear GeoTIFF DEM sampler supporting EPSG:4326 and projected CRSs (e.g. UTM)."""
 
     def __init__(self, tif_path: str | Path, bbox: Optional[Tuple[float, float, float, float]] = None):
         import rasterio
+        from rasterio.warp import transform_bounds
         from rasterio.windows import from_bounds
 
         self.path = Path(tif_path)
         with rasterio.open(self.path) as ds:
+            self.crs = ds.crs
+            self._is_wgs84 = (
+                self.crs is None
+                or (self.crs.is_geographic and self.crs.to_epsg() == 4326)
+            )
             if bbox is not None:
                 lon_min, lat_min, lon_max, lat_max = bbox
-                win = from_bounds(lon_min, lat_min, lon_max, lat_max, ds.transform)
+                if not self._is_wgs84:
+                    bx0, by0, bx1, by1 = transform_bounds("EPSG:4326", self.crs, lon_min, lat_min, lon_max, lat_max, densify_pts=11)
+                    win = from_bounds(bx0, by0, bx1, by1, ds.transform)
+                else:
+                    win = from_bounds(lon_min, lat_min, lon_max, lat_max, ds.transform)
                 self.arr = ds.read(1, window=win).astype(np.float64)
                 self.transform = ds.window_transform(win)
+                wb = rasterio.windows.bounds(win, ds.transform)
+                self.bounds = (
+                    tuple(float(v) for v in transform_bounds(self.crs, "EPSG:4326", *wb, densify_pts=11))
+                    if not self._is_wgs84
+                    else tuple(float(v) for v in wb)
+                )
             else:
                 self.arr = ds.read(1).astype(np.float64)
                 self.transform = ds.transform
+                self.bounds = (
+                    tuple(float(v) for v in transform_bounds(self.crs, "EPSG:4326", *ds.bounds, densify_pts=11))
+                    if not self._is_wgs84
+                    else tuple(float(v) for v in ds.bounds)
+                )
             self.nodata = ds.nodata
         self.inv_transform = ~self.transform
         self.h, self.w = self.arr.shape
+        bad = ~np.isfinite(self.arr)
         if self.nodata is not None and np.isfinite(self.nodata):
-            bad = self.arr == float(self.nodata)
-            if bad.any():
-                self.arr[bad] = float(np.nanmedian(self.arr[~bad]))
+            bad |= self.arr == float(self.nodata)
+        if bad.any():
+            fill = float(np.nanmedian(self.arr[~bad])) if (~bad).any() else 0.0
+            self.arr[bad] = fill
 
     def sample(self, lats: np.ndarray | float, lons: np.ndarray | float) -> np.ndarray:
-        """Bilinearly interpolate elevation (meters ASL) at (lats, lons)."""
+        """Bilinearly interpolate elevation (meters ASL) at WGS84 (lats, lons)."""
         lat_a = np.asarray(lats, dtype=np.float64)
         lon_a = np.asarray(lons, dtype=np.float64)
         scalar = lat_a.ndim == 0 and lon_a.ndim == 0
         lat_f = np.atleast_1d(lat_a)
         lon_f = np.atleast_1d(lon_a)
 
+        if self._is_wgs84:
+            xs, ys = lon_f, lat_f
+        else:
+            from . import geo
+            xs, ys = geo.latlon_to_crs(lat_f, lon_f, self.crs)
+            xs = np.atleast_1d(np.asarray(xs, dtype=np.float64))
+            ys = np.atleast_1d(np.asarray(ys, dtype=np.float64))
+
         # rasterio affine maps pixel corners: pixel center is (col + 0.5, row + 0.5)
         # so continuous 0-indexed array coordinates are (col - 0.5, row - 0.5).
         a, b, c, d, e, f = self.inv_transform[:6]
-        col = a * lon_f + b * lat_f + c - 0.5
-        row = d * lon_f + e * lat_f + f - 0.5
+        col = a * xs + b * ys + c - 0.5
+        row = d * xs + e * ys + f - 0.5
 
         col = np.clip(col, 0.0, self.w - 1.000001)
         row = np.clip(row, 0.0, self.h - 1.000001)
@@ -204,6 +235,8 @@ class PnPResult:
     n_pnp_inliers: int
     shift_vs_homog_m: float
     rot_diff_deg: float
+    tilt_diff_deg: float = 0.0
+    yaw_diff_deg: float = 0.0
 
 
 def _reproj_errors(obj_pts: np.ndarray, img_pts: np.ndarray, K: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> np.ndarray:

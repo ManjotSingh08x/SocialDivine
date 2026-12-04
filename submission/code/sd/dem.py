@@ -1,4 +1,4 @@
-"""Multi-tile DEM loader & sampler for T8/T9/T10 and T6 PnP (map_processing index['dem'] + legacy PNP_DEM fallback).
+"""Multi-tile DEM loader & sampler for default T11 (and T8/T9/T10 & legacy T6 PnP; index['dem'] + PNP_DEM fallback).
 
 Reads `index.get("dem", [])` written by map_processing/build_map.py (1-4 Copernicus GLO-30 / SRTM tiles covering
 an arbitrary released region) without modifying vendored sd/pnp_pose.py. Falls back cleanly to settings.PNP_DEM

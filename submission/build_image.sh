@@ -18,20 +18,28 @@ docker run --rm "${gpu[@]}" --network none --entrypoint python3 "$tag" /opt/star
 # the solution's own imports, against the mounted code (as the harness mounts it)
 docker run --rm "${gpu[@]}" --network none --read-only --tmpfs /tmp:size=8g,exec -e HOME=/tmp --shm-size=2g \
   -v "$here/code:/data/code:ro" -v "$here/models:/data/models:ro" --entrypoint python3 "$tag" -c "
-import sys; sys.path.insert(0, '/data/code')
-import rasterio, pyproj, transformers, kornia, einops, yacs, loguru, torch
-from sd import settings
-from sd.models import MinimaMatcher, XoFTRMatcher, make_encoder
+import os, sys; sys.path.insert(0, '/data/code')
+import rasterio, pyproj, transformers, kornia, einops, yacs, loguru, scipy, torch
+from sd import settings, ttiers, render_compare_pnp
+from sd.models import make_encoder
+from sd.disklg import DiskLG
 from sd.rerank import make_reranker
 from sd.dsmac import make_dsmac
 e = make_encoder()
-m = XoFTRMatcher() if settings.MATCHER in ('xoftr', 'minima_xoftr') else MinimaMatcher(settings.MATCHER, e.device)
-m2 = MinimaMatcher(settings.MATCHER2, e.device) if settings.MATCHER2 else None
+if settings.FINE_SCHEDULE in settings.T_TIERS:
+    ckpt = os.path.join(settings.MODELS_DIR, 'disklg', settings.T_TIER_CKPT[settings.FINE_SCHEDULE])
+    m = DiskLG(settings.DISK_LG_WEIGHTS, ckpt, device=str(e.device), max_kp=settings.DISK_LG_MAX_KP,
+               impl=settings.DISK_LG_IMPL, fp16=settings.DISK_LG_FP16, load_adaptive=False)
+    fine_desc = f'{settings.FINE_SCHEDULE} ({os.path.basename(ckpt)})'
+else:
+    from sd.models import MinimaMatcher, XoFTRMatcher
+    m = XoFTRMatcher() if settings.MATCHER in ('xoftr', 'minima_xoftr') else MinimaMatcher(settings.MATCHER, e.device)
+    fine_desc = f'{settings.FINE_SCHEDULE} ({settings.MATCHER} + {settings.MATCHER2 or \"-\"})'
 make_reranker(None)
 make_dsmac(None)
-print('solution imports + model load OK on', e.device, '| encoder', settings.RETRIEVAL_ENCODER, '| matcher',
-      settings.MATCHER, '+', settings.MATCHER2 or '-', '| rerank', settings.RERANK, '| dsmac il', settings.DSMAC_INTERLEAVE,
-      '| rasterio', rasterio.__version__, '| transformers', transformers.__version__)"
+print('solution imports + model load OK on', e.device, '| encoder', settings.RETRIEVAL_ENCODER, '| fine',
+      fine_desc, '| rerank', settings.RERANK, '| dsmac il', settings.DSMAC_INTERLEAVE,
+      '| rasterio', rasterio.__version__, '| scipy', scipy.__version__)"
 echo "--- labels / history (check for names before freezing) ---"
 docker image inspect --format '{{json .Config.Labels}}' "$tag"
 docker history --no-trunc --format '{{.CreatedBy}}' "$tag" | grep -iE 'iit|institute' && { echo "NAME FOUND IN HISTORY" >&2; exit 1; } || true

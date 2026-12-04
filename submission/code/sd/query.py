@@ -61,7 +61,13 @@ def north_up(norm, valid, K, R, agl_m, gsd=None, max_px=settings.QUERY_MAX_PX):
     rays /= np.linalg.norm(rays, axis=-1, keepdims=True)
     rays = (rays @ R.T).astype(np.float32)  # float32 as in the team's preprocessor (same extents, same grid)
     down = rays[..., 2]
-    g = valid & (down > 1e-3)
+    # Clip extreme near-horizon rays (> ~81.4 deg off-nadir) so wide-FOV / oblique views do not
+    # blow up the north-up ground bounding box to tens of km and squash usable ground into a smear.
+    g = valid & (down > 0.15)
+    if g.sum() < 100:
+        g = valid & (down > 0.05)
+    if g.sum() < 100:
+        g = valid & (down > 1e-3)
     if g.sum() < 100:
         raise ValueError("camera does not see the ground")
     n_off = rays[..., 0][g] * agl_m / down[g]
