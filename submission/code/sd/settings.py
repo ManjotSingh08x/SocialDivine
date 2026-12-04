@@ -437,8 +437,15 @@ DIAG_WATCH_AGAIN_S = 5.0             # ... and a second one this much later if s
 DIAG_WATCH_FRAME_S = 8.0             # no stage of the frame ended for this long: snapshot
 DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvMap ...) timed into info["diag"]["stderr"]
 
+# ---- custom kernels (sd/kernels: prebuilt torch extension, lib/_sdk_sm<arch>.so) ----------------------------
+# Each entry switches one call site from the Python reference to its kernel. A kernel is turned on only after its
+# equivalence test on real dumped inputs (tests/test_kernels_*.py) and the candidate-list check
+# (scripts/kernels/equiv_candidates.py) pass on the Orin. If the library is missing or does not match this torch,
+# sd.kernels.load() returns None and every call site keeps the Python path. Override: {"KERNELS.<name>": true}.
+KERNELS = {}
+
 # ---- reproducibility and ablations ----------------------------------------
-SEED = 0                             # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
+SEED = 0                            # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
 FINE_MATCHING = True                 # False: answer with the top retrieval tile (ablation)
 REJECT = True                        # False: answer 'match' with the best candidate whatever its checks (ablation)
 
