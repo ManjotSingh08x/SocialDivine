@@ -14,9 +14,10 @@ import time
 import cv2
 import numpy as np
 
-from . import centring, diag, geo, settings
+from . import centring, diag, geo, kernels, settings
 from .dem import FlatDem, dem_bounds, dem_contains, load_dem_from_index
 from .dsmac import interleave, make_dsmac
+from .kernels import retrieval as kret
 from .mapsrc import MapSet, load_index
 from .models import MinimaMatcher, XoFTRMatcher, make_encoder, pick_device, seed_all, warmup
 from .rerank import make_reranker
@@ -361,10 +362,14 @@ class Localiser:
         qt = self.query_descriptor(q["preview"], q["preview_valid"])
         self._mark("encode", t_enc)
         t_srch = time.time()
-        scores = toks[near].astype(np.float32) @ qt
         k = k or settings.TOP_K
         pool = max(k, settings.RERANK_N) if self.reranker is not None else k
-        picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
+        if kernels.enabled("retrieval") and kret.usable(toks):   # bit-identical (tests/test_kernels_retrieval.py)
+            scores = kret.tile_scores(toks, near, qt)
+            picked = near[kret.nms_topk(scores, e[near], n[near], tile_m, pool)]
+        else:
+            scores = toks[near].astype(np.float32) @ qt
+            picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
         self._mark("search", t_srch)
