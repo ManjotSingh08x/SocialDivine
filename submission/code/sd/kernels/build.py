@@ -46,8 +46,11 @@ def main():
     t = time.time()
     ext = CUDAExtension(
         name="_sdk", sources=sources,
-        extra_compile_args={"cxx": ["-O3", "-std=c++17"],
-                            "nvcc": ["-O3", "-std=c++17", "-lineinfo", "--expt-relaxed-constexpr"]})
+        # -ffp-contract=off: no fused multiply-add in host code (the CPU kernels reproduce numpy roundings);
+        # -fopenmp: at::parallel_for's OpenMP backend is inline and runs serially without it
+        extra_compile_args={"cxx": ["-O3", "-std=c++17", "-ffp-contract=off", "-fopenmp"],
+                            "nvcc": ["-O3", "-std=c++17", "-lineinfo", "--expt-relaxed-constexpr"]},
+        extra_link_args=["-fopenmp"])
     argv = sys.argv
     sys.argv = [argv[0], "build_ext", "--build-lib", build, "--build-temp", os.path.join(build, "tmp")]
     try:

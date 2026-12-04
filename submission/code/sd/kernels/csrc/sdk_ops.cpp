@@ -8,4 +8,7 @@ TORCH_LIBRARY(sdk, m) {
   m.def("dsmac_peaks(Tensor S, Tensor ok, float nms_px, int k) -> Tensor");
   // its separable (2r+1)^2 max filter of where(ok, S, -1e9) alone (r = max(1, int(nms_px))), for the tests
   m.def("dsmac_window_max(Tensor S, Tensor ok, float nms_px) -> Tensor");
+  // CAEVL retrieval (CPU): out = toks[idx].astype(float32), bit-identical; greedy NMS of localise.nms_topk
+  m.def("gather_f16_f32(Tensor toks, Tensor idx, Tensor(a!) out) -> ()");
+  m.def("greedy_nms(Tensor order, Tensor e, Tensor n, float r2, int k) -> Tensor");
 }
