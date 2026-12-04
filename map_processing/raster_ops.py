@@ -270,15 +270,47 @@ def is_dem_raster(path, ds):
 _SCENE_DATE_RE = re.compile(r"(?:^|[_\-/])(20\d{6})(?:[_\-/.]|$)")
 
 
-def _scene_sort_key(rel_path):
-    """Order newer satellite scenes first when a YYYYMMDD date is present; alphabetical otherwise."""
+def _load_scenes_index_dates(raw_dir):
+    """Optional folder -> YYYYMMDD int from raw_dir/scenes_index.csv (e.g. Cartosat '16-Mar-2024')."""
+    import csv
+    from datetime import datetime
+    p = os.path.join(raw_dir, "scenes_index.csv")
+    if not os.path.isfile(p):
+        return {}
+    out = {}
+    try:
+        with open(p, newline="") as f:
+            for row in csv.DictReader(f):
+                folder = (row.get("folder") or "").strip()
+                dt_s = (row.get("date_of_pass") or row.get("date") or "").strip()
+                if not folder or not dt_s:
+                    continue
+                for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%Y%m%d", "%d/%m/%Y"):
+                    try:
+                        out[folder] = int(datetime.strptime(dt_s, fmt).strftime("%Y%m%d"))
+                        break
+                    except ValueError:
+                        pass
+    except Exception:
+        return {}
+    return out
+
+
+def _scene_sort_key(rel_path, folder_dates=None):
+    """Order newer satellite scenes first (from YYYYMMDD in path or scenes_index.csv); alphabetical otherwise."""
     m = _SCENE_DATE_RE.search(rel_path)
-    return (-int(m.group(1)), rel_path) if m else (0, rel_path)
+    if m:
+        return (-int(m.group(1)), rel_path)
+    if folder_dates:
+        top = rel_path.replace("\\", "/").split("/", 1)[0]
+        if top in folder_dates:
+            return (-folder_dates[top], rel_path)
+    return (0, rel_path)
 
 
 def discover_rasters(raw_dir, dem_dir=None):
     """Return (sat_rel_paths, dem_abs_paths) under raw_dir (+ optional dem_dir).
-    Satellite scenes with YYYYMMDD dates are ordered newest-first so fresher imagery wins overlaps."""
+    Satellite scenes with YYYYMMDD dates (or scenes_index.csv) are ordered newest-first so fresher imagery wins overlaps."""
     sat_files, dem_files = [], []
     seen_dem = set()
     for p in sorted(glob.glob(os.path.join(raw_dir, "**", "*"), recursive=True)):
@@ -297,7 +329,8 @@ def discover_rasters(raw_dir, dem_dir=None):
                     sat_files.append(os.path.relpath(p, raw_dir))
         except rasterio.errors.RasterioIOError:
             pass
-    sat_files.sort(key=_scene_sort_key)
+    folder_dates = _load_scenes_index_dates(raw_dir)
+    sat_files.sort(key=lambda r: _scene_sort_key(r, folder_dates))
 
     if dem_dir and os.path.isdir(dem_dir):
         for p in sorted(glob.glob(os.path.join(dem_dir, "**", "*"), recursive=True)):
