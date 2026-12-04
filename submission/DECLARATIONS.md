@@ -4,15 +4,14 @@ Every public dataset, pretrained model and piece of third-party code used by the
 licence. This file replaces `midterm/DECLARATIONS.md` and the final-round draft on branch `final-improve`. The
 mid-term used only DINOv3 and XoFTR.
 
-The end-term solution is this team folder under kit `interface/SPEC.md` v3 (`code/run serve`, `code/preprocess`) with the pipeline of branch
-`disk-lg-jetson` (updated 2026-12-03):
-- **Coarse retrieval:** CAEVL, then DSMAC, then a CFOG/RIFT rerank (GPU, exact).
-- **Fine stage `FINE_SCHEDULE = "akul_final"`:**
-  - DISK + LightGlue (LightGlue retrained by the team): stage 1, a tier-2 rule, then a sub-pixel 9-layer stage 2;
-  - XoFTR on the top 4 as the fallback;
-  - a nadir refit;
-  - a 6-DoF PnP refinement on a Copernicus DEM.
-- **Optional fine stages:** `"t8"`, `"t9"`, `"t10"`.
+The end-term solution is this packaging (`endterm/`, `code/run <ref> <input> <output>`) with the default hardened
+`T11` pipeline (updated 2026-12-04):
+- **Coarse retrieval:** CAEVL (`RETRIEVAL_ENCODER = "caevl"`), then DSMAC, then a CFOG/RIFT rerank (GPU, exact), returning up to `TOP_K = 24` (up to `28` for tail search) candidates.
+- **Fine stage `FINE_SCHEDULE = "t11"` (zero dev-drone calibration; fast fallback `T_FAST_TIER = "t11_fast"`):**
+  - DISK (`epipolar`) + team-retrained LightGlue (`lg_disk_epipolar_v1_p100.pt`, all 9 layers): Stage 1 (`K=24`), zero-cost `B_INSIDE` check (`ratio >= 1.5`), Stage 2a (`0.65×` flat-field/CLAHE + raw), Stage 2b (tail ranks `#25–28`), and camera-invariant footprint-gated (`W_fp >= 1250 m`) Stage 2c/2d 4-corner shifted quad fallbacks (single-pass big-patch DISK + batched `B=4` LightGlue);
+  - Every accepted match is verified and refined via satellite-on-DEM perspective projection and 2-step spatially stratified Huber MAP-PnP (`scipy.optimize.least_squares`) with `1.5×` verification and `2.0×` polish, reading arbitrary released-region DEM tiles from `<preprocessed_reference_dir>/dem/` (`index.json["dem"]`) with automatic flat-ground fallback if absent or out of bounds.
+  - XoFTR is **not** loaded or run by default (`FINE_SCHEDULE = "t11"` uses DISK + LightGlue only).
+- **Optional legacy fine stages:** `"t8"`, `"t9"`, `"t10"`, `"akul_final"` (kept in code for comparison only).
 
 Every switch named below is in `code/sd/settings.py`. Where a licence or citation could not be checked from the
 files in this repository, the entry says **to confirm**.
@@ -23,10 +22,8 @@ files in this repository, the entry says **to confirm**.
 |---|---|---|---|---|---|---|
 | CAEVL encoder (team's own weights; all scenes, stage 2 VICRegL, patience 15) | `caevl/caevl.pt` | `23181069705b02123b8e86248829a52ef43d3636742e934dab5d1fec5fa013ef` | Trained by the team with `fine_tuning/caevl/train.py`. The method is re-implemented from Amadei et al., "Beyond Paired Data: Self-Supervised UAV Geo-Localization from Reference Imagery Alone", WACV 2026, arXiv 2512.02737 | Team's own weights. Paper CC BY 4.0. The authors' repository has no licence, so no code was copied from it | Random 512 px renders of the organiser-supplied Cartosat-3 PAN map (`make_tiles.py`). No UAV frame and no public dataset. Stage 1 uses a frozen DINOv2-B/14 as a perceptual loss (see section 3) | Coarse retrieval (`RETRIEVAL_ENCODER = "caevl"`): one descriptor per Canny edge map of each map tile and each query |
 | DISK, "epipolar" weights (official, frozen) | `disklg/epipolar-save.pth` | `6e0cf5df4abab1fddbf0b62325647c9a6f387453b28c4b986542b7dabda972ee` | DISK authors' release, `github.com/cvlab-epfl/disk` (the weights kornia's `DISK.from_pretrained("epipolar")` loads). Tyszkiewicz, Fua, Trulls, "DISK: Learning local features with policy gradient", NeurIPS 2020 | **to confirm** (the DISK repository's licence and the weights' terms) | Per the DISK paper (MegaDepth): **to confirm** | Keypoints and descriptors for the DISK+LightGlue matcher (`MATCHER2 = "disk_lg"`, default). Not fine-tuned |
-| LightGlue for DISK, retrained by the team (`lg_disk_epipolar_v1`, checkpoint p67) | `disklg/lg_disk_epipolar_v1_p67.pt` | `1a7a119132260d2c135e19dd93abec747dd05e1d045d7c17e2c490be070ff4b9` | Trained by the team (Akul) with `coarse-retrieval-explore/fine_retrieval_exp/` (`fre/lgtrain.py`, MINIMA's recipe: LightGlue retrained on a frozen extractor), starting from cvg's official LightGlue-for-DISK weights (Lindenberger et al., ICCV 2023) | Team's own weights. The starting weights are cvg/LightGlue's release (Apache-2.0) | **Simulated** thermal frames rendered from the organiser-supplied Cartosat-3 map through the camera model, with intrinsics from the dev tune metadata, plus a synthetic thermal appearance (`fre/camsim.py`, `fre/thermal.py`). **No drone frame was used for training.** Every training render stays at least 1 km outside the footprint of all 500 dev frames; checkpoints were chosen on held-out map cells | Fine stage 1 and 2 (`FINE_SCHEDULE = "akul_final"`, accepts at `MIN_INLIERS_DISK` = 80). Frozen at inference |
-| Same LightGlue run, later checkpoint p100 | `disklg/lg_disk_epipolar_v1_p100.pt` | `0cb435eac63a57427c7f31832bc067fe5573b8ace5058872bbad645a825f5d8d` | As above | As above | As above | Only for the optional fine stages `FINE_SCHEDULE = "t8"` / `"t9"` / `"t10"` (`T_TIER_CKPT`) |
-| XoFTR, 640 px checkpoint | `xoftr/weights_xoftr_640.ckpt` | `6e7f24e553f76746ef49061bf44c7d11252e56057470d1421bcd4e6506af3a67` | XoFTR authors' release, `github.com/OnderT/XoFTR` | Apache-2.0 | Per the XoFTR paper: **to confirm** | Fine stage 3 (`MATCHER = "xoftr"`, fp16): run on the coarse top 4 only when DISK+LightGlue accepted nothing; `fallback_pick` 25 inliers, ratio 1.4. Frozen |
-| Copernicus DEM GLO-30, tile N27 E071 | `dem/Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif` | `749396b83f4315cadad1a9bd0e383883e9fb626ab1038a1475ee56f0ec78e388` | Copernicus DEM GLO-30 (30 m, EGM2008 heights), AWS Open Data registry `copernicus-dem-30m` | Copernicus DEM licence: free use with attribution "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved" (exact terms: **to confirm**) | Not a learned model: an elevation raster | Ground heights for the 6-DoF PnP refinement (`PNP = True`, `PNP_DEM`), read only inside `PNP_DEM_BBOX` (lon 71.38–71.56, lat 27.00–27.22); outside it the PnP uses flat ground. See the compliance note in section 7 |
+| LightGlue for DISK, retrained by the team (`lg_disk_epipolar_v1`, checkpoint p100) | `disklg/lg_disk_epipolar_v1_p100.pt` | `0cb435eac63a57427c7f31832bc067fe5573b8ace5058872bbad645a825f5d8d` | Trained by the team (Akul) with `coarse-retrieval-explore/fine_retrieval_exp/` (`fre/lgtrain.py`, MINIMA's recipe: LightGlue retrained on a frozen extractor), starting from cvg's official LightGlue-for-DISK weights (Lindenberger et al., ICCV 2023) | Team's own weights. The starting weights are cvg/LightGlue's release (Apache-2.0) | **Simulated** thermal frames rendered from the organiser-supplied Cartosat-3 map through the camera model, with intrinsics from the dev tune metadata, plus a synthetic thermal appearance (`fre/camsim.py`, `fre/thermal.py`). **No drone frame was used for training.** Every training render stays at least 1 km outside the footprint of all 500 dev frames; checkpoints were chosen on held-out map cells | **Default fine matcher** (`FINE_SCHEDULE = "t11"`, plus `"t11_fast"`, `"t8"`, `"t9"`, `"t10"`, `T_TIER_CKPT`). Frozen at inference |
+| Copernicus DEM GLO-30, tile N27 E071 | `dem/Copernicus_DSM_COG_10_N27_00_E071_00_DEM.tif` | `749396b83f4315cadad1a9bd0e383883e9fb626ab1038a1475ee56f0ec78e388` | Copernicus DEM GLO-30 (30 m, EGM2008 heights), AWS Open Data registry `copernicus-dem-30m` | Copernicus DEM licence: free use with attribution "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved" (exact terms: **to confirm**) | Not a learned model: an elevation raster | Fallback elevation raster when `index.json["dem"]` contains no DEM tiles from `<raw_reference_dir>`; `T11` loads arbitrary multi-tile DEMs from `index.json["dem"]` (`T_DEM_BBOX = None`) and falls back to flat 0 m ground if a query lies outside loaded DEM bounds. See section 7 |
 
 Shipped constants derived from organiser data (not models, listed for completeness):
 
@@ -34,7 +31,7 @@ Shipped constants derived from organiser data (not models, listed for completene
 |---|---|---|
 | `code/sd/caevl_query_mean.json` | Mean CAEVL query descriptor, subtracted before the cosine (`CENTRE_DESCRIPTORS`) | The 100 tuning frames (`tune100.txt`) of the organiser-supplied dev set, computed with `tools/query_mean.py` |
 | `code/sd/thermal_mean.json` | The same constant for DINOv3. Used only when `RETRIEVAL_ENCODER = "dinov3"` (not shipped) | 60 tuning frames of the dev set (mid-term) |
-| `settings.T_TIERS["t10"]` boresight (+0.525° pitch, −0.212° roll) and focal scale 0.9758 | Camera-mount calibration used only by the optional `FINE_SCHEDULE = "t10"` | Self-supervised from the dev tune frames without ground truth (Manjot, `fine_ret_cascade_integration/frozen/t8_t9_t10_test320_manifest.json`). Specific to the dev-set drone; `t8` / `t9` use none |
+| `settings.T_TIERS["t10"]` boresight (+0.525° pitch, −0.212° roll) and focal scale 0.9758 | Camera-mount calibration used only by the optional `FINE_SCHEDULE = "t10"` | Self-supervised from the dev tune frames without ground truth (Manjot, `fine_ret_cascade_integration/frozen/t8_t9_t10_test320_manifest.json`). Specific to the dev-set drone; the shipped default `t11` (and `t11_fast`, `t8`, `t9`) use zero calibration (`boresight=0`, `focal_scale=1.0`, `takeoff_dem_m=None`) |
 
 ## 2. Shipped code: team implementations of published methods (no learned weights)
 
@@ -46,7 +43,7 @@ Shipped constants derived from organiser data (not models, listed for completene
 | same | RIFT rerank (phase-congruency keypoints, MIM descriptors) | Li, Hu, Ai, IEEE TIP 29, 2020 | Team code, written from the paper |
 | `code/sd/localise.py` (`fine_akul`, `match_geom`, `tier2_pick`) | Akul's fine cascade (`coarse-retrieval-explore/fine_retrieval_exp/FINAL_JETSON_PIPELINE.md`) | Team method | Team code (tests check equality with the research code) |
 | `code/sd/pnp.py`, `code/sd/pnp_pose.py` | Nadir refit + 6-DoF PnP refinement with OpenCV `solvePnPRansac` / `solvePnPRefineLM` (Manjot, `fine_ret_cascade_integration`) | Team method; PnP itself: OpenCV | Team code |
-| `code/sd/ttiers.py`, `code/sd/render_compare_pnp.py`, `code/sd/thermal_preproc.py` | Optional T8 / T9 / T10 fine stages: satellite-on-DEM projection, 3D veto, flat-field/CLAHE fallback, MAP-PnP with `scipy.optimize.least_squares` (Manjot, `cascade_v2_engine.py`) | Team method | Team code |
+| `code/sd/ttiers.py`, `code/sd/render_compare_pnp.py`, `code/sd/thermal_preproc.py`, `code/sd/dem.py` | Default `T11` (and `T11_FAST`, `T8`, `T9`, `T10`) fine stage: multi-tile DEM loading, satellite-on-DEM projection, 3D veto, flat-field/CLAHE + 4-corner quad fallbacks, MAP-PnP with `scipy.optimize.least_squares` | Team method | Team code |
 
 ## 3. Third-party code (vendored in `code/`) and training-time models
 
@@ -67,6 +64,8 @@ None of these is loaded by the shipped configuration.
 
 | Model | Where / switch | Source | Licence | Notes |
 |---|---|---|---|---|
+| LightGlue for DISK, earlier checkpoint p67 (`disklg/lg_disk_epipolar_v1_p67.pt`, sha256 `1a7a1191…f4b9`) | Legacy `FINE_SCHEDULE = "akul_final"` | Team's own weights (starting from cvg/LightGlue, Apache-2.0) | Team's own weights / Apache-2.0 | Superseded by `p100` in default `FINE_SCHEDULE = "t11"`. Not shipped |
+| XoFTR 640 px (`xoftr/weights_xoftr_640.ckpt`, sha256 `6e7f24e5…3a67`) | Legacy `FINE_SCHEDULE = "akul_final"` / mid-term `MATCHER = "xoftr"` | OnderT/XoFTR | Apache-2.0 | Not loaded or shipped by default `FINE_SCHEDULE = "t11"` (DISK + LightGlue only) |
 | MINIMA LightGlue for SuperPoint (`minima/minima_lightglue.pth`, sha256 `bd981be2…5b126`, zero-shot) + SuperPoint v1 (`minima/superpoint_v1.pth`, sha256 `52b67086…2c40e`) | `MATCHER2 = "sp_lg"` (the previous default first matcher) | MINIMA release (Ren et al., CVPR 2025); SuperPoint by Magic Leap (DeTone et al., CVPRW 2018) via the cvg/LightGlue release | MINIMA: Apache-2.0 (weights: **to confirm**). **SuperPoint: Magic Leap, non-commercial research use only**; if these files are shipped, this entry is the declaration the rules ask for. If `sp_lg` is not shipped, leave `models/minima/` out of the package | Not loaded by the default configuration |
 | DINOv3 ViT-L/16, LVD-1689M (`model.safetensors` sha256 `dcb2e451…18179`, commit `ea8dc286…`) | `RETRIEVAL_ENCODER = "dinov3"` / `"dinov3_canny"`, `models/dinov3/` | `facebook/dinov3-vitl16-pretrain-lvd1689m` | DINOv3 License (Meta), ai.meta.com/resources/models-and-libraries/dinov3-license | The mid-term's retrieval encoder. Frozen |
 | Fine-tuned DINOv3 LoRA (rank 8, alpha 16; checkpoint sha256 `55eb46dc…47f8`) | Optional `models/dinov3/finetune.json` (absent) | Team fine-tuning on the Caltech dataset (section 5) | Derived from DINOv3 (DINOv3 License). Data CC BY-NC 4.0 | Mid-term ablation: 1203 vs 1200 points on 440 held-out frames, a tie, so it was not shipped |
@@ -88,8 +87,8 @@ None of these is loaded by the shipped configuration.
 | Simulated thermal ↔ Cartosat-3 training pairs (`fine_retrieval_exp/fre/camsim.py`) | Retraining LightGlue for DISK. Rendered from the supplied map; camera intrinsics from dev tune metadata; no drone frame; 1 km exclusion around every dev frame's footprint | Derived from organiser data |
 | Caltech Aerial RGB-Thermal Dataset in the Wild, labelled pairs (ECCV 2024; data.caltech.edu/records/cks6g-ps927) | Fine-tuning the mid-term DINOv3 LoRA (1465 aerial pairs, 12 flights). **Not used by the shipped solution** | CC BY-NC 4.0 (as stated on the Caltech Data record) |
 
-No public dataset was used to train a shipped model. CAEVL and the DISK LightGlue were trained by the team on
-renders of the supplied map only. The other shipped weights (DISK, XoFTR) are the authors' public releases, used
+No public dataset was used to train a shipped model. CAEVL and the DISK LightGlue (`p100`) were trained by the team on
+renders of the supplied map only. The only other shipped neural weight (DISK `epipolar`) is the authors' public release, used
 frozen.
 
 ## 6. Software
@@ -111,7 +110,7 @@ Added on top of the organisers' base image (`Dockerfile`, `requirements.txt`; al
 | kornia | 0.4.1 | Apache-2.0 |
 | yacs | 0.1.8 | Apache-2.0 |
 | loguru | 0.7.3 | MIT |
-| scipy (only `FINE_SCHEDULE = "t8"` / `"t9"` / `"t10"` import it; image `team4389:mid2-scipy`, `tools/image_scipy/Dockerfile` on `disk-lg-jetson`) | 1.13.1 | BSD-3-Clause |
+| scipy (used by default `FINE_SCHEDULE = "t11"` and `"t8"`/`"t9"`/`"t10"` for `scipy.optimize.least_squares` Huber MAP-PnP) | 1.13.1 | BSD-3-Clause |
 
 Base image stack (organiser team kit, `base/versions.env`): L4T R36.4 (`nvcr.io/nvidia/l4t-cuda:12.6.11-runtime`),
 CUDA 12.6, cuDNN 9.3.0, TensorRT 10.3.0, Python 3.10. These are NVIDIA licences (CUDA EULA, NVIDIA SLA), supplied
@@ -134,11 +133,12 @@ by the organisers. TensorRT is used only by the optional `XOFTR_BACKEND = "trt"`
 - **Shipped constants come from the dev region only.** `caevl.pt` and `caevl_query_mean.json` were computed on the
   supplied dev map and dev tuning frames. Neither depends on the evaluation region.
 - **Elevation data.** The end-term guidelines (section 5, "Allowed") permit public datasets "such as elevation
-  models" when declared and their terms permit the use; this file is that declaration. The PnP refinement reads one
-  public Copernicus DEM tile of the dev region (section 1). It is elevation data, not imagery, and it is shipped in
-  `models/`, not downloaded. It is read only inside `PNP_DEM_BBOX`; everywhere else, including a blind region
-  outside that tile, `PnPRefiner` uses flat ground. Without the file it uses flat ground everywhere, and
-  `PNP = False` turns the step off.
+  models" when declared and their terms permit the use; this file is that declaration. At preprocessing time,
+  `code/preprocess` automatically discovers any DEM tiles placed in `<raw_reference_dir>` (or `--dem-dir`), copies
+  them to `<artefacts_dir>/dem/`, and records them in `index.json["dem"]`. At inference, `T11` loads all tiles from
+  `index.json["dem"]` via `MultiDemSampler` (supporting WGS84 and projected CRSs), falling back to the shipped dev
+  Copernicus tile if `index.json["dem"]` is absent, and automatically falling back to flat 0 m ground whenever a
+  query's search centre lies outside all loaded DEM tiles. No elevation data is downloaded at run time.
 - **Licences.** SuperPoint and the Caltech data are non-commercial research licences. Both are declared here, as
   the rules require. Everything else is permissive (Apache-2.0, MIT, BSD), the DINOv3 License (not shipped), or
   supplied by NVIDIA in the base image.
