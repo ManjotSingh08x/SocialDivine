@@ -11,4 +11,9 @@ TORCH_LIBRARY(sdk, m) {
   // CAEVL retrieval (CPU): out = toks[idx].astype(float32), bit-identical; greedy NMS of localise.nms_topk
   m.def("gather_f16_f32(Tensor toks, Tensor idx, Tensor(a!) out) -> ()");
   m.def("greedy_nms(Tensor order, Tensor e, Tensor n, float r2, int k) -> Tensor");
+  // DSMAC orientation field (sd/dsmac._grad + orient_scores' per-pixel maths): 7x7 replicate blur, then Sobel ->
+  // (G complex64 (fh, fw) zero-padded, mag*mag (H, W), gx, gy (empty unless want_grad)); mode = accumulation order;
+  // what = 1 G / 2 mag*mag / 3 both
+  m.def("gauss7(Tensor x, Tensor w, int mode) -> Tensor");
+  m.def("sobel_orient(Tensor xb, Tensor V, int fh, int fw, int mode, bool want_grad, int what) -> (Tensor, Tensor, Tensor, Tensor)");
 }
