@@ -128,25 +128,36 @@ class DSMAC:
     def __call__(self, q, g, lat_sc, lon_sc, k):
         """Top k DSMAC peaks over the search disc at level g: ([(lat, lon, score)] best first, info)."""
         gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD))
-        T, Vt = template(q, gsd_c)
-        th, tw = T.shape
         tile_m = settings.TILE_PX * float(g)
         ce, cn = q["centre_offset_m"]
         R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
-        S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
-        img, val = self.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-        if not val.any() or not Vt.any() or (self.cancel is not None and self.cancel.is_set()):
-            return [], {"dsmac_peaks": 0}
 
-        def run(dev):
+        def run(dev, im, vl, tpl, vt):
             t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)  # noqa: E731
-            return orient_scores(t(img), t(val), t(T), t(Vt))
+            return orient_scores(t(im), t(vl), t(tpl), t(vt))
 
-        try:
-            S, vfrac = run(self.device)
-        except torch.OutOfMemoryError:   # very large discs at fine levels: CPU rather than failing the frame
-            torch.cuda.empty_cache()
-            S, vfrac = run(torch.device("cpu"))
+        S = vfrac = None
+        th = tw = S_px = 0
+        for attempt in range(2):
+            T, Vt = template(q, gsd_c)
+            th, tw = T.shape
+            S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
+            img, val = self.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+            if not val.any() or not Vt.any() or (self.cancel is not None and self.cancel.is_set()):
+                return [], {"dsmac_peaks": 0}
+            try:
+                S, vfrac = run(self.device, img, val, T, Vt)
+                break
+            except torch.OutOfMemoryError:
+                # Never fall back to a 15-60 s CPU FFT on Jetson: retry once on GPU at 1.5x coarser GSD, else skip.
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if attempt == 0 and self.device.type == "cuda":
+                    gsd_c *= 1.5
+                    continue
+                return [], {"dsmac_peaks": 0, "dsmac_oom": True, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
+        if S is None or vfrac is None:
+            return [], {"dsmac_peaks": 0, "dsmac_oom": True}
         hh, ww = vfrac.shape
         yy = torch.arange(hh, device=S.device, dtype=torch.float32)[:, None]
         xx = torch.arange(ww, device=S.device, dtype=torch.float32)[None, :]

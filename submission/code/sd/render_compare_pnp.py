@@ -51,13 +51,15 @@ def wgs84_latlon_to_local(lat: float, lon: float, lat0: float, lon0: float) -> T
     return east_m, north_m
 
 
-def scale_intrinsics(K: np.ndarray, up: float) -> np.ndarray:
-    """Exact OpenCV cv2.resize pixel-center intrinsics scaling."""
+def scale_intrinsics(K: np.ndarray, up: float, sy: Optional[float] = None) -> np.ndarray:
+    """Exact OpenCV cv2.resize pixel-center intrinsics scaling (supports anisotropic exact sx, sy)."""
+    sx = float(up)
+    sy_use = sx if sy is None else float(sy)
     K_u = np.array(K, dtype=np.float64).copy()
-    K_u[0, 0] *= up
-    K_u[1, 1] *= up
-    K_u[0, 2] = (K_u[0, 2] + 0.5) * up - 0.5
-    K_u[1, 2] = (K_u[1, 2] + 0.5) * up - 0.5
+    K_u[0, 0] *= sx
+    K_u[1, 1] *= sy_use
+    K_u[0, 2] = (K_u[0, 2] + 0.5) * sx - 0.5
+    K_u[1, 2] = (K_u[1, 2] + 0.5) * sy_use - 0.5
     return K_u
 
 
@@ -76,6 +78,7 @@ def render_dem_perspective(
     z_ref_asl: float,
     up: float = 1.5,
     n_iters: int = 5,
+    max_render_px: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Project satellite orthophoto + 3D DEM into camera perspective view via vectorized ray-DEM intersection.
 
@@ -84,9 +87,16 @@ def render_dem_perspective(
       M_render : bool    (H_r, W_r)
       P_ned    : float32 (H_r, W_r, 3) exact 3D NED ground coordinates (N, E, D) per rendered pixel
     """
-    W_r = int(round(w_sensor * up))
-    H_r = int(round(h_sensor * up))
-    K_u = scale_intrinsics(K, up)
+    eff_up = float(up)
+    if max_render_px is not None and max_render_px > 0:
+        long_s = float(max(w_sensor, h_sensor))
+        if long_s * eff_up > float(max_render_px):
+            eff_up = float(max_render_px) / max(1.0, long_s)
+    W_r = max(16, int(round(w_sensor * eff_up)))
+    H_r = max(16, int(round(h_sensor * eff_up)))
+    sx = float(W_r) / float(max(1, w_sensor))
+    sy = float(H_r) / float(max(1, h_sensor))
+    K_u = scale_intrinsics(K, sx, sy)
     fx, fy, cx, cy = float(K_u[0, 0]), float(K_u[1, 1]), float(K_u[0, 2]), float(K_u[1, 2])
     N_c, E_c, D_c = float(C_ned[0]), float(C_ned[1]), float(C_ned[2])
 
@@ -210,7 +220,9 @@ def solve_dem_map_pnp(
     max_reproj_med_px: float = 2.5,
     max_alt_rel_diff: float = 0.35,
     max_rot_diff_deg: float = 15.0,
+    max_yaw_diff_deg: Optional[float] = None,
     max_shift_m: float = 200.0,
+    max_shift_rel_alt: float = 0.0,
     min_inliers: int = 15,
     init_R_cam2ned: Optional[np.ndarray] = None,
     init_C_ned: Optional[np.ndarray] = None,
@@ -353,11 +365,16 @@ def solve_dem_map_pnp(
 
     R_cam2ned_opt = R_cw_opt.T
     R_body2ned_opt = R_cam2ned_opt @ R_BODY_FROM_CAM.T
+    R_body2ned_prior = R_cam2ned_prior @ R_BODY_FROM_CAM.T
     yaw_p, pitch_p, roll_p = ned_to_ypr_deg(R_body2ned_opt)
     tr = float(np.clip((np.trace(R_cam2ned_opt @ R_cam2ned_prior.T) - 1.0) / 2.0, -1.0, 1.0))
     rot_diff = math.degrees(math.acos(tr))
+    tilt_cos = float(np.clip(np.dot(R_body2ned_opt[:, 2], R_body2ned_prior[:, 2]), -1.0, 1.0))
+    tilt_diff = math.degrees(math.acos(tilt_cos))
+    yaw_diff = abs(((yaw_p - float(yaw_imu_deg) + 180.0) % 360.0) - 180.0)
     shift_m = math.hypot(cam_n - n_h, cam_e - e_h)
     alt_rel = abs(cam_agl - agl_loc) / max(agl_loc, 1.0)
+    eff_max_shift = max(float(max_shift_m), float(max_shift_rel_alt) * agl_loc)
 
     reason, used = "ok", True
     if not (math.isfinite(lat_pnp) and math.isfinite(lon_pnp) and cam_agl > 10.0):
@@ -366,10 +383,12 @@ def solve_dem_map_pnp(
         used, reason = False, f"reproj_med={med_px:.2f}>{max_reproj_med_px}"
     elif alt_rel > max_alt_rel_diff:
         used, reason = False, f"alt_rel={alt_rel:.2f}>{max_alt_rel_diff}"
-    elif rot_diff > max_rot_diff_deg:
+    elif max_yaw_diff_deg is not None and (tilt_diff > max_rot_diff_deg or yaw_diff > max_yaw_diff_deg):
+        used, reason = False, f"tilt={tilt_diff:.1f}>{max_rot_diff_deg}|yaw={yaw_diff:.1f}>{max_yaw_diff_deg}"
+    elif max_yaw_diff_deg is None and rot_diff > max_rot_diff_deg:
         used, reason = False, f"rot_diff={rot_diff:.1f}>{max_rot_diff_deg}"
-    elif shift_m > max_shift_m:
-        used, reason = False, f"shift_m={shift_m:.1f}>{max_shift_m}"
+    elif shift_m > eff_max_shift:
+        used, reason = False, f"shift_m={shift_m:.1f}>{eff_max_shift:.1f}"
 
     res_out = PnPResult(
         ok=True, used_pnp=used, reason=reason,
@@ -379,6 +398,7 @@ def solve_dem_map_pnp(
         yaw_pnp_deg=yaw_p, pitch_pnp_deg=pitch_p, roll_pnp_deg=roll_p,
         reproj_med_px=med_px, reproj_mean_px=mean_px, n_pnp_inliers=n_inl,
         shift_vs_homog_m=shift_m, rot_diff_deg=rot_diff,
+        tilt_diff_deg=tilt_diff, yaw_diff_deg=yaw_diff,
     )
     if return_inliers_uv:
         uv_ret = uv_in if used else np.zeros((0, 2), dtype=np.float64)

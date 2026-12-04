@@ -45,7 +45,7 @@ Two images, each only the environment (`Dockerfile` = kit `starter/Dockerfile`);
 `models/`. Load the published base on each machine first (`docker load -i uav-geoloc-base_*.tar.gz`).
 
 ```bash
-./setup_assets.sh && ./fetch_models.sh            # code/XoFTR and models/, once
+./fetch_models.sh                                 # models/, once (add the released region's DEM tiles to models/dem/)
 ./build_image.sh jetson                            # on the Orin: team4389:dev, FROM uav-geoloc-base:jp6-arm64
 ./build_image.sh x86                               # on an x86_64 + NVIDIA host: team4389:x86, FROM uav-geoloc-base:x86-twin
 python3 <kit>/harness/evaluate.py --image team4389:x86 --code code --models models \

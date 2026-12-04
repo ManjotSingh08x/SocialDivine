@@ -6,19 +6,23 @@ used for every crop so that satellite pixels and the north-up query share
 one metric, north-aligned grid whatever the CRS of the map is.
 """
 import math
+import threading
 import numpy as np
 from pyproj import CRS, Transformer
 
 WGS84 = CRS.from_epsg(4326)
-_TRANSFORMERS = {}
+_TLS = threading.local()
 
 
 def transformer(src, dst):
-    """Cached pyproj transformer (always_xy). Keys by CRS identity: only WGS84 -> map CRS is used."""
+    """Thread-local cached pyproj transformer (always_xy). Safe under concurrent render threads."""
+    cache = getattr(_TLS, "transformers", None)
+    if cache is None:
+        cache = _TLS.transformers = {}
     key = (CRS(src).srs, CRS(dst).srs)
-    t = _TRANSFORMERS.get(key)
+    t = cache.get(key)
     if t is None:
-        t = _TRANSFORMERS[key] = Transformer.from_crs(CRS(src), CRS(dst), always_xy=True)
+        t = cache[key] = Transformer.from_crs(CRS(src), CRS(dst), always_xy=True)
     return t
 
 _A, _F = 6378137.0, 1 / 298.257223563

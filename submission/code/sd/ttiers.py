@@ -1,4 +1,4 @@
-"""FINE_SCHEDULE "t8" / "t9" / "t10": Manjot's cascade_v2 tiers on our live coarse candidates.
+"""FINE_SCHEDULE "t11" (default) / "t11_fast" / "t8" / "t9" / "t10": cascade_v2 tiers on live coarse candidates.
 
 Port of fine_ret_cascade_integration/cascade_v2_engine.py (0f1532d, sha256 2bf1fdad...; spec: frozen/
 t8_t9_t10_test320_manifest.json). Function for function:
@@ -141,6 +141,22 @@ def _nan_res(fail):
     return {"inliers": 0, "fail": fail, "est_lat": float("nan"), "est_lon": float("nan")}
 
 
+def _eval_match_result(env, mm, qmask, cmask, geo_d, lat_c, lon_c, lat_sc, lon_sc):
+    r = env["evaluate"](mm["p0"], mm["p1"], qmask, cmask, geo_d["quav"], geo_d["g_m"], lat_c, lon_c,
+                        geo_d["wc"], geo_d["hc"], lat_sc, lon_sc, min_inliers=20, keep_inliers=True)
+    p_in0 = r.get("_p0", np.zeros((0, 2)))
+    p_in1 = r.get("_p1", np.zeros((0, 2)))
+    detail = {"p0": p_in0, "p1": p_in1, "inl": np.ones(len(p_in0), bool)}
+    if "fail" not in r:   # no homography, or the nadir maps to infinity: his empty_result(F_NOFIT)
+        res = {"inliers": int(r["inliers"]), "fail": F_NOFIT, "est_lat": float("nan"), "est_lon": float("nan")}
+    else:
+        fail = 0
+        for k in r["fail"]:
+            fail |= _BITS[k]
+        res = {"inliers": int(r["inliers"]), "fail": fail, "est_lat": float(r["lat"]), "est_lon": float(r["lon"])}
+    return res, detail
+
+
 def solve_northup_candidate(env, q_northup, g, lat_c, lon_c, lat_sc, lon_sc, upsample, margin=0.10, long_side=1440,
                             q_prepared=None, crop_override=None, q_feat=None, s_feat=None, filter_threshold=0.10):
     """His solve_northup_candidate. -> (res {inliers, fail bitmask, est_lat, est_lon}, detail {p0, p1, inl}, geo_d,
@@ -164,18 +180,7 @@ def solve_northup_candidate(env, q_northup, g, lat_c, lon_c, lat_sc, lon_sc, ups
     if s_feat is None:
         return _nan_res(F_NOFIT), {}, geo_d, None
     mm = match_preextracted_disk(matcher, q_feat, s_feat, filter_threshold=filter_threshold)
-    r = env["evaluate"](mm["p0"], mm["p1"], qmask, cmask, geo_d["quav"], geo_d["g_m"], lat_c, lon_c,
-                        geo_d["wc"], geo_d["hc"], lat_sc, lon_sc, min_inliers=20, keep_inliers=True)
-    p_in0 = r.get("_p0", np.zeros((0, 2)))
-    p_in1 = r.get("_p1", np.zeros((0, 2)))
-    detail = {"p0": p_in0, "p1": p_in1, "inl": np.ones(len(p_in0), bool)}
-    if "fail" not in r:   # no homography, or the nadir maps to infinity: his empty_result(F_NOFIT)
-        res = {"inliers": int(r["inliers"]), "fail": F_NOFIT, "est_lat": float("nan"), "est_lon": float("nan")}
-    else:
-        fail = 0
-        for k in r["fail"]:
-            fail |= _BITS[k]
-        res = {"inliers": int(r["inliers"]), "fail": fail, "est_lat": float(r["lat"]), "est_lon": float(r["lon"])}
+    res, detail = _eval_match_result(env, mm, qmask, cmask, geo_d, lat_c, lon_c, lat_sc, lon_sc)
     return res, detail, geo_d, s_feat
 
 
@@ -185,7 +190,10 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
                                   init_lat, init_lon, init_R_cam2ned, init_z_cam_asl, cfg, up_override=None,
                                   return_both_unstrat_and_strat=False, filter_threshold=0.10):
     """Satellite-on-DEM perspective projection + dual-view cached DISK matching + stratified MAP-PnP."""
+    from . import settings
+
     h_s, w_s = q_valid.shape
+    s_cam = max(1.0, float(max(w_s, h_s)) / 320.0)
     K_cal = np.array(K, dtype=np.float64).copy()
     K_cal[0, 0] *= float(cfg.focal_scale)
     K_cal[1, 1] *= float(cfg.focal_scale)
@@ -207,6 +215,10 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
     C_fp = np.array([n_c, e_c, -(z_cam_asl_use - z_fp)], dtype=np.float64)
 
     up = float(cfg.rc_up if up_override is None else up_override)
+    max_rpx = int(
+        getattr(settings, "T_PASS2_MAX_POLISH_PX", 1152) if up > 1.75
+        else getattr(settings, "T_PASS2_MAX_RENDER_PX", 960)
+    )
     fov_m = 3.0 * agl_est * math.hypot(w_s * 0.5, h_s * 0.5) / float(K_cal[0, 0])
     g_nat = max(0.30, agl_est / max(float(K_cal[0, 0]), 200.0) / max(1.0, up * 0.85), fov_m / 1800.0)
     cpx = int(min(1800, max(512, round(fov_m / g_nat))))
@@ -215,11 +227,14 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
         return None, None, 0.0, agl_expected_m
 
     I_r, M_r, P_ned = render_dem_perspective(
-        sat_c, sat_v, g_nat, lat_fp, lon_fp, K_cal, w_s, h_s, init_R_cam2ned, C_fp, dem, z_fp, up=up, n_iters=5
+        sat_c, sat_v, g_nat, lat_fp, lon_fp, K_cal, w_s, h_s, init_R_cam2ned, C_fp, dem, z_fp,
+        up=up, n_iters=5, max_render_px=max_rpx,
     )
     W_r, H_r = I_r.shape[1], I_r.shape[0]
-    if abs(up - 1.0) > 1e-3:
-        interp = cv2.INTER_AREA if up < 1.0 else cv2.INTER_LINEAR
+    sx = float(W_r) / float(max(1, w_s))
+    sy = float(H_r) / float(max(1, h_s))
+    if (W_r, H_r) != (w_s, h_s):
+        interp = cv2.INTER_AREA if W_r < w_s else cv2.INTER_LINEAR
         qm_up = cv2.resize(q_valid.astype(np.uint8), (W_r, H_r), interpolation=cv2.INTER_NEAREST) > 0
     else:
         interp = None
@@ -248,7 +263,8 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
         good = M_r[y1i, x1i] & qm_up[y0i, x0i]
         if int(good.sum()) < 10:
             continue
-        uv_parts.append((p0[good] + 0.5) / up - 0.5)
+        pg = p0[good]
+        uv_parts.append(np.column_stack([(pg[:, 0] + 0.5) / sx - 0.5, (pg[:, 1] + 0.5) / sy - 0.5]))
         obj_parts.append(bilinear_sample_3d(P_ned, p1[good]))
         sc_parts.append(sc[good])
 
@@ -261,7 +277,9 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
     if len(uv_rc) < 15:
         return None, None, 0.0, agl_expected_m
 
-    ransac_px = 2.0 if up >= 0.9 else 2.5
+    ransac_px = (2.0 if sx >= 0.9 else 2.5) * s_cam
+    max_yaw_deg = getattr(cfg, "verify_max_yaw_deg", None)
+    max_shift_rel = float(getattr(cfg, "pnp_max_shift_rel_alt", 0.0) or 0.0)
 
     def _fit(obj_a, uv_a, *, det_two_step=False, sc_a=None):
         return solve_dem_map_pnp(
@@ -270,14 +288,17 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
             takeoff_dem_m=cfg.takeoff_dem_m,
             boresight_pitch_deg=cfg.boresight_pitch_deg,
             boresight_roll_deg=cfg.boresight_roll_deg,
-            inv_sigma_tilt_px_per_rad=cfg.rc_inv_st,
+            inv_sigma_tilt_px_per_rad=float(cfg.rc_inv_st) * s_cam,
             ransac_reproj_px=ransac_px,
-            loss_f_scale=cfg.rc_loss_f_scale,
+            loss_f_scale=float(cfg.rc_loss_f_scale) * s_cam,
+            max_reproj_med_px=2.5 * s_cam,
             max_alt_rel_diff=cfg.rc_max_alt_rel,
+            max_yaw_diff_deg=max_yaw_deg,
+            max_shift_rel_alt=max_shift_rel,
             init_R_cam2ned=init_R_cam2ned,
             init_C_ned=C_fp,
             two_step_det=det_two_step,
-            two_step_inl_px=2.5,
+            two_step_inl_px=2.5 * s_cam,
             strat_scores=sc_a,
             strat_w=w_s,
             strat_h=h_s,
@@ -296,7 +317,7 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
     return p_strat, p_strat, inlier_occ, agl_expected_m
 
 
-def solve_pass1_from_northup(res, detail, geo_d, q_info, K, lat_c, lon_c, yaw_i, pitch_i, roll_i, alt_i, dem, cfg):
+def solve_pass1_from_northup(res, detail, geo_d, q_info, K, lat_c, lon_c, yaw_i, pitch_i, roll_i, alt_i, dem, cfg, s_cam=1.0):
     R_nom = body_to_ned(yaw_i, pitch_i, roll_i) @ R_BODY_FROM_CAM
     inl = detail.get("inl", np.zeros(0, dtype=bool))
     p0_in = detail["p0"][inl] if len(inl) else np.zeros((0, 2))
@@ -306,6 +327,7 @@ def solve_pass1_from_northup(res, detail, geo_d, q_info, K, lat_c, lon_c, yaw_i,
     K_cal = np.array(K, dtype=np.float64).copy()
     K_cal[0, 0] *= float(cfg.focal_scale)
     K_cal[1, 1] *= float(cfg.focal_scale)
+    s_cam = max(1.0, float(s_cam))
     pnp = solve_dem_map_pnp(
         obj, uv, K_cal, lat_c, lon_c, zref,
         float(res["est_lat"]), float(res["est_lon"]),
@@ -313,8 +335,13 @@ def solve_pass1_from_northup(res, detail, geo_d, q_info, K, lat_c, lon_c, yaw_i,
         takeoff_dem_m=cfg.takeoff_dem_m,
         boresight_pitch_deg=cfg.boresight_pitch_deg,
         boresight_roll_deg=cfg.boresight_roll_deg,
-        inv_sigma_tilt_px_per_rad=cfg.p1_inv_st,
+        inv_sigma_tilt_px_per_rad=float(cfg.p1_inv_st) * s_cam,
+        ransac_reproj_px=2.0 * s_cam,
+        loss_f_scale=1.0 * s_cam,
+        max_reproj_med_px=2.5 * s_cam,
         max_alt_rel_diff=cfg.rc_max_alt_rel,
+        max_yaw_diff_deg=getattr(cfg, "verify_max_yaw_deg", None),
+        max_shift_rel_alt=float(getattr(cfg, "pnp_max_shift_rel_alt", 0.0) or 0.0),
     )
     if pnp.used_pnp:
         R_init = body_to_ned(pnp.yaw_pnp_deg, pnp.pitch_pnp_deg, pnp.roll_pnp_deg) @ R_BODY_FROM_CAM
@@ -387,6 +414,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                       s2a_sfeat={}, quad_patches={})
         mark("t_modes", t)
     K, q_val, modes, R_m = fcache["K"], fcache["q_val"], fcache["modes"], fcache["R_m"]
+    s_cam = max(1.0, float(max(q_val.shape)) / 320.0)
 
     def _get_nu(mode_k):
         if mode_k not in fcache["nu"]:
@@ -435,10 +463,15 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                                                         long_side=cfg.match_long_side)["geo_d"]
         return fcache["qprep"][gk]
 
-    def _get_quad_slices(la, lo, up, sh_frac):
+    def _quad_cache_key(la, lo, up, sh_frac):
         cfg = C()
-        gd_hi = _get_geo(cfg.s2d_scale)
-        ck_q = (round(la, 7), round(lo, 7), round(sh_frac, 3))
+        own_scale = bool(getattr(cfg, "s2c_render_at_own_scale", False))
+        ren_up = up if (own_scale and up < cfg.s2d_scale - 1e-3) else cfg.s2d_scale
+        return (round(la, 7), round(lo, 7), round(sh_frac, 3), round(float(ren_up), 3)), float(ren_up)
+
+    def _ensure_quad_patch(la, lo, up, sh_frac):
+        ck_q, ren_up = _quad_cache_key(la, lo, up, sh_frac)
+        gd_hi = _get_geo(ren_up)
         if ck_q not in fcache["quad_patches"]:
             t = time.time()
             g_hi, wc_hi, hc_hi = gd_hi["g_m"], gd_hi["wc"], gd_hi["hc"]
@@ -447,11 +480,16 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             bimg, bmask = maps.render(float(la), float(lo), g_hi, W_big, H_big)
             area_ratio = max(1.0, float(W_big * H_big) / (960.0 * 900.0))
             fcache["quad_patches"][ck_q] = (bimg, bmask, sh_px, wc_hi, hc_hi, g_hi, area_ratio)
+            budget.took("render_quad", time.time() - t)
             mark("t_render_quad", t)
-        bimg, bmask, sh_px, wc_hi, hc_hi, g_hi, area_ratio = fcache["quad_patches"][ck_q]
+        tup = fcache["quad_patches"][ck_q]
         if ck_q not in run_quad_rendered:
             run_quad_rendered.add(ck_q)
-            ops["render_quad_area"] += area_ratio
+            ops["render_quad_area"] += tup[6]
+        return tup
+
+    def _get_quad_slices(la, lo, up, sh_frac):
+        bimg, bmask, sh_px, wc_hi, hc_hi, g_hi, _ = _ensure_quad_patch(la, lo, up, sh_frac)
         gd_t = _get_geo(up)
         wc_t, hc_t = gd_t["wc"], gd_t["hc"]
         out_slices = []
@@ -470,6 +508,69 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 sl_m = cv2.resize(sl_m.astype(np.uint8), (wc_t, hc_t), interpolation=cv2.INTER_NEAREST) > 0
             out_slices.append((la_s, lo_s, sl_i, sl_m))
         return out_slices
+
+    def _match_quad_bigpatch_batch(crop_tag, mode_k, up, la, lo, sh_frac, ft):
+        """Config I logical speedup: 1x DISK U-Net on the big quad patch + batched B=4 standard LightGlue."""
+        from . import settings as _sd_settings
+        bimg, bmask, sh_px, wc_hi, hc_hi, g_hi, _ = _ensure_quad_patch(la, lo, up, sh_frac)
+        qp, q_feat = _ensure_qprep(mode_k, up)
+        qmask, gd_t = qp["qmask"], qp["geo_d"]
+        wc_t, hc_t = gd_t["wc"], gd_t["hc"]
+        if bimg is None or bmask is None or q_feat is None:
+            return []
+        if (wc_t, hc_t) != (wc_hi, hc_hi):
+            sx, sy = wc_t / float(wc_hi), hc_t / float(hc_hi)
+            Wb_s = max(16, int(round(bimg.shape[1] * sx)))
+            Hb_s = max(16, int(round(bimg.shape[0] * sy)))
+            interp = cv2.INTER_AREA if wc_t < wc_hi else cv2.INTER_LINEAR
+            bimg_s = cv2.resize(bimg, (Wb_s, Hb_s), interpolation=interp)
+            bmask_s = cv2.resize(bmask.astype(np.uint8), (Wb_s, Hb_s), interpolation=cv2.INTER_NEAREST) > 0
+            sh_x, sh_y = int(round(sh_px * sx)), int(round(sh_px * sy))
+        else:
+            bimg_s, bmask_s = bimg, bmask
+            sx = sy = 1.0
+            sh_x, sh_y = sh_px, sh_px
+            Wb_s, Hb_s = bimg.shape[1], bimg.shape[0]
+
+        corners, latlons, corner_masks = [], [], []
+        for de_s, dn_s in [(sh_px, sh_px), (sh_px, -sh_px), (-sh_px, sh_px), (-sh_px, -sh_px)]:
+            la_s, lo_s = wgs84_local_to_latlon(de_s * g_hi, dn_s * g_hi, la, lo)
+            x0 = max(0, min(Wb_s - wc_t, sh_x + int(round(de_s * sx))))
+            y0 = max(0, min(Hb_s - hc_t, sh_y - int(round(dn_s * sy))))
+            corners.append((x0, y0, wc_t, hc_t))
+            latlons.append((la_s, lo_s))
+            corner_masks.append(bmask_s[y0: y0 + hc_t, x0: x0 + wc_t])
+
+        t = time.time()
+        s_feats = matcher.extract_bigpatch_corners(bimg_s, bmask_s, corners, amp=_sd_settings.T_DISK_AMP)
+        if s_feats is None:
+            return None  # signal caller to fall back to per-corner loop
+        for ci, cm in enumerate(corner_masks):
+            if cm.mean() < MIN_CROP_VALID:
+                s_feats[ci] = None
+        m_outs = matcher.match_feats_batch(q_feat, s_feats, filter_threshold=ft, amp=_sd_settings.T_DISK_AMP)
+        dt = time.time() - t
+        if up <= 0.75:
+            ops["feat_065"] += 1
+            ops["lg_065"] += 4
+        elif up <= 1.15:
+            ops["feat_10"] += 1
+            ops["lg_10"] += 4
+        else:
+            ops["feat_15"] += 1
+            ops["lg_15"] += 4
+        budget.took(_match_kind(up), dt / 4.0)
+        mark("t_" + crop_tag, t)
+
+        results = []
+        for ci, ((la_s, lo_s), cm, mm) in enumerate(zip(latlons, corner_masks, m_outs)):
+            if s_feats[ci] is None or len(mm["p0"]) < 4:
+                res, detail = _nan_res(F_NOFIT), {}
+            else:
+                res, detail = _eval_match_result(env, mm, qmask, cm, gd_t, la_s, lo_s, lat_sc, lon_sc)
+            T.append(("match", crop_tag, mode_k, up, round(la_s, 7), round(lo_s, 7), int(res["fail"]), int(res["inliers"])))
+            results.append((la_s, lo_s, res, detail, gd_t))
+        return results
 
     def _match_nu(crop_tag, mode_k, up, la, lo, ft, crop_override=None, is_fresh_render=True, reuse_sfeat_key=None):
         cfg = C()
@@ -517,27 +618,58 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
 
     def _pass1(*a):
         t = time.time()
-        out = solve_pass1_from_northup(*a)
+        out = solve_pass1_from_northup(*a, s_cam=s_cam) if s_cam > 1.0 + 1e-6 else solve_pass1_from_northup(*a)
         mark("t_pnp1", t)
         return out
+
+    def _rot_ok(p_res, cfg):
+        max_yaw = getattr(cfg, "verify_max_yaw_deg", None)
+        if max_yaw is not None:
+            return (
+                float(getattr(p_res, "tilt_diff_deg", p_res.rot_diff_deg)) <= cfg.verify_max_rot_deg
+                and float(getattr(p_res, "yaw_diff_deg", 0.0)) <= float(max_yaw)
+            )
+        return p_res.rot_diff_deg <= cfg.verify_max_rot_deg
 
     def _verify_and_refine(stage_name, cand_idx, p1, R_init, z_cam_asl, require_double_lock, verify_mode="raw"):
         cfg = C()
         T.append(("verify", stage_name, cand_idx, bool(require_double_lock)))
+        max_yaw_lim = float(getattr(cfg, "verify_max_yaw_deg", None) or 25.0)
+        use_p1_rot = bool(getattr(cfg, "s1_veto_use_p1_rot", False))
+
+        def _yaw_only_rot(p_obj, R_fallback):
+            """Keep clean IMU gravity-aligned pitch/roll; only borrow Pass-1 yaw on compass storms (>5 deg)."""
+            if not (use_p1_rot and p_obj is not None and p_obj.used_pnp):
+                return R_fallback
+            yd = float(getattr(p_obj, "yaw_diff_deg", 0.0))
+            if 5.0 < yd <= max_yaw_lim:
+                return body_to_ned(
+                    p_obj.yaw_pnp_deg,
+                    pitch_i + cfg.boresight_pitch_deg,
+                    roll_i + cfg.boresight_roll_deg,
+                ) @ R_BODY_FROM_CAM
+            return R_fallback
+
         if require_double_lock:
             alt_tol_m = cfg.verify_alt_abs_tol_m + cfg.verify_alt_rel_tol * float(alt_i)
-            if _ops_over(ops, 23.1):
+            if _ops_over(ops, 23.1, cfg):
                 return None
             q_views_15 = [modes[verify_mode], modes["ff_dde"]] if verify_mode not in ("raw", "ff_dde") else [modes["raw"], modes["ff_dde"]]
             q_views_10 = [modes["raw"], modes["ff_dde"]]
             p_ver, p_pol, ok_dl = None, None, False
             up_used, views_used = cfg.rc_up, q_views_15
             allow_up10 = stage_name in ("stage2a_ff065", "stage2a_raw065", "stage2c_quad_ff065")
+            is_quad = stage_name in ("stage2c_quad_ff065", "stage2d_quad_raw15")
+            min_dl_inl = int(getattr(cfg, "s2cd_verify_min_pnp_inliers", cfg.verify_min_pnp_inliers)) if is_quad else int(cfg.verify_min_pnp_inliers)
+            min_dl_occ = float(getattr(cfg, "s2cd_verify_min_grid_occ", cfg.verify_min_grid_occ)) if is_quad else float(cfg.verify_min_grid_occ)
+            max_reproj = float(cfg.verify_max_reproj_px) * s_cam
+            max_pol_px = float(cfg.verify_max_pol_px) * s_cam
+            rc_max_px = float(cfg.rc_max_reproj_px) * s_cam
             trials = [(cfg.rc_up, q_views_15)] + ([(1.0, q_views_10)] if allow_up10 else [])
             for ti, (try_up, try_views) in enumerate(trials):
-                if ti > 0 and _ops_over(ops, 22.4):
+                if ti > 0 and _ops_over(ops, 22.4, cfg):
                     break
-                if _ops_over(ops, 23.1):
+                if _ops_over(ops, 23.1, cfg):
                     break
                 if budget.late(stage_name + ":verify", "rc"):
                     break
@@ -551,15 +683,15 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     filter_threshold=0.05,
                 )
                 mark("t_rc_verify", t)
-                pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= cfg.verify_max_pol_px)
+                pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= max_pol_px)
                 ok_i = bool(
                     pv_i is not None and pv_i.used_pnp
-                    and pv_i.n_pnp_inliers >= cfg.verify_min_pnp_inliers
-                    and pv_i.reproj_med_px <= cfg.verify_max_reproj_px
+                    and pv_i.n_pnp_inliers >= min_dl_inl
+                    and pv_i.reproj_med_px <= max_reproj
                     and pol_px_ok
-                    and occ_i >= cfg.verify_min_grid_occ
+                    and occ_i >= min_dl_occ
                     and abs(pv_i.cam_agl_m - agl_exp_i) <= alt_tol_m
-                    and pv_i.rot_diff_deg <= cfg.verify_max_rot_deg
+                    and _rot_ok(pv_i, cfg)
                 )
                 T.append(("rc_verify", try_up, ok_i, None if pv_i is None else int(pv_i.n_pnp_inliers)))
                 if ok_i:
@@ -568,14 +700,14 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     break
             if not ok_dl:
                 return None
-            p_use = p_pol if (p_pol is not None and p_pol.used_pnp and p_pol.n_pnp_inliers >= 40 and p_pol.reproj_med_px <= cfg.rc_max_reproj_px) else p_ver
+            p_use = p_pol if (p_pol is not None and p_pol.used_pnp and p_pol.n_pnp_inliers >= 40 and p_pol.reproj_med_px <= rc_max_px) else p_ver
             R_clean = body_to_ned(yaw_i, pitch_i + cfg.boresight_pitch_deg, roll_i + cfg.boresight_roll_deg) @ R_BODY_FROM_CAM
             polish_passes = [(up_used, views_used, True)]
             if cfg.rc_polish_up > 0.0:
                 polish_passes.append((cfg.rc_polish_up, [modes["raw"], modes["ff_dde"]], False))
             for p_up, p_views, check_inl_frac in polish_passes:
                 budget_lim = 23.1 if p_up <= cfg.rc_up + 1e-3 else 23.0
-                if _ops_over(ops, budget_lim):
+                if _ops_over(ops, budget_lim, cfg):
                     break
                 kind = "rc" if p_up <= cfg.rc_up + 1e-3 else "rc20"
                 if budget.late(stage_name + ":polish", kind):
@@ -585,11 +717,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 else:
                     ops["rc_dual_up20"] += 1
                 z_clean = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p_use.est_lat, p_use.est_lon))) + float(alt_i)
+                R_pol_init = _yaw_only_rot(p_use, R_clean)
                 t = time.time()
                 _, p_clean, _, agl_exp_b = _pass2(
                     kind, matcher, maps, dem, p_views, q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
-                    p_use.est_lat, p_use.est_lon, R_clean, z_clean, cfg,
+                    p_use.est_lat, p_use.est_lon, R_pol_init, z_clean, cfg,
                     up_override=p_up, return_both_unstrat_and_strat=False,
                     filter_threshold=0.10,
                 )
@@ -599,12 +732,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     shift_b_m = geodesic_m(p_clean.est_lat, p_clean.est_lon, p_use.est_lat, p_use.est_lon)
                     max_shift_b_m = 15.0 + 0.05 * float(alt_i)
                     min_inl_b = max(60, int(0.5 * p_ver.n_pnp_inliers)) if check_inl_frac else 60
-                    max_px_b = min(cfg.rc_max_reproj_px, p_use.reproj_med_px + 0.10) if check_inl_frac else cfg.rc_max_reproj_px
+                    max_px_b = min(rc_max_px, p_use.reproj_med_px + 0.10 * s_cam) if check_inl_frac else rc_max_px
                     if (
                         p_clean.n_pnp_inliers >= min_inl_b
                         and p_clean.reproj_med_px <= max_px_b
                         and abs(p_clean.cam_agl_m - agl_exp_b) <= alt_tol_m
-                        and p_clean.rot_diff_deg <= cfg.verify_max_rot_deg
+                        and _rot_ok(p_clean, cfg)
                         and shift_b_m <= max_shift_b_m
                     ):
                         p_use = p_clean
@@ -618,16 +751,20 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             }
         else:
             s1_alt_tol_m = cfg.s1_veto_alt_abs_tol_m + cfg.s1_veto_alt_rel_tol * float(alt_i)
+            s1_max_px = float(cfg.s1_veto_max_reproj_px) * s_cam
+            rc_max_px = float(cfg.rc_max_reproj_px) * s_cam
+            s1_min_occ = float(getattr(cfg, "s1_veto_min_grid_occ", 0.0) or 0.0)
             if budget.late(stage_name + ":veto", "rc"):
                 return None
             ops["rc_dual"] += 1
             R_clean = body_to_ned(yaw_i, pitch_i + cfg.boresight_pitch_deg, roll_i + cfg.boresight_roll_deg) @ R_BODY_FROM_CAM
+            R_veto_init = _yaw_only_rot(p1, R_clean)
             z_clean = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p1.est_lat, p1.est_lon))) + float(alt_i)
             t = time.time()
-            p2_ver, p2, _, agl_exp2 = _pass2(
+            p2_ver, p2, occ2, agl_exp2 = _pass2(
                 "rc", matcher, maps, dem, [modes["raw"], modes["ff_dde"]], q_val, K,
                 yaw_i, pitch_i, roll_i, alt_i,
-                p1.est_lat, p1.est_lon, R_clean, z_clean, cfg,
+                p1.est_lat, p1.est_lon, R_veto_init, z_clean, cfg,
                 up_override=cfg.rc_up, return_both_unstrat_and_strat=True,
                 filter_threshold=0.10,
             )
@@ -635,7 +772,8 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             ok_s1_veto = bool(
                 p2_ver is not None and p2_ver.used_pnp
                 and p2_ver.n_pnp_inliers >= cfg.s1_veto_min_pnp_inliers
-                and p2_ver.reproj_med_px <= cfg.s1_veto_max_reproj_px
+                and p2_ver.reproj_med_px <= s1_max_px
+                and occ2 >= s1_min_occ
                 and abs(p2_ver.cam_agl_m - agl_exp2) <= s1_alt_tol_m
             )
             T.append(("veto", ok_s1_veto, None if p2_ver is None else int(p2_ver.n_pnp_inliers)))
@@ -644,17 +782,18 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             ok_ref = bool(
                 cfg.rc_enabled and p2 is not None and p2.used_pnp
                 and p2.n_pnp_inliers >= cfg.rc_min_inliers_refine
-                and p2.reproj_med_px <= cfg.rc_max_reproj_px
+                and p2.reproj_med_px <= rc_max_px
             )
             p_use = p2 if ok_ref else p2_ver
-            if cfg.rc_polish_up > 0.0 and not _ops_over(ops, 23.0) and not budget.late(stage_name + ":polish", "rc20"):
+            if cfg.rc_polish_up > 0.0 and not _ops_over(ops, 23.0, cfg) and not budget.late(stage_name + ":polish", "rc20"):
                 ops["rc_dual_up20"] += 1
                 z_clean2 = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p_use.est_lat, p_use.est_lon))) + float(alt_i)
+                R_pol2_init = _yaw_only_rot(p_use, R_clean)
                 t = time.time()
                 _, p_pol2, _, agl_exp_p2 = _pass2(
                     "rc20", matcher, maps, dem, [modes["raw"], modes["ff_dde"]], q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
-                    p_use.est_lat, p_use.est_lon, R_clean, z_clean2, cfg,
+                    p_use.est_lat, p_use.est_lon, R_pol2_init, z_clean2, cfg,
                     up_override=cfg.rc_polish_up, return_both_unstrat_and_strat=False,
                     filter_threshold=0.10,
                 )
@@ -665,9 +804,9 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     max_shift_p2_m = 15.0 + 0.05 * float(alt_i)
                     if (
                         p_pol2.n_pnp_inliers >= 60
-                        and p_pol2.reproj_med_px <= cfg.rc_max_reproj_px
+                        and p_pol2.reproj_med_px <= rc_max_px
                         and abs(p_pol2.cam_agl_m - agl_exp_p2) <= s1_alt_tol_m
-                        and p_pol2.rot_diff_deg <= cfg.verify_max_rot_deg
+                        and _rot_ok(p_pol2, cfg)
                         and shift_p2_m <= max_shift_p2_m
                     ):
                         p_use = p_pol2
@@ -795,9 +934,10 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     if out is not None:
                         return _fin(out)
 
-    # ---- BLOCK 3 (Stage 2b): Deeper coarse ranks #17..#20 (T9, T10) ----
-    if cfg.s2b_enabled and cfg.s2b_k_tail_max > cfg.s1_k:
-        for idx in range(cfg.s1_k, min(cfg.s2b_k_tail_max, len(cands_latlon))):
+    # ---- BLOCK 3 (Stage 2b): Deeper coarse ranks after Stage 1 (never re-running ranks already checked in Stage 1) ----
+    s2b_start = max(int(cfg.s1_k), len(s1_outs))
+    if cfg.s2b_enabled and cfg.s2b_k_tail_max > s2b_start:
+        for idx in range(s2b_start, min(cfg.s2b_k_tail_max, len(cands_latlon))):
             if not _start("stage2b_tail_raw", 1.0):
                 break
             la, lo = cands_latlon[idx]
@@ -809,17 +949,51 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 if out is not None:
                     return _fin(out)
 
-    # ---- BLOCK 4 (Stage 2c & 2d): 4-corner shifted crops (T10 only) ----
-    if cfg.s2c_enabled:
+    # ---- BLOCK 4 (Stage 2c & 2d): 4-corner shifted crops (T10; T11 gated by FOV-invariant footprint width or alt) ----
+    if cfg_fast is not None and not holder["fast"] and fast_left_s2 and budget.left() < fast_left_s2:
+        holder["cfg"], holder["fast"] = cfg_fast, "s2cd"
+        T.append(("fast", "s2cd"))
+    cfg = C()
+    s2cd_min_fp = float(getattr(cfg, "s2cd_min_footprint_m", 0.0) or 0.0)
+    s2cd_min_alt = float(getattr(cfg, "s2cd_min_alt_m", 0.0) or 0.0)
+    w_fp_m = float(alt_i) * float(q_val.shape[1]) / max(float(K[0, 0]), 1.0)
+    s2cd_gate_ok = (w_fp_m >= s2cd_min_fp) if s2cd_min_fp > 0.0 else (alt_i >= s2cd_min_alt)
+
+    def _start_quad(where, up, la, lo, sh_frac):
+        ck_q, _ = _quad_cache_key(la, lo, up, sh_frac)
+        if ck_q not in fcache["quad_patches"]:
+            return not budget.late(where + ":render", "render_quad", _match_kind(up), "rc")
+        return _start(where, up)
+
+    use_bigpatch_batch = bool(
+        getattr(cfg, "quad_bigpatch_batch", False)
+        and hasattr(matcher, "extract_bigpatch_corners")
+        and hasattr(matcher, "match_feats_batch")
+    )
+
+    if cfg.s2c_enabled and s2cd_gate_ok:
         stop_c = False
         for idx, (la, lo) in enumerate(cands_latlon[: cfg.s2c_k]):
-            if stop_c or _ops_over(ops, 22.9):
+            if stop_c or _ops_over(ops, 22.9, cfg):
                 break
-            if not _start("stage2c_quad_ff065", cfg.s2a_scale):   # before rendering the big patch
+            if not _start_quad("stage2c_quad_ff065", cfg.s2a_scale, la, lo, cfg.s2c_shift_frac):
                 break
+            batched = (
+                _match_quad_bigpatch_batch("s2c_quad", "ff_clahe", cfg.s2a_scale, la, lo, cfg.s2c_shift_frac, ft=0.05)
+                if use_bigpatch_batch else None
+            )
+            if batched is not None:
+                for la_s, lo_s, res, detail, geo_d in batched:
+                    fv = int(res["fail"])
+                    if fv >= 0 and (fv & ~9) == 0 and int(res["inliers"]) >= cfg.s2c_thr and math.isfinite(res["est_lat"]):
+                        p1, R_i, z_asl = _pass1(res, detail, geo_d, _get_nu("ff_clahe")["info"], K, la_s, lo_s, yaw_i, pitch_i, roll_i, alt_i, dem, cfg)
+                        out = _verify_and_refine("stage2c_quad_ff065", idx, p1, R_i, z_asl, require_double_lock=True, verify_mode="ff_clahe")
+                        if out is not None:
+                            return _fin(out)
+                continue
             slices = _get_quad_slices(la, lo, cfg.s2a_scale, cfg.s2c_shift_frac)
             for la_s, lo_s, sl_i, sl_m in slices:
-                if _ops_over(ops, 22.9):
+                if _ops_over(ops, 22.9, cfg):
                     break
                 if not _start("stage2c_quad_ff065", cfg.s2a_scale):
                     stop_c = True
@@ -832,16 +1006,29 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     if out is not None:
                         return _fin(out)
 
-    if cfg.s2d_enabled:
+    if cfg.s2d_enabled and s2cd_gate_ok:
         hit_deadline = False
         for idx, (la, lo) in enumerate(cands_latlon[: cfg.s2d_k]):
-            if hit_deadline or _ops_over(ops, 22.9):
+            if hit_deadline or _ops_over(ops, 22.9, cfg):
                 break
-            if not _start("stage2d_quad_raw15", cfg.s2d_scale):
+            if not _start_quad("stage2d_quad_raw15", cfg.s2d_scale, la, lo, cfg.s2d_shift_frac):
                 break
+            batched = (
+                _match_quad_bigpatch_batch("s2d_quad", "raw", cfg.s2d_scale, la, lo, cfg.s2d_shift_frac, ft=0.05)
+                if use_bigpatch_batch else None
+            )
+            if batched is not None:
+                for la_s, lo_s, res, detail, geo_d in batched:
+                    fv = int(res["fail"])
+                    if fv >= 0 and (fv & ~9) == 0 and int(res["inliers"]) >= cfg.s2d_thr and math.isfinite(res["est_lat"]):
+                        p1, R_i, z_asl = _pass1(res, detail, geo_d, _get_nu("raw")["info"], K, la_s, lo_s, yaw_i, pitch_i, roll_i, alt_i, dem, cfg)
+                        out = _verify_and_refine("stage2d_quad_raw15", idx, p1, R_i, z_asl, require_double_lock=True, verify_mode="raw")
+                        if out is not None:
+                            return _fin(out)
+                continue
             slices = _get_quad_slices(la, lo, cfg.s2d_scale, cfg.s2d_shift_frac)
             for la_s, lo_s, sl_i, sl_m in slices:
-                if _ops_over(ops, 22.9):
+                if _ops_over(ops, 22.9, cfg):
                     hit_deadline = True
                     break
                 if not _start("stage2d_quad_raw15", cfg.s2d_scale):
@@ -870,7 +1057,9 @@ def body_to_ned_q(yaw, pitch, roll):
     return query.body_to_ned(yaw, pitch, roll) @ query.R_BODY_FROM_CAM
 
 
-def _ops_over(ops, limit):
-    """His op-model limit (T_OPS_BUDGET): modelled Orin fine time > limit."""
+def _ops_over(ops, limit, cfg=None):
+    """His op-model limit (T_OPS_BUDGET): modelled Orin fine time > limit. Disabled when cfg.ops_budget_enabled=False."""
     from . import settings
+    if cfg is not None and not getattr(cfg, "ops_budget_enabled", True):
+        return False
     return bool(settings.T_OPS_BUDGET) and calibrated_orin_nx_15w_s(ops) > limit

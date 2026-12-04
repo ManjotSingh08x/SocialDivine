@@ -125,7 +125,7 @@ class _GraphedUnet:
 
 class DiskLG:
     def __init__(self, disk_weights, lg_ckpt, device="cuda", max_kp=2048, adaptive=True, filter_threshold=0.1,
-                 nms_window=5, det_thr=0.0, impl="ref", fp16=False):
+                 nms_window=5, det_thr=0.0, impl="ref", fp16=False, load_adaptive=True):
         self.device = torch.device(device)
         self.max_kp, self.nms_window, self.det_thr = int(max_kp), int(nms_window), float(det_thr)
         flags = set(str(impl).split("+"))
@@ -141,16 +141,20 @@ class DiskLG:
             conf.update(depth_confidence=-1, width_confidence=-1)
         if "lg16" in flags:
             conf["mp"] = True
-        self.lg = LightGlue(features=None, **conf)
         sd = torch.load(lg_ckpt, map_location="cpu", weights_only=False)
-        self.lg.load_state_dict(sd["lg"] if "lg" in sd else sd)  # strict: every tensor must be the trained one
-        self.lg = self.lg.to(self.device).eval()
+        lg_sd = sd["lg"] if "lg" in sd else sd
         self.ckpt_meta = {k: v for k, v in sd.items() if not isinstance(v, dict)} if isinstance(sd, dict) else {}
-        # stage-2 'up15_subpx' matcher (FINAL_JETSON_PIPELINE.md): same weights, all 9 layers (adaptive=False)
+        # stage-2 'up15_subpx' and T-tiers matcher: all 9 layers (adaptive=False)
         conf_full = dict(conf, depth_confidence=-1, width_confidence=-1)
         self.lg_full = LightGlue(features=None, **conf_full)
-        self.lg_full.load_state_dict(sd["lg"] if "lg" in sd else sd)
+        self.lg_full.load_state_dict(lg_sd)
         self.lg_full = self.lg_full.to(self.device).eval()
+        if load_adaptive:
+            self.lg = LightGlue(features=None, **conf)
+            self.lg.load_state_dict(lg_sd)  # strict: every tensor must be the trained one
+            self.lg = self.lg.to(self.device).eval()
+        else:
+            self.lg = self.lg_full
         self._unet = self.disk.unet
         if "fp16" in flags:
             self._unet16 = self.disk.unet.half().to(memory_format=torch.channels_last)
@@ -261,7 +265,11 @@ class DiskLG:
         sc = k.detection_logp.float()
         with self._amp(amp):
             if len(xy) == 0:
-                d = desc.new_zeros((0, 128))
+                d = desc.new_zeros((0, 128), dtype=torch.float32)
+            elif not subpixel:
+                # Direct integer gather: 0.5 MB instead of an 848 MB full-image desc.float() copy (bit-identical at integer px)
+                ix, iy = k.xys[:, 0].long(), k.xys[:, 1].long()
+                d = F.normalize(desc[0, :, iy, ix].T.float(), dim=-1)
             else:
                 wh = torch.tensor([W - 1, H - 1], device=xy.device, dtype=torch.float32)
                 kn = 2 * xy.float() / wh - 1
@@ -270,6 +278,128 @@ class DiskLG:
         f = {"keypoints": xy[None], "keypoint_scores": sc[None], "descriptors": d[None],
              "image_size": torch.tensor([[W, H]], device=x.device, dtype=torch.float32)}
         return drop_invalid(f, mask)
+
+    @torch.no_grad()
+    def extract_bigpatch_corners(self, img, mask, corners_xywh, amp=False, max_big_side=2560):
+        """Config I single-pass Big-Patch 1x DISK: run the U-Net ONCE on the big quad patch, gather descriptors at
+        integer keypoints, and slice top-max_kp features per corner (x0, y0, cw, ch) in corner-local coordinates.
+        Returns None if oversized/OOM so caller falls back cleanly to per-corner extraction."""
+        if img is None or mask is None or not np.any(mask):
+            return [None] * len(corners_xywh)
+        H, W = img.shape
+        if max(H, W) > int(max_big_side):
+            return None
+        try:
+            x = self._image(img, mask)
+            with self._amp(amp):
+                ph, pw = (-H) % 16, (-W) % 16
+                xp = F.pad(x, (0, pw, 0, ph)) if ph or pw else x
+                heat, desc = self.disk.heatmap_and_dense_descriptors(xp)
+                heat, desc = heat[..., :H, :W], desc[..., :H, :W]
+            det = heat.float()
+            k = heatmap_to_keypoints(det, n=None, window_size=self.nms_window, score_threshold=self.det_thr)[0]
+            all_xy = k.xys.float()
+            all_sc = k.detection_logp.float()
+            if len(all_xy):
+                ix, iy = k.xys[:, 0].long(), k.xys[:, 1].long()
+                all_d = F.normalize(desc[0, :, iy, ix].T.float(), dim=-1)
+                m_gpu = torch.from_numpy(np.ascontiguousarray(mask)).to(x.device)
+                vmask = m_gpu[iy.clamp(0, H - 1), ix.clamp(0, W - 1)]
+                all_xy, all_sc, all_d = all_xy[vmask], all_sc[vmask], all_d[vmask]
+            else:
+                all_d = torch.zeros((0, 128), device=x.device, dtype=torch.float32)
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return None
+            raise
+
+        out_feats = []
+        for x0, y0, cw, ch in corners_xywh:
+            if len(all_xy) == 0:
+                out_feats.append(None)
+                continue
+            in_box = (
+                (all_xy[:, 0] >= x0) & (all_xy[:, 0] < x0 + cw)
+                & (all_xy[:, 1] >= y0) & (all_xy[:, 1] < y0 + ch)
+            )
+            xy = all_xy[in_box].clone()
+            sc = all_sc[in_box]
+            d = all_d[in_box]
+            if len(xy) == 0:
+                out_feats.append(None)
+                continue
+            if len(xy) > self.max_kp:
+                top = torch.topk(sc, self.max_kp, sorted=False).indices
+                xy, sc, d = xy[top], sc[top], d[top]
+            xy[:, 0] -= float(x0)
+            xy[:, 1] -= float(y0)
+            out_feats.append({
+                "keypoints": xy[None],
+                "keypoint_scores": sc[None],
+                "descriptors": d[None],
+                "image_size": torch.tensor([[cw, ch]], device=x.device, dtype=torch.float32),
+            })
+        return out_feats
+
+    def match_feats_batch(self, q, s_list, filter_threshold=0.1, amp=False):
+        """Config I batched standard LightGlue (all 9 layers, zero Flash/CL16/TRT tricks): groups crops with identical
+        keypoint counts (typically all 4 quad corners at max_kp=2048 -> zero padding, mathematically identical to B=1)
+        into one batched forward pass; any shorter map-border corner runs cleanly without zero-padded ghost tokens."""
+        empty = lambda: {"p0": np.zeros((0, 2), np.float64), "p1": np.zeros((0, 2), np.float64),
+                         "scores": np.zeros((0,), np.float32)}
+        outs = [empty() for _ in s_list]
+        groups = {}
+        for i, sf in enumerate(s_list):
+            if sf is None:
+                continue
+            n = int(sf["keypoints"].shape[1])
+            if n < 4:
+                continue
+            groups.setdefault(n, []).append(i)
+        if not groups:
+            return outs
+        lg = self.lg_full
+        old_ft, old_mp = float(lg.conf.filter_threshold), lg.conf.mp
+        lg.conf.filter_threshold = float(filter_threshold)
+        lg.conf.mp = bool(amp)
+        try:
+            for _n, idxs in groups.items():
+                B = len(idxs)
+                if B == 1:
+                    i = idxs[0]
+                    with torch.inference_mode(), self._amp(amp):
+                        r = lg({"image0": q, "image1": s_list[i]})
+                    mt = r["matches"][0]
+                    outs[i] = {
+                        "p0": q["keypoints"][0][mt[:, 0]].cpu().numpy().astype(np.float64),
+                        "p1": s_list[i]["keypoints"][0][mt[:, 1]].cpu().numpy().astype(np.float64),
+                        "scores": r["scores"][0].cpu().numpy().astype(np.float32),
+                    }
+                    continue
+                q_b = {
+                    "keypoints": q["keypoints"].expand(B, -1, -1).contiguous(),
+                    "descriptors": q["descriptors"].expand(B, -1, -1).contiguous(),
+                    "image_size": q["image_size"].expand(B, -1).contiguous(),
+                }
+                s_b = {
+                    "keypoints": torch.cat([s_list[i]["keypoints"] for i in idxs], dim=0),
+                    "descriptors": torch.cat([s_list[i]["descriptors"] for i in idxs], dim=0),
+                    "image_size": torch.cat([s_list[i]["image_size"] for i in idxs], dim=0),
+                }
+                with torch.inference_mode(), self._amp(amp):
+                    r = lg({"image0": q_b, "image1": s_b})
+                for bi, orig_i in enumerate(idxs):
+                    mt = r["matches"][bi]
+                    outs[orig_i] = {
+                        "p0": q["keypoints"][0][mt[:, 0]].cpu().numpy().astype(np.float64),
+                        "p1": s_list[orig_i]["keypoints"][0][mt[:, 1]].cpu().numpy().astype(np.float64),
+                        "scores": r["scores"][bi].cpu().numpy().astype(np.float32),
+                    }
+            return outs
+        finally:
+            lg.conf.filter_threshold, lg.conf.mp = old_ft, old_mp
 
     def match_feats(self, q, s, filter_threshold=0.1, amp=False):
         """LightGlue (all 9 layers) on pre-extracted feature dicts = Manjot's cascade_v2_engine.match_preextracted_disk
