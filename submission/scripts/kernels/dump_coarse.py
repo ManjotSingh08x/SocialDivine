@@ -100,7 +100,7 @@ def main():
         t = time.perf_counter()
         picked = nms0(scores, e, n, tile_m, k)
         rec.time("nms_topk", time.perf_counter() - t)
-        rec.d.update(scores=scores, en=e, nn=n, tile_m=tile_m, pool=k, picked=picked)
+        rec.d.update(scores=scores, en=e, nn=n, tile_m=tile_m, nms_k=k, picked=picked)
         return picked
     sl.nms_topk = nms_topk
 

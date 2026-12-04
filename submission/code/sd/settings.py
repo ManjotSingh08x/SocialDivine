@@ -442,7 +442,12 @@ DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvM
 # equivalence test on real dumped inputs (tests/test_kernels_*.py) and the candidate-list check
 # (scripts/kernels/equiv_candidates.py) pass on the Orin. If the library is missing or does not match this torch,
 # sd.kernels.load() returns None and every call site keeps the Python path. Override: {"KERNELS.<name>": true}.
-KERNELS = {}
+# On (Orin, sm_87 .so shipped): 30/30 held-out rand42_test400 frames give identical rerank pools, DSMAC peaks and
+# candidates with these on vs off (scripts/kernels/equiv_candidates.py); coarse stage 48.8 -> 38.2 s over the 30.
+#   retrieval    CAEVL search: fused gather + fp16->fp32, C++ greedy NMS (bit-identical scores / picks, 8.2x)
+#   dsmac_peaks  DSMAC local-max NMS: van Herk window max on the GPU (bit-identical peaks, 18.9x)
+# Other GPUs (x86 twin: no sm build shipped) load nothing and keep the Python path.
+KERNELS = {"retrieval": True, "dsmac_peaks": True}
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                            # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
