@@ -4,7 +4,7 @@ Every public dataset, pretrained model and piece of third-party code used by the
 licence. This file replaces `midterm/DECLARATIONS.md` and the final-round draft on branch `final-improve`. The
 mid-term used only DINOv3 and XoFTR.
 
-The end-term solution is this packaging (`endterm/`, `code/run <ref> <input> <output>`) with the pipeline of branch
+The end-term solution is this team folder under kit `interface/SPEC.md` v3 (`code/run serve`, `code/preprocess`) with the pipeline of branch
 `disk-lg-jetson` (updated 2026-12-03):
 - **Coarse retrieval:** CAEVL, then DSMAC, then a CFOG/RIFT rerank (GPU, exact).
 - **Fine stage `FINE_SCHEDULE = "akul_final"`:**

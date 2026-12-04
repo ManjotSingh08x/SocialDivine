@@ -39,14 +39,27 @@ a homography scale near 1 and a rotation <= 30 deg (both images are north-up at 
 inside the crop, and the answer within 5.5 km of the search centre. Otherwise `no_match` with a best
 guess (not scored). A wrong answer costs -20, so tune these on a dev set with `tools/perturb_sc.py`.
 
-## Run (Jetson, from the kit root)
+## Run and freeze (kit `interface/SPEC.md` v3, end-term)
+
+Two images, each only the environment (`Dockerfile` = kit `starter/Dockerfile`); the harness mounts `code/` and
+`models/`. Load the published base on each machine first (`docker load -i uav-geoloc-base_*.tar.gz`).
 
 ```bash
-./setup_assets.sh                                   # in this folder, once
-docker build -t socialdivine:dev <this folder>      # needs uav-geoloc-base:jp6-arm64 loaded
-python3 harness/evaluate.py --image socialdivine:dev --code <this>/code --models <this>/models \
-    --preprocess <this>/preprocess --run-preprocess --map <map dir> --dataset <dataset>
+./setup_assets.sh && ./fetch_models.sh            # code/XoFTR and models/, once
+./build_image.sh jetson                            # on the Orin: team4389:dev, FROM uav-geoloc-base:jp6-arm64
+./build_image.sh x86                               # on an x86_64 + NVIDIA host: team4389:x86, FROM uav-geoloc-base:x86-twin
+python3 <kit>/harness/evaluate.py --image team4389:x86 --code code --models models \
+    --preprocess pre --run-preprocess --map <map dir> --dataset <dataset>   # then the Orin with the same pre/
+./freeze.sh <kit> <team_dir> team4389:dev team4389:x86                      # -> <team_dir>/frozen/
 ```
+
+Both images must be on the machine that runs `freeze.sh`. First submission: `frozen/` + `report/` on 6 December.
+Final: `frozen/`, `README.md`, `report/`, `presentation/` on 12 December 18:00.
+
+`code/preprocess` (no arguments) runs once on the GPU server, offline, and writes `/data/preprocess` plus
+`preprocess.log`. Development region (7 Cartosat-3 scenes, 72.9 GiB raw, 711,775 tiles): about 1 h 15 min on an
+H100 under shared load (pyramid 21 min, tiles and CAEVL descriptors 54 min), about 4.5 GiB of output (pyramid
+3.1 GiB, descriptors 1.4 GiB), 10 GiB peak RAM. The map is read from `/data/map` and not copied.
 
 Dev set with an evaluation-like search centre (the dev `lat_sc` equals the truth):
 

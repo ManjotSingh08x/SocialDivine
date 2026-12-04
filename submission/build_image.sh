@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Build and check the team image on the Jetson (run from this folder).
-#   ./build_image.sh [TAG]          default tag: team4389:dev
-# Needs uav-geoloc-base:jp6-arm64 loaded (docker load -i uav-geoloc-base_jp6-arm64.tar.gz).
+# Build and check a team image (interface/SPEC.md v3: two images, environment only; code/ and models/ are mounted).
+#   ./build_image.sh [jetson|x86] [TAG]     default: jetson, tag team4389:dev (jetson) / team4389:x86 (x86)
+# jetson: on the Orin, FROM uav-geoloc-base:jp6-arm64.  x86: on an x86_64 host with an NVIDIA GPU, FROM
+# uav-geoloc-base:x86-twin (CUDA 12.8, the Blackwell GPU server). Load the published base tar first (docker load).
 # Image names carry only the team code (mid-term rule: no institute name anywhere, labels included).
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-tag="${1:-team4389:dev}"
-docker image inspect uav-geoloc-base:jp6-arm64 >/dev/null || { echo "load the base image first" >&2; exit 1; }
-docker build -t "$tag" "$here"
-docker run --rm --runtime nvidia --network none --entrypoint python3 "$tag" /opt/base/first_boot_check.py
-docker run --rm --runtime nvidia --network none --entrypoint python3 "$tag" /opt/starter/gpu_check.py
+case "${1:-jetson}" in
+  jetson) base=uav-geoloc-base:jp6-arm64; plat=linux/arm64; gpu=(--runtime nvidia); tag="${2:-team4389:dev}"; scan= ;;
+  x86)    base=uav-geoloc-base:x86-twin;  plat=linux/amd64; gpu=(--gpus all);      tag="${2:-team4389:x86}"; scan=--scan ;;
+  *) echo "usage: $0 [jetson|x86] [TAG]" >&2; exit 2 ;;
+esac
+docker image inspect "$base" >/dev/null || { echo "load the base image $base first" >&2; exit 1; }
+docker buildx build --builder default --platform "$plat" --build-arg "BASE_IMAGE=$base" -t "$tag" --load "$here"
+docker run --rm "${gpu[@]}" --network none --entrypoint python3 "$tag" /opt/base/first_boot_check.py
+docker run --rm "${gpu[@]}" --network none --entrypoint python3 "$tag" /opt/starter/gpu_check.py $scan
 # the solution's own imports, against the mounted code (as the harness mounts it)
-docker run --rm --runtime nvidia --network none --read-only --tmpfs /tmp:size=1g,exec -e HOME=/tmp \
+docker run --rm "${gpu[@]}" --network none --read-only --tmpfs /tmp:size=8g,exec -e HOME=/tmp --shm-size=2g \
   -v "$here/code:/data/code:ro" -v "$here/models:/data/models:ro" --entrypoint python3 "$tag" -c "
 import sys; sys.path.insert(0, '/data/code')
 import rasterio, pyproj, transformers, kornia, einops, yacs, loguru, torch

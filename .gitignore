@@ -155,5 +155,3 @@ lwir_sat_out/
 __pycache__/
 *.pyc
 .pytest_cache/
-endterm/e2e/hosts.env
-endterm/e2e/runs/
