@@ -1,4 +1,4 @@
-"""Frame-level replay: Manjot's CascadeV2Runner.run_on_list (fine_ret_cascade_integration/cascade_v2_engine.py, his
+"""Frame-level replay: the team's CascadeV2Runner.run_on_list (fine_ret_cascade_integration/cascade_v2_engine.py, his
 matcher = fine_retrieval_exp FreLG fp16 / 9 layers, his DemSampler, fine_sweep evaluate_pair, cre.vendor.query) vs our
 port sd.ttiers.run_on_list (sd DiskLG, Localiser.evaluate_matches, query.prepare), on the SAME candidate lists:
 

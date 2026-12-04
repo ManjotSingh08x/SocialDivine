@@ -1,4 +1,4 @@
-"""Parity: the T-tier matcher path of sd.disklg.DiskLG (featnet_extract + match_feats, fp16 autocast) vs Manjot's
+"""Parity: the T-tier matcher path of sd.disklg.DiskLG (featnet_extract + match_feats, fp16 autocast) vs team's
 cascade_v2 harness matcher = fine_retrieval_exp/exp.py FreLG("disk", "disk", ckpt, adaptive=False, max_kp=2048,
 fp16=True, subpixel=False, disk_weights="epipolar") driven through cascade_v2_engine.extract_disk_features /
 match_preextracted_disk, on real pipeline pairs (query north-up image, satellite crop).

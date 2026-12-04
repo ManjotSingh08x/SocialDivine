@@ -1,4 +1,4 @@
-"""FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) == Manjot's cascade_v2 (fine_ret_cascade_integration, 0f1532d):
+"""FINE_SCHEDULE "t8" / "t9" / "t10" (sd/ttiers.py) == the team's cascade_v2 (fine_ret_cascade_integration, 0f1532d):
 
 - settings.T_TIERS == frozen/t8_t9_t10_test320_manifest.json "frozen_configs" (and his config_t8/9/10()), key for key;
   the tracked source files still have the manifest's sha256; dotted overrides change exactly one entry;

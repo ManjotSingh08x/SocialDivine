@@ -1,7 +1,7 @@
-"""Parity: Akul's reference DISK+LightGlue (fre.feats.load + fre.lgtrain.make_lg with pip kornia 0.9.2 / lightglue,
+"""Parity: the team's reference DISK+LightGlue (fre.feats.load + fre.lgtrain.make_lg with pip kornia 0.9.2 / lightglue,
 exactly FreLG of fine_retrieval_exp/exp.py) vs the vendored sd.disklg.DiskLG ("ref" and "fast"), on real pipeline pairs.
 
-PYTHONPATH=pkgs:rs:akul TORCH_HOME=torchhome python parity.py pairs.npz WEIGHTS_DIR [variant ...]
+PYTHONPATH=pkgs:rs:legacy TORCH_HOME=torchhome python parity.py pairs.npz WEIGHTS_DIR [variant ...]
 Reports, per pair and in total: keypoint sets / scores / descriptors of both images, match sets, match scores.
 """
 import os
@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.expanduser("~/SocialDivine-disk/submission/code"))
-from fre import feats, lgtrain  # noqa: E402  (Akul's working copy: disk_weights="epipolar")
+from fre import feats, lgtrain  # noqa: E402  (the team's working copy: disk_weights="epipolar")
 from sd.disklg import DiskLG  # noqa: E402
 
 pairs_path, wdir = sys.argv[1], sys.argv[2]

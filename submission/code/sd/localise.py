@@ -322,7 +322,7 @@ class Localiser:
             self.reranker = make_reranker(self.maps, device, self.cancel)
             self.dsmac = make_dsmac(self.maps, device, self.cancel)
         self.pnp = None
-        if settings.FINE_SCHEDULE == "akul_final" and settings.PNP:
+        if settings.FINE_SCHEDULE == "legacy_final" and settings.PNP:
             from .pnp import PnPRefiner
             self.pnp = PnPRefiner(log, index=self.index, preprocess_dir=pre)
         self.tdem = None
@@ -452,7 +452,7 @@ class Localiser:
         res["ok"] = not res["fail"]
         return res
 
-    # -- fine: FINE_SCHEDULE "akul_final" -------------------------------------------------------------------------
+    # -- fine: FINE_SCHEDULE "legacy_final" -------------------------------------------------------------------------
     def _geom(self, q, g, geom):
         qi = q["info"]
         ho, wo = qi["shape"]
@@ -481,9 +481,9 @@ class Localiser:
         return (k, r["inliers"], round(r.get("ratio", 0.0), 3), round(r.get("scale", 0.0), 3), round(r.get("rot", 0.0), 1),
                 r.get("fail", ["nofit"]), r.get("lat"), r.get("lon"))
 
-    def fine_akul(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
-        """Stage 1 DISK+LG (AKUL_S1_GEOM) first accept over the top AKUL_S1_K -> tier 2 -> stage 2 up15_subpx on the
-        top AKUL_S2_K (AKUL_S2_GEOM) first accept -> tier 2 -> stage 3 XoFTR on the top AKUL_S3_K (AKUL_S3_GEOM),
+    def fine_legacy(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
+        """Stage 1 DISK+LG (LEGACY_S1_GEOM) first accept over the top LEGACY_S1_K -> tier 2 -> stage 2 up15_subpx on the
+        top LEGACY_S2_K (LEGACY_S2_GEOM) first accept -> tier 2 -> stage 3 XoFTR on the top LEGACY_S3_K (LEGACY_S3_GEOM),
         fallback_pick; then (any answer) the REFIT crop and PnP. Returns the answer dict (ok=True) or the best
         rejected result, without the private keys."""
         disk, thr = self.matcher2, settings.MIN_INLIERS_DISK
@@ -493,10 +493,10 @@ class Localiser:
             return time.time() - t0 + slow > end or self.cancel.is_set()
 
         # stage 1
-        G1 = self._geom(q, g, settings.AKUL_S1_GEOM)
+        G1 = self._geom(q, g, settings.LEGACY_S1_GEOM)
         res1, slow = [], 0.0
-        for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.AKUL_S1_K]):
-            if late(slow, settings.DEADLINE_S - settings.AKUL_RESERVE_S):
+        for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.LEGACY_S1_K]):
+            if late(slow, settings.DEADLINE_S - settings.LEGACY_RESERVE_S):
                 info["stopped_at"] = k
                 break
             t = time.time()
@@ -512,16 +512,16 @@ class Localiser:
                 ans, by = r, "disk_lg"
                 break
         if ans is None and res1:
-            j, ratio = tier2_pick(res1, settings.AKUL_TIER2_THR, settings.AKUL_TIER2_MIN_RATIO)
+            j, ratio = tier2_pick(res1, settings.LEGACY_TIER2_THR, settings.LEGACY_TIER2_MIN_RATIO)
             info["tier2_ratio"] = None if ratio != ratio else round(ratio, 3)
             if j is not None:
                 ans, by = dict(res1[j], ok=True, fail=[]), "disk_lg_t2"
         # stage 2: up15_subpx
-        if ans is None and settings.AKUL_S2:
-            G2 = self._geom(q, g, settings.AKUL_S2_GEOM)
+        if ans is None and settings.LEGACY_S2:
+            G2 = self._geom(q, g, settings.LEGACY_S2_GEOM)
             res2, slow2 = [], 0.0
-            for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.AKUL_S2_K]):
-                if late(slow2, settings.DEADLINE_S - settings.AKUL_S3_RESERVE_S):
+            for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.LEGACY_S2_K]):
+                if late(slow2, settings.DEADLINE_S - settings.LEGACY_S3_RESERVE_S):
                     info["stopped_at_up"] = k
                     break
                 t = time.time()
@@ -537,15 +537,15 @@ class Localiser:
                     ans, by = r, "disk_lg_up15"
                     break
             if ans is None and res2:
-                j, ratio = tier2_pick(res2, settings.AKUL_TIER2_THR, settings.AKUL_TIER2_MIN_RATIO)
+                j, ratio = tier2_pick(res2, settings.LEGACY_TIER2_THR, settings.LEGACY_TIER2_MIN_RATIO)
                 if j is not None:
                     ans, by = dict(res2[j], ok=True, fail=[]), "disk_lg_up15_t2"
         # stage 3: XoFTR on the coarse top 4
         rejected = max(res1, key=lambda r: r["inliers"]) if res1 else None
         if ans is None:
-            G3 = self._geom(q, g, settings.AKUL_S3_GEOM)
+            G3 = self._geom(q, g, settings.LEGACY_S3_GEOM)
             res3, slow3 = [], 0.0
-            for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.AKUL_S3_K]):
+            for k, (lat_t, lon_t, _sc) in enumerate(cands[:settings.LEGACY_S3_K]):
                 if late(slow3, settings.DEADLINE_S):
                     info["stopped_at1"] = k
                     break
@@ -566,15 +566,15 @@ class Localiser:
                     pick = None
             if pick is not None:
                 ans, by = dict(res3[pick], ok=True, fail=[]), settings.MATCHER + "_fallback"
-        info.update(tried2=tried2, tried_up=tried_up, tried=tried, schedule="akul_final")
+        info.update(tried2=tried2, tried_up=tried_up, tried=tried, schedule="legacy_final")
         if settings.FALLBACK_STUDY:
             info["s3_study"] = self._fallback_study(meta, q, g, cands, lat_sc, lon_sc)
         if ans is None:
             return {k: v for k, v in rejected.items() if not k.startswith("_")} if rejected else None
         info["by"] = by
         final = ans
-        # Manjot T2: tight crop centred on the estimate, stage-1 matcher; replaces the estimate if it passes
-        # (Manjot ref_set = stage1 / stage2_up15 / stage3_xoftr answers; rescues are not refitted)
+        # T2: tight crop centred on the estimate, stage-1 matcher; replaces the estimate if it passes
+        # (team ref_set = stage1 / stage2_up15 / stage3_xoftr answers; rescues are not refitted)
         if settings.REFIT and not by.endswith("_t2") and not late(slow, settings.DEADLINE_S):
             GR = self._geom(q, g, settings.REFIT_GEOM)
             r = self._try(GR, ans["lat"], ans["lon"], disk, settings.REFIT_MIN_INLIERS, lat_sc, lon_sc, "refit")
@@ -584,7 +584,7 @@ class Localiser:
                 info["refit_shift_m"] = round(float(geo.haversine_m(r["lat"], r["lon"], ans["lat"], ans["lon"])), 2)
         out = {k: v for k, v in ans.items() if not k.startswith("_")}
         out.update(lat=final["lat"], lon=final["lon"], ok=True)
-        # Manjot T6: PnP on the final crop's inliers, below PNP_MAX_ALT_M
+        # T6: PnP on the final crop's inliers, below PNP_MAX_ALT_M
         if self.pnp is not None and q["agl"] < settings.PNP_MAX_ALT_M and "_p0" in final:
             t = time.time()
             G, lat_c, lon_c = final["_crop"]
@@ -623,12 +623,12 @@ class Localiser:
         consecutive coarse candidates (ranks 0-3, 4-7, ...), whatever the frame's own answer, and for each window's
         best valid candidate (ratio gate or not) the refit crop and PnP diagnostics. Windows without the right tile
         stand in for the Orin's frames whose truncated rerank left the right tile out of the top 4."""
-        G3 = self._geom(q, g, settings.AKUL_S3_GEOM)
+        G3 = self._geom(q, g, settings.LEGACY_S3_GEOM)
         GR = self._geom(q, g, settings.REFIT_GEOM)
         out = []
-        for w0 in range(0, min(len(cands), settings.FALLBACK_STUDY_K), settings.AKUL_S3_K):
+        for w0 in range(0, min(len(cands), settings.FALLBACK_STUDY_K), settings.LEGACY_S3_K):
             res = []
-            for k in range(w0, min(w0 + settings.AKUL_S3_K, len(cands))):
+            for k in range(w0, min(w0 + settings.LEGACY_S3_K, len(cands))):
                 r = self._try(G3, cands[k][0], cands[k][1], self.matcher, settings.FALLBACK_MIN_INLIERS, lat_sc,
                               lon_sc, "study")
                 if r is not None:
@@ -688,7 +688,7 @@ class Localiser:
         return self.tdem, True, "ok"
 
     def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
-        """Manjot's cascade_v2 tier FINE_SCHEDULE on our candidates (coarse order). Returns his output dict."""
+        """the team's cascade_v2 tier FINE_SCHEDULE on our candidates (coarse order). Returns his output dict."""
         from . import ttiers
         name = settings.FINE_SCHEDULE
         budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
@@ -755,8 +755,8 @@ class Localiser:
                 return "match", float(out["est_lat"]), float(out["est_lon"]), conf, info
             return "no_match", float(rlat), float(rlon), 0.0, info
 
-        if settings.MATCHER2 == "disk_lg" and settings.FINE_SCHEDULE == "akul_final":
-            best = self.fine_akul(meta, q, g, cands, lat_sc, lon_sc, t0, info)
+        if settings.MATCHER2 == "disk_lg" and settings.FINE_SCHEDULE == "legacy_final":
+            best = self.fine_legacy(meta, q, g, cands, lat_sc, lon_sc, t0, info)
             info["best"] = best
             conf = min(1.0, best["inliers"] / settings.STRONG_INLIERS) if best else 0.0
             if best is not None and "lat" in best and best["ok"]:
@@ -819,7 +819,7 @@ class Localiser:
                     best2 = dict(r2, rank=k, score=round(score, 4))
                     break
             # pass 2, only when pass 1 accepted nothing: MATCHER on the first FALLBACK_TOPK candidates (coarse order),
-            # all of them (no early stop), then Akul's ratio-gated max-inliers pick (fallback_pick)
+            # all of them (no early stop), then the team's ratio-gated max-inliers pick (fallback_pick)
             if best2 is None and crops:
                 res2 = []
                 for k in sorted(crops):

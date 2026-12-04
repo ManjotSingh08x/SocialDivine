@@ -12,7 +12,7 @@ Branch **`xeon-optimize`** is the head: every other branch merges into it. It st
 | Query preprocess | North-up warp, 256 px preview | `sd/query.py` | |
 | Encoder | **CAEVL** (Canny edges → CNN, trained on map tiles only) | `sd/caevl.py` | `RETRIEVAL_ENCODER` = `caevl` (default) \| `dinov3` (mid-term) |
 | Coarse ranking | Cosine in the 5 km disc, centred: tile − level mean, query − tuning-frame mean; NMS 0.5 tile. Tile descriptors held as float16 | `sd/localise.py`, `sd/centring.py` | `CENTRE_DESCRIPTORS`, `TOKENS_DTYPE`; query mean `sd/caevl_query_mean.json` |
-| DSMAC | Gradient-orientation FFT correlation of the frame over the whole search disc at ≥ 3.2 m/px (port of Manjot's `cre/dsmac.py`); its first 16 peaks are interleaved with the cosine list | `sd/dsmac.py` | `DSMAC_INTERLEAVE` 16 (0 = off), `DSMAC_MIN_GSD` 3.2 |
+| DSMAC | Gradient-orientation FFT correlation of the frame over the whole search disc at ≥ 3.2 m/px (port of the team's `cre/dsmac.py`); its first 16 peaks are interleaved with the cosine list | `sd/dsmac.py` | `DSMAC_INTERLEAVE` 16 (0 = off), `DSMAC_MIN_GSD` 3.2 |
 | Re-ranking | Pool of `RERANK_N`=128 reordered by equal-weight z(cosine, CFOG peak, RIFT inliers); first `TOP_K`=16 go on. Tiles rendered per batch; RIFT descriptors from integral images | `sd/rerank.py`, `sd/handcrafted.py` | `RERANK` = `handcrafted` \| `none`; `RERANK_SIGNALS`, `RERANK_WEIGHTS`, `RERANK_BUDGET_S` 6 |
 | Fine matching | **MINIMA SP+LightGlue** first (zero-shot); **XoFTR 640** if SP+LG does not accept. Satellite crop capped at 1280 px (960 px below 500 m) | `sd/models.py` (`MinimaMatcher`, `XoFTRMatcher`) | `SD_MATCHER2` = `sp_lg` \| `""`; `MATCH_LONG_SIDE` 1280, `MATCH_LONG_SIDE_LOW` (500 m, 960) |
 | Accept | MAGSAC homography; inliers ≥ 30 (each matcher), scale, rotation, inside, prior | `sd/localise.py` | `MIN_INLIERS`, `MIN_INLIERS2` |
@@ -33,11 +33,11 @@ The store is **Poseidon `/mnt/ironwolf4tb/socialdivine/models/`**, checked by `M
 | XoFTR 640 | `xoftr/weights_xoftr_640.ckpt` | `6e7f24e553f7` | kratos `~/ext/sd_final2/models/xoftr`, Jetson | Apache-2.0 |
 | MINIMA LightGlue (zero-shot) | `minima/minima_lightglue.pth` | `bd981be2f5e8` | kratos `~/ext/sd_final2/models/minima` | Apache-2.0 |
 | SuperPoint v1 | `minima/superpoint_v1.pth` | `52b670862964` | same | **non-commercial research only**: check against the rules |
-| CAEVL (all scenes, stage 2, patience 15) | `caevl/caevl.pt` (= `caevl_all_scenes_vicregl.pt`) | `23181069705b` | `chayan@192.168.184.71:~/work/caevl/share/caevl_cnn_weights/` | team's own weights (CC BY 4.0 paper, re-implemented) |
-| CAEVL, other checkpoints | `caevl/` (stage-1 AE, held-out model; Chayan's 180-frame query means, reference only, no `encoder` key) | see `caevl/MANIFEST.json` | same | |
+| CAEVL (all scenes, stage 2, patience 15) | `caevl/caevl.pt` (= `caevl_all_scenes_vicregl.pt`) | `23181069705b` | `${H100_HOST}:~/work/caevl/share/caevl_cnn_weights/` | team's own weights (CC BY 4.0 paper, re-implemented) |
+| CAEVL, other checkpoints | `caevl/` (stage-1 AE, held-out model; the team's 180-frame query means, reference only, no `encoder` key) | see `caevl/MANIFEST.json` | same | |
 | SP+LG fine-tuned | — | — | none yet; zero-shot SP+LG ships until one exists | |
 | DISK epipolar (official, frozen) | `disklg/epipolar-save.pth` | `6e0cf5df4aba` | kratos `~/disk_lg_weights`, Jetson `~/xo/models/disklg` | Apache-2.0 (cvlab-epfl/disk, via kornia) |
-| DISK-LightGlue retrained (Akul, run `lg_disk_epipolar_v1`, 67 % milestone) | `disklg/lg_disk_epipolar_v1_p67.pt` | `1a7a11913226` | kratos (Akul) `fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p67.pt`, Jetson `~/xo/models/disklg` | team's own weights (LightGlue code Apache-2.0) |
+| DISK-LightGlue retrained (run `lg_disk_epipolar_v1`, 67 % milestone) | `disklg/lg_disk_epipolar_v1_p67.pt` | `1a7a11913226` | kratos `fine_retrieval_exp/runs/lg_disk_epipolar_v1/ckpt_p67.pt`, Jetson `~/xo/models/disklg` | team's own weights (LightGlue code Apache-2.0) |
 
 ## Final numbers for this branch (`xeon-integrate`, 28 Nov)
 
@@ -80,7 +80,7 @@ R@1 by band: 0–300 m 0.818, 300–1000 m 0.900, 1000–2000 m 0.698, ≥ 2000 
 - **0–300 m:** 12 of 88 frames never have the right tile in the pool.
 - **Above 1000 m:** the tile is in the pool (98–100%) but often not first.
 
-MixVPR (`mixvpr_all_scenes_vicregl.pt`, Akul) in the same coarse stage, query edges chosen on tune100: test400 R@1 0.772,
+MixVPR (`mixvpr_all_scenes_vicregl.pt`) in the same coarse stage, query edges chosen on tune100: test400 R@1 0.772,
 R@16 0.922, R@32 0.938, R@128 0.955. Against CAEVL, paired at R@1 it gained 17 frames and lost 20. That is level or
 slightly below, so CAEVL stays (PR #8 comment).
 
@@ -91,7 +91,7 @@ changes one thing from the row above. Runs are in the Orin's `~/xo/runs/<name>/`
 
 | Run | Change | Points | Accuracy | Mean / max s per frame | Memory peak |
 |---|---|---|---|---|---|
-| `new_real400` | DSMAC + Manjot's row-I weights, TOP_K 16, 27 s | 1804 | 0.451 | – / 29.5 | 14.2 GB |
+| `new_real400` | DSMAC + the team's row-I weights, TOP_K 16, 27 s | 1804 | 0.451 | – / 29.5 | 14.2 GB |
 | `eq_real400` | equal rerank weights (chosen on tune100), 29 s | 1852 | 0.463 | 17.2 / 29.5 | 14.5 GB |
 | `fast16_real400` | faster rerank (integral-image RIFT, per-batch tiles), float16, supervisor | 1872 | 0.468 | 17.1 / 29.5 | 15.5 GB |
 | `g32_real400` | DSMAC at ≥ 3.2 m/px | 1897 | 0.474 | 15.8 / 27.8 | 9.9 GB |
@@ -147,13 +147,13 @@ kratos once the code is in, then end to end on the Orin.
 | From | What came in | Commit |
 |---|---|---|
 | `midterm-final` 7f4c68e | Base (mid-term freeze) | — |
-| `goku` 258f597 (Chayan) | CAEVL encoder and switch, `fine_tuning/caevl/`, fine-matching bench. `models.py` keeps the freeze's `finetune.json` path | dfffb1d |
+| `goku` 258f597 | CAEVL encoder and switch, `fine_tuning/caevl/`, fine-matching bench. `models.py` keeps the freeze's `finetune.json` path | dfffb1d |
 | new | CAEVL centring with a per-encoder query mean (`tools/query_mean.py`) | 27f0754 |
 | new (port of goku's dev rerank) | CFOG+RIFT rerank in serve, torch on the GPU; 128 candidates in 3.4 s on kratos | 7ec18b1 |
 | `final-improve` 3f2e495 | SP+LG → XoFTR cascade and vendored `code/MINIMA`; TOP_K and deadline left at the freeze values | 50017c7 |
 | `midterm_presubmit` 5673a47 (Spoctic47) | Rerank study tools only (`zero_shot_mean_ranking/`). Not taken: the parallel `submission/code/solution` pipeline | 6f7f948 |
 | #2 `synthetic-thermal` | Synthetic thermal frame generator (test data only) | 6808abb |
-| #3 `coarse-explore-sync` (Manjot) | Fusion sweep, DSMAC study, CAEVL study, synced to this branch | c44a15c |
+| #3 `coarse-explore-sync` | Fusion sweep, DSMAC study, CAEVL study, synced to this branch | c44a15c |
 | PR stack, in order: #4 `dsmac-port` → #6 `tokens-f16` → #7 `topk-32` | #4: DSMAC in serve, windowed render, deadlines, fast rerank, DSMAC ≥ 3.2 m/px, matcher crops 1280/960, and #5 `serve-supervisor` (merged into #4, a8e5886). #6: float16 tile descriptors. #7: `configs/` presets | open |
 | Waiting | A fine-tuned SP+LG later replaces the zero-shot weights | |
 | Skipped | `pipe`, `jetson-submission`, `tile-compression-bench`, `pipeline-monitor`, `drone-encoder-profiling`, `laabhanvi` (already in the base); `Blastoise`, `aandhiiz`, `thermalgen_branch` (old experiments, 5–8 Nov); `cre-sccloc` (folded into 3ef7cf0) | |
