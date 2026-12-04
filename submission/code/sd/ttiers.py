@@ -16,7 +16,7 @@ t8_t9_t10_test320_manifest.json). Function for function:
   prepare_undistorted_modes             prepare_modes             takes our query.prepare output (same undistortion,
                                                                   K and valid mask) instead of re-reading the image
   prepare_northup_query                 same name                 localise.match_geom (== geometry.match_geometry, test_
-                                                                  akul_final) + the same resize, no settings patching
+                                                                  legacy_final) + the same resize, no settings patching
   solve_northup_candidate               same name                 Localiser.evaluate_matches(min_inliers=20) mapped to
                                                                   his evaluate_pair bitmask (B_INLIERS 1, B_SCALE 2,
                                                                   B_ROT 4, B_INSIDE 8, B_PRIOR 16; no fit = -2)

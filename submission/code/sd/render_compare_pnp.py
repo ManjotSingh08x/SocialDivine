@@ -1,4 +1,4 @@
-# Vendored from fine_ret_cascade_integration/render_compare_pnp.py (Manjot, 0f1532d, sha256 5a31ef11...).
+# Vendored from fine_ret_cascade_integration/render_compare_pnp.py (0f1532d, sha256 5a31ef11...).
 # Only change: "from pnp_pose import" -> "from .pnp_pose import" (package import; tests/test_ttiers.py checks the rest).
 #!/usr/bin/env python3
 """Vectorized Fixed-Point Satellite-on-DEM Perspective Projection + Spatially Stratified Free-Z MAP-PnP (T8/T9/T10).

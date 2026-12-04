@@ -14,7 +14,7 @@ The default (no file) is the best configuration measured so far. Use one with
 | `topk32.json` | TOP_K 32 with DSMAC at 1.6 m/px and 960 px crops (the `fast32_real400` configuration) | 1872, 0 wrong, 20.0 s/frame mean (`fast32_real400`) |
 | `xeon_optimize.json` | the old head-branch pipeline: no DSMAC, TOP_K 16, float32 tiles, 960 px crops, 24 s | 1877 on kratos (not measured on the Orin) |
 | `xeon_optimize_dsmac.json` | the old pipeline + the DSMAC coarse search (1.6 m/px), 29 s | not yet measured on the Orin |
-| `dsmac_rowI.json` | default with Manjot's fusion_sweep row-I weights (pipe/CFOG/RIFT 0.1/0.8/0.1) | 1804 with the slower rerank, 27 s (`new_real400`) |
+| `dsmac_rowI.json` | default with the team's fusion_sweep row-I weights (pipe/CFOG/RIFT 0.1/0.8/0.1) | 1804 with the slower rerank, 27 s (`new_real400`) |
 
 Code-only speed-ups (windowed map render, RIFT descriptors from integral images, tiles rendered per rerank batch)
 give the same output as before and have no switch. The serve supervisor (`code/run serve`) is not a setting.

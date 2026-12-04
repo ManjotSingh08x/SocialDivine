@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Laptop side. Colab is the FALLBACK trainer: the shared H100 server (chayan@192.168.184.71) keeps the training while
+# Laptop side. Colab is the FALLBACK trainer: the shared H100 server (${H100_HOST}) keeps the training while
 # it is healthy; only if it fails does this poll Colab (H100 > A100 > G4, every 15 min, colab_takeover.sh) and resume
 # from the latest 5 % checkpoint on Drive. Also survives Colab's per-session lifetime limit: if the Colab session
 # disappears before CHAIN_DONE, the H100 check runs again and, if needed, a new Colab GPU takes over.
@@ -7,7 +7,7 @@
 #   setsid nohup bash colab/colab_keeper.sh > ~/.cache/socialdivine_colab_pack/colab_keeper.log 2>&1 &
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 S=fre-colab-gpu
-H100=chayan@192.168.184.71
+H100="${H100_HOST:?set H100_HOST=user@host}"
 STALE_MIN="${STALE_MIN:-60}"
 say() { echo "$(date '+%F %T') keeper: $*"; }
 h100_healthy() {

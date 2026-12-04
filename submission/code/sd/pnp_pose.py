@@ -1,4 +1,4 @@
-# Vendored from fine_ret_cascade_integration/pnp_pose.py (Manjot, origin/fine_ret_cascade 83dcee1); only change:
+# Vendored from fine_ret_cascade_integration/pnp_pose.py (origin/fine_ret_cascade 83dcee1); only change:
 # the scipy import moved into the map_pnp/fixed_z branch (the deployed mode pnp_lm is OpenCV-only; no scipy on the Orin).
 #!/usr/bin/env python3
 """Calibrated 6-DoF PnP + DEM pose solver for fine_ret_cascade_integration.
