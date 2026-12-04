@@ -36,7 +36,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 # FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
 # DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
 # candidate before the next one), kept for comparison only.
-FINE_SCHEDULE = "t9"          # | "t8" | "t9" | "t10" | "t11" (T_TIERS below; DISK+LG only) | "two_pass" | "interleave"
+FINE_SCHEDULE = "t11"          # | "t8" | "t9" | "t10" | "t11" (T_TIERS below; DISK+LG only) | "two_pass" | "interleave"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
 # Pass 2 decision = Akul's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
@@ -144,24 +144,28 @@ T_TIERS = {
             # Pokhran self-supervised calibration (manifest t10_pokhran_calibration, full tune, zero GT): drone-specific
             "boresight_pitch_deg": 0.525, "boresight_roll_deg": -0.212, "focal_scale": 0.9758, "takeoff_dem_m": None,
             "p1_inv_st": 1500.0},
-    # T11: zero-hardcode T9 base + Rung 4 (stage2c_quad_ff065) & Rung 5 (stage2d_quad_raw15) enabled at higher
-    # altitudes (alt >= s2cd_min_alt_m = 800 m). Keeps T9 verification gates and zero Pokhran sensor calibration.
+    # T11: zero-hardcode T9 base + Rung 4 (stage2c_quad_ff065) & Rung 5 (stage2d_quad_raw15) gated by camera-invariant
+    # ground footprint width (W_fp >= 1250 m, matching ~800 m AGL on Pokhran), pre-freeze unseen-drone/map hardening
+    # (A1-A6c), and Config I logical speedups (int_gather + single-pass Big-Patch 1x DISK + batched B=4 standard LG)
+    # enabling Stage-1 K=24 / Stage-2a=10 / Stage-2b=28 well inside the 30 s Orin NX 15W wall-clock budget.
     "t11": {"name": "T11", "crop_margin": 0.1, "match_long_side": 1440,
-            "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 0.0,
+            "s1_k": 24, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 1.5,
             "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
             "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
-            "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
+            "s2b_enabled": True, "s2b_k_tail_max": 28, "s2b_thr": 55,
             "s2c_enabled": True, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
             "s2d_enabled": True, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
-            "s2cd_min_alt_m": 800.0,
+            "s2cd_min_alt_m": 0.0, "s2cd_min_footprint_m": 1250.0, "s2c_render_at_own_scale": True,
+            "quad_bigpatch_batch": True, "ops_budget_enabled": False,
             "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
             "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
             "rc_min_inliers_refine": 40,
             "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
-            "s1_veto_alt_rel_tol": 0.2,
+            "s1_veto_alt_rel_tol": 0.2, "s1_veto_min_grid_occ": 0.25, "s1_veto_use_p1_rot": True,
             "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
             "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
-            "verify_max_rot_deg": 7.0,
+            "verify_max_rot_deg": 7.0, "verify_max_yaw_deg": 25.0, "pnp_max_shift_rel_alt": 0.25,
+            "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
             "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
             "p1_inv_st": 600.0},
 }
@@ -181,15 +185,13 @@ T_OPS_BUDGET = True
 # mandatory veto / verification pass that does not fit rejects the candidate; an optional polish pass that does not
 # fit is skipped. Costs = the slowest measured so far in this frame, these priors (s) before the first measurement
 # (his Orin model: render 145 ms + DISK 65/131/161 + LG 70/93/93; projection pass 700 ms, at 2.0x 800 ms; x1.5).
-T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "rc": 1.05, "rc20": 1.2}
-# Fast fallback (off unless set): run tier T_FAST_TIER instead of FINE_SCHEDULE when the time left at the start of the
-# fine stage is below T_FAST_MIN_LEFT_S, and switch the stages after stage 1 (+ B_INSIDE) to T_FAST_TIER's (its
-# stage-2 blocks, verification bounds and polish) when the time left there is below T_FAST_MIN_LEFT_S2_S. Meant for
-# "t9" with "t8" as the fast path (his Orin model, worst-case fine time T9 13.9 s vs T8 7.9 s). The fast tier must use
-# the same checkpoint as FINE_SCHEDULE (one LightGlue in memory). None / 0 = that check is off.
-T_FAST_TIER = None                   # e.g. "t8"
+T_PASS2_MAX_RENDER_PX = 960          # cap Pass-2 Sat-on-DEM render long side (identity on 320x256, prevents HD OOM)
+T_PASS2_MAX_POLISH_PX = 1152         # cap Pass-2 2.0x polish long side (identity on 320x256, safe on 640x512/1280x1024)
+T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "rc": 1.05, "rc20": 1.2, "render_quad": 2.0}
+# Fast fallback: run tier T_FAST_TIER ("t9") instead of T11 when coarse/S1 leaves too little time for quad fallbacks.
+T_FAST_TIER = "t9"                   # fallback tier when time left < T_FAST_MIN_LEFT_S / T_FAST_MIN_LEFT_S2_S (None = off)
 T_FAST_MIN_LEFT_S = 14.0
-T_FAST_MIN_LEFT_S2_S = 8.0
+T_FAST_MIN_LEFT_S2_S = 10.0
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")
 
@@ -233,7 +235,7 @@ SEARCH_RADIUS_M = 5000.0             # SPEC: the true position is within 5 km of
 SEARCH_MARGIN_M = 500.0
 # Candidates passed to fine matching (budget permitting). 16 (mid-term: 8): 440 held-out frames, fp16, Orin:
 # 868 -> 1020 points from K = 8 to 16, 0 wrong; worst image 23.6 s. Fits the 24 s deadline only with fp16 XoFTR.
-TOP_K = 16                           # candidates offered to fine matching. Orin, 400 real frames: 16 and 32 both 1872 points, 0 wrong; 16 averages 17.1 s/frame vs 20.0 s
+TOP_K = 24                           # candidates offered to fine matching (T11 + Config I runs K=24 / S2a=10 / S2b=28 under ~19.2 s worst-case on Orin 15W)
                                      # Orin, 400 real frames, TOP_K 16: unanswered frames tried all 16 and stopped at
                                      # a median 19.6 s of the 30 s. DSMAC pool R@16 0.915 -> R@32 0.955 (test400).
                                      # final-improve: 16 -> 32 with 27 s took the 440 held-out 1722 -> 1902, 0 wrong.
@@ -397,6 +399,8 @@ HARD_DEADLINE_S = 29.5               # code/run answers by this (no_match if not
 
 # ---- host memory on the Orin (sd/hostmem.py; no setting here changes a computed value) ----------------------------
 MAP_PAGECACHE_DROP = True            # after each frame drop the map GeoTIFFs' cached pages (NvMap ENOMEM, stalls)
+MMAP_PAGECACHE_DROP_AVAIL_MB = 5120  # also evict mmap pyramid/*.npy & tokens.npy page cache when MemAvailable < this MiB
+MAP_MAX_OPEN_FILES = 32              # per-MapSet (per-thread) rasterio LRU handle cap (avoids EMFILE on >=85-scene maps)
 NUMPY_HUGEPAGE = False               # numpy's MADV_HUGEPAGE on big arrays: direct compaction stalls of 10-20 s
 PYRAMID_IN_RAM = False               # 10,000 km2-safe default: keep pyramids memory-mapped (16.3 GiB at 10k km2
                                      # would OOM a 16 GB Orin NX if read into RAM; set True only on small dev maps)

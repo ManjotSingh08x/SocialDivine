@@ -310,7 +310,7 @@ class GPUEncoderReplica:
                     )
                 self.model = self.model.eval().to(self.device)
                 self.dim = int(self.model.latent)
-            self.retrieval_encoder_tag = "caevl"
+            self.retrieval_encoder_tag = "mixvpr" if (encoder_kind == "mixvpr" or self.arch == "mixvpr") else "caevl"
             self.needs_canny = True
             self.canny_scale = 1
             return

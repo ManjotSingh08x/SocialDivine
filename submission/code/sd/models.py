@@ -388,7 +388,16 @@ def warmup(encoder, matcher, log=print):
     rng = np.random.default_rng(0)
     a = rng.random((256, 320), dtype=np.float32)
     b = rng.random((640, 640), dtype=np.float32)
-    matcher(a, np.ones(a.shape, bool), b, np.ones(b.shape, bool))
+    ma, mb = np.ones(a.shape, bool), np.ones(b.shape, bool)
+    is_ttier = settings.FINE_SCHEDULE in settings.T_TIERS
+    if is_ttier and hasattr(matcher, "featnet_extract") and hasattr(matcher, "match_feats"):
+        amp = bool(settings.T_DISK_AMP)
+        fa = matcher.featnet_extract(a, ma, subpixel=False, amp=amp)
+        fb = matcher.featnet_extract(b, mb, subpixel=False, amp=amp)
+        matcher.match_feats(fa, fb, filter_threshold=0.10, amp=amp)
+        matcher.featnet_extract(a, ma, subpixel=True, amp=amp)
+    else:
+        matcher(a, ma, b, mb)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     log(f"warm-up {time.time() - t:.1f} s")

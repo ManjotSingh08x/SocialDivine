@@ -12,6 +12,7 @@ MAX_NATIVE_DECIMATION). Coarser crops come from the uint8 pyramid that
 code/preprocess writes, because a decimated read of a 0.3 m GeoTIFF
 without overviews touches every source pixel.
 """
+from collections import OrderedDict
 import json
 import math
 import os
@@ -29,13 +30,57 @@ CTRL = 17  # control points per axis for the crop -> map pixel mapping
 
 
 def grey_bands(ds):
-    """1-based band indexes averaged into one grey channel."""
+    """1-based band indexes averaged into one grey channel (handles 1-band, 2-band Gray+Alpha, RGB, and multispectral)."""
     if ds.count == 1:
         return [1]
     ci = {c: i + 1 for i, c in enumerate(ds.colorinterp)}
     if all(c in ci for c in (ColorInterp.red, ColorInterp.green, ColorInterp.blue)):
         return [ci[ColorInterp.red], ci[ColorInterp.green], ci[ColorInterp.blue]]
-    return [1, 2, 3]
+    if ds.count == 2:
+        if len(ds.colorinterp) >= 2 and ds.colorinterp[1] in (ColorInterp.alpha, ColorInterp.undefined):
+            return [1]
+        return [1, 2]
+    return list(range(1, min(ds.count, 3) + 1))
+
+
+def alpha_band(ds):
+    """1-based index of an explicit alpha band if present, else None."""
+    for i, c in enumerate(ds.colorinterp, 1):
+        if c == ColorInterp.alpha:
+            return i
+    return None
+
+
+class _DatasetLRU:
+    """Per-MapSet (per-thread) bounded LRU of open rasterio handles to prevent EMFILE on >= 85-scene maps."""
+
+    def __init__(self, max_open=32):
+        self.max_open = max(1, int(max_open))
+        self._handles = OrderedDict()
+
+    def get(self, path):
+        ds = self._handles.get(path)
+        if ds is not None and not ds.closed:
+            self._handles.move_to_end(path)
+            return ds
+        ds = rasterio.open(path)
+        self._handles[path] = ds
+        self._handles.move_to_end(path)
+        while len(self._handles) > self.max_open:
+            _, old = self._handles.popitem(last=False)
+            try:
+                old.close()
+            except Exception:
+                pass
+        return ds
+
+    def close_all(self):
+        for ds in self._handles.values():
+            try:
+                ds.close()
+            except Exception:
+                pass
+        self._handles.clear()
 
 
 def _interp_weights(n, lo=0, hi=None):
@@ -60,20 +105,34 @@ _U8_LUT = np.concatenate([[0.0], (np.arange(1, 256) - 1) / 254]).astype(np.float
 
 
 class MapSource:
-    """One GeoTIFF of /data/map plus its stretch and (optional) pyramid."""
+    """One GeoTIFF of /data/map plus its stretch and (optional) pyramid.
 
-    def __init__(self, path, stretch=None, pyramid=None, pyramid_in_ram=None):
+    GeoTIFF handles are opened lazily through an optional per-MapSet LRU (`_lru`) so multi-scene 10,000 km2 maps
+    never exhaust Linux's default `ulimit -n = 1024` across concurrent render threads.
+    """
+
+    def __init__(self, path, stretch=None, pyramid=None, pyramid_in_ram=None, _lru=None, _meta=None):
         self.path = path
         self.pyramid_paths = dict(pyramid or {})
-        self.ds = rasterio.open(path)
-        self.bands = grey_bands(self.ds)
-        self.nodata = self.ds.nodata
-        self.crs = self.ds.crs
-        self.inv = ~self.ds.transform
-        w, s, e, n = transform_bounds(self.crs, geo.WGS84, *self.ds.bounds, densify_pts=21)
-        self.bounds_wgs84 = (w, s, e, n)
-        self.stretch = stretch or compute_stretch(self.ds, self.bands, self.nodata)
+        self._lru = _lru
+        self._own_ds = None
+        if _meta is not None:
+            (self.width, self.height, self.bands, self.alpha_idx, self.nodata,
+             self.crs, self.inv, self.bounds_wgs84, self.stretch) = _meta
+        else:
+            with rasterio.open(path) as ds:
+                self.width = int(ds.width)
+                self.height = int(ds.height)
+                self.bands = grey_bands(ds)
+                self.alpha_idx = alpha_band(ds)
+                self.nodata = ds.nodata
+                self.crs = ds.crs
+                self.inv = ~ds.transform
+                w, s, e, n = transform_bounds(self.crs, geo.WGS84, *ds.bounds, densify_pts=21)
+                self.bounds_wgs84 = (w, s, e, n)
+                self.stretch = stretch or compute_stretch(ds, self.bands, self.nodata, alpha_idx=self.alpha_idx)
         use_ram = settings.PYRAMID_IN_RAM if pyramid_in_ram is None else bool(pyramid_in_ram)
+        self.pyramid_in_ram = use_ram
         self.pyramid = {}  # factor -> (H/f, W/f) uint8 (np.memmap, or in RAM); 0 = no data, 1..255 = 0..1
         for f, p in (pyramid or {}).items():
             if os.path.isfile(p):
@@ -86,15 +145,36 @@ class MapSource:
                 else:
                     self.pyramid[int(f)] = np.load(p, mmap_mode="r")
 
+    @property
+    def ds(self):
+        if self._lru is not None:
+            return self._lru.get(self.path)
+        if self._own_ds is None or self._own_ds.closed:
+            self._own_ds = rasterio.open(self.path)
+        return self._own_ds
+
+    def _meta_tuple(self):
+        return (self.width, self.height, self.bands, self.alpha_idx, self.nodata,
+                self.crs, self.inv, self.bounds_wgs84, self.stretch)
+
     # -- reading -----------------------------------------------------------
     def _native(self, c0, r0, c1, r1, q):
         """Grey float [0,1] + valid of native window [c0,c1) x [r0,r1), decimated by integer q."""
+        ds = self.ds
         win = Window(c0, r0, c1 - c0, r1 - r0)
         oh, ow = max(1, math.ceil((r1 - r0) / q)), max(1, math.ceil((c1 - c0) / q))
-        data = self.ds.read(self.bands, window=win, out_shape=(len(self.bands), oh, ow),
-                            resampling=Resampling.average if q > 1 else Resampling.nearest).astype(np.float32)
-        valid = data[0] != (self.nodata if self.nodata is not None else 0)
-        grey = data.mean(axis=0)
+        resamp = Resampling.average if q > 1 else Resampling.nearest
+        data = ds.read(self.bands, window=win, out_shape=(len(self.bands), oh, ow), resampling=resamp).astype(np.float32)
+        valid = np.isfinite(data[0])
+        if self.nodata is not None:
+            if np.isfinite(self.nodata):
+                valid &= data[0] != float(self.nodata)
+        elif self.alpha_idx is not None:
+            a = ds.read(self.alpha_idx, window=win, out_shape=(oh, ow), resampling=Resampling.nearest)
+            valid &= a > 0
+        else:
+            valid &= data[0] != 0
+        grey = data[0] if len(self.bands) == 1 else data.mean(axis=0)
         lo, hi = self.stretch
         img = np.clip((grey - lo) / (hi - lo), 0, 1)
         img[~valid] = 0
@@ -110,12 +190,12 @@ class MapSource:
         x, y = geo.local_to_crs(east, north, lat0, lon0, self.crs)
         col, row = self.inv * (np.asarray(x), np.asarray(y))  # continuous, pixel centre at k + 0.5
         cmin, cmax, rmin, rmax = col.min(), col.max(), row.min(), row.max()
-        if cmax < 0 or rmax < 0 or cmin > self.ds.width or rmin > self.ds.height:
+        if cmax < 0 or rmax < 0 or cmin > self.width or rmin > self.height:
             return None, None
         # native source pixels per output pixel
         s = max(float(np.hypot(col[0, -1] - col[0, 0], row[0, -1] - row[0, 0])) / max(w - 1, 1), 1e-9)
         c0, r0 = max(0, int(math.floor(cmin)) - 2), max(0, int(math.floor(rmin)) - 2)
-        c1, r1 = min(self.ds.width, int(math.ceil(cmax)) + 3), min(self.ds.height, int(math.ceil(rmax)) + 3)
+        c1, r1 = min(self.width, int(math.ceil(cmax)) + 3), min(self.height, int(math.ceil(rmax)) + 3)
         if c1 <= c0 or r1 <= r0:
             return None, None
         factors = [f for f in self.pyramid if f <= s]
@@ -166,23 +246,38 @@ class MapSource:
 class MapSet:
     """All map files. Crops that cross files are filled from the next file where the first has no data."""
 
-    def __init__(self, sources):
+    def __init__(self, sources, max_open_files=32):
         self.sources = sources
+        self._lru = _DatasetLRU(max_open=max_open_files)
+        for s in self.sources:
+            if s._lru is None:
+                s._lru = self._lru
 
     def drop_page_cache(self):
         """Drop the map files' pages from the kernel's page cache (sd/hostmem.py, MAP_PAGECACHE_DROP)."""
         from .hostmem import drop_file_cache
         drop_file_cache([s.path for s in self.sources])
 
-    def clone(self):
-        """The same maps through new dataset handles (a rasterio handle must not be shared between threads); the
-        read-only pyramid memmaps are shared, not re-opened (file descriptors). Renders are identical to this set's."""
+    def mmap_pyramid_paths(self):
+        """Paths of all memmapped (not RAM-loaded) pyramid .npy files across all sources."""
         out = []
         for s in self.sources:
-            c = MapSource(s.path, s.stretch)
-            c.pyramid, c.pyramid_paths = s.pyramid, s.pyramid_paths
+            if not getattr(s, "pyramid_in_ram", False):
+                for p in s.pyramid_paths.values():
+                    if os.path.isfile(p):
+                        out.append(p)
+        return out
+
+    def clone(self):
+        """The same maps through a fresh thread-private dataset LRU (a rasterio handle must not be shared between
+        threads); read-only pyramid memmaps and cached scene metadata are shared with zero extra open FDs at clone."""
+        lru = _DatasetLRU(max_open=self._lru.max_open)
+        out = []
+        for s in self.sources:
+            c = MapSource(s.path, s.stretch, _lru=lru, _meta=s._meta_tuple())
+            c.pyramid, c.pyramid_paths, c.pyramid_in_ram = s.pyramid, s.pyramid_paths, s.pyramid_in_ram
             out.append(c)
-        return MapSet(out)
+        return MapSet(out, max_open_files=self._lru.max_open)
 
     @classmethod
     def from_index(cls, index, map_dir=None, preprocess_dir=None):
@@ -198,10 +293,13 @@ class MapSet:
                 use_ram = False
                 print(f"WARNING: map pyramid total {total_bytes / (1024 * 1024):.0f} MiB exceeds "
                       f"PYRAMID_IN_RAM_MAX_MB ({cap_mb} MiB); using mmap_mode='r'", file=sys.stderr, flush=True)
+        max_open = int(getattr(settings, "MAP_MAX_OPEN_FILES", 32))
+        lru = _DatasetLRU(max_open=max_open)
         out = []
         for m, pyr in zip(index["maps"], pyrs):
-            out.append(MapSource(os.path.join(map_dir, m["file"]), tuple(m["stretch"]), pyr, pyramid_in_ram=use_ram))
-        return cls(out)
+            out.append(MapSource(os.path.join(map_dir, m["file"]), tuple(m["stretch"]), pyr,
+                                 pyramid_in_ram=use_ram, _lru=lru))
+        return cls(out, max_open_files=max_open)
 
     def render(self, lat0, lon0, gsd, w, h):
         with diag.Read("render", (round(float(gsd), 3), w, h)):
@@ -228,13 +326,21 @@ class MapSet:
         return img, valid
 
 
-def compute_stretch(ds, bands, nodata, percentiles=None):
+def compute_stretch(ds, bands, nodata, percentiles=None, alpha_idx=None):
     """Global (lo, hi) of the grey channel from a <= 4096 px decimated read."""
     lo_p, hi_p = percentiles or settings.STRETCH_PERCENTILES
     scale = min(1.0, 4096 / max(ds.width, ds.height))
     oh, ow = max(1, int(ds.height * scale)), max(1, int(ds.width * scale))
     small = ds.read(bands, out_shape=(len(bands), oh, ow), resampling=Resampling.nearest).astype(np.float64)
-    valid = small[0] != (nodata if nodata is not None else 0)
+    valid = np.isfinite(small[0])
+    if nodata is not None:
+        if np.isfinite(nodata):
+            valid &= small[0] != float(nodata)
+    elif alpha_idx is not None:
+        a = ds.read(alpha_idx, out_shape=(oh, ow), resampling=Resampling.nearest)
+        valid &= a > 0
+    else:
+        valid &= small[0] != 0
     grey = small.mean(axis=0)[valid]
     if grey.size == 0:
         raise ValueError(f"{ds.name}: no valid pixels")
