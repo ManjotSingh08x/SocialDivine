@@ -620,6 +620,79 @@ def test_zero_personal_names_in_t12():
     print(f"[PASS] Zero-personal-name linter: scanned {len(py_files)} files ({[p.name for p in py_files]}), 0 violations")
 
 
+# ---------------------------------------------------------------------------
+# Test 7: Speedup-Kernels Toggle & T9 / T9+ / T12 / T12+ Presets
+# ---------------------------------------------------------------------------
+
+def test_kernel_mode_and_quad_presets():
+    """Verify set_kernel_mode toggles settings.KERNELS cleanly and T9/T9+/T12/T12+ presets match spec."""
+    orig_kernels = dict(getattr(sd_settings, "KERNELS", {})) if isinstance(getattr(sd_settings, "KERNELS", None), dict) else None
+    try:
+        st_off = t12.set_kernel_mode(False)
+        required_keys = {"requested", "loaded", "arch", "retrieval_active", "dsmac_peaks_active", "error"}
+        assert required_keys.issubset(st_off.keys()), f"Missing telemetry keys: {required_keys - set(st_off.keys())}"
+        assert st_off["requested"] is False
+        assert st_off["retrieval_active"] is False and st_off["dsmac_peaks_active"] is False
+        assert sd_settings.KERNELS["retrieval"] is False and sd_settings.KERNELS["dsmac_peaks"] is False
+
+        st_on = t12.set_kernel_mode(True)
+        assert required_keys.issubset(st_on.keys())
+        assert st_on["requested"] is True
+        assert sd_settings.KERNELS["retrieval"] is True and sd_settings.KERNELS["dsmac_peaks"] is True
+        assert st_on["retrieval_active"] == bool(st_on["loaded"])
+        assert st_on["dsmac_peaks_active"] == bool(st_on["loaded"])
+
+        # Toggle back off to verify clean round-trip
+        st_off2 = t12.set_kernel_mode(False)
+        assert st_off2["requested"] is False
+        assert sd_settings.KERNELS["retrieval"] is False and sd_settings.KERNELS["dsmac_peaks"] is False
+    finally:
+        if orig_kernels is not None:
+            sd_settings.KERNELS = orig_kernels
+
+    expected = {
+        "T9": {
+            "base_tier": "t9", "use_kernels": False,
+            "b1_erode": False, "b2_sweep_k": 1, "b3_flatfield": False, "b4_flyable_dem": False,
+            "b6_stage2e": False, "b7_patch_polish": False, "b11_polish_view_carryover": False,
+            "opt_rc_qfeat_cache": False, "opt_share_b7_render": False,
+        },
+        "T9+": {
+            "base_tier": "t9", "use_kernels": True,
+            "b1_erode": False, "b2_sweep_k": 1, "b3_flatfield": False, "b4_flyable_dem": False,
+            "b6_stage2e": False, "b7_patch_polish": False, "b11_polish_view_carryover": False,
+            "opt_rc_qfeat_cache": True, "opt_share_b7_render": False,
+        },
+        "T12": {
+            "base_tier": "t11", "use_kernels": False,
+            "b1_erode": True, "b2_sweep_k": 9, "b3_flatfield": True, "b4_flyable_dem": True,
+            "b6_stage2e": True, "b7_patch_polish": True, "b11_polish_view_carryover": True,
+            "opt_rc_qfeat_cache": False, "opt_share_b7_render": False,
+        },
+        "T12+": {
+            "base_tier": "t11", "use_kernels": True,
+            "b1_erode": True, "b2_sweep_k": 9, "b3_flatfield": True, "b4_flyable_dem": True,
+            "b6_stage2e": True, "b7_patch_polish": True, "b11_polish_view_carryover": True,
+            "opt_rc_qfeat_cache": True, "opt_share_b7_render": True,
+        },
+    }
+    for name, exp_flags in expected.items():
+        cfg = t12.make_config(name)
+        assert cfg["id"] == name
+        for k, v in exp_flags.items():
+            assert cfg[k] == v, f"Preset {name}: expected {k}={v!r}, got {cfg[k]!r}"
+
+    # Verify overrides still work cleanly on top of quad presets
+    cfg_ov = t12.make_config("T12+", b2_sweep_k=6, b6_max_try=2)
+    assert cfg_ov["use_kernels"] is True and cfg_ov["base_tier"] == "t11"
+    assert cfg_ov["b2_sweep_k"] == 6 and cfg_ov["b6_max_try"] == 2
+
+    print(
+        f"[PASS] Kernel mode & T9/T9+/T12/T12+ presets: toggle False->True->False verified "
+        f"(arch={st_on['arch']}, loaded={st_on['loaded']}), all 4 quad presets exact"
+    )
+
+
 def main():
     tests = [
         test_b1_gen4_border_erosion,
@@ -628,6 +701,7 @@ def main():
         test_b4_gen3_flyable_dem_agl,
         test_b7_gen1_synthetic_3d_dem_patch_polish,
         test_zero_personal_names_in_t12,
+        test_kernel_mode_and_quad_presets,
     ]
     failed: List[Tuple[str, Exception]] = []
     for fn in tests:

@@ -24,6 +24,8 @@ Modes (`--mode`):
   - `full_ladder`  : Uncapped accuracy + latency + peak unified RAM across `C0, C1, C2_best, C3, C4, C5, C6, C7`.
   - `opt_ablation` : Paired before-vs-after benchmark of `OPT-1..8` on 30 hard + 30 easy frames confirming
                      latency/RAM savings and numerical/answer parity.
+  - `kernel_quad`  : Uncapped 400-frame `test400` regression parity & 11-stage latency benchmark of
+                     `T9` vs `T9+` vs `T12` vs `T12+` verifying `sd/kernels/lib/_sdk_sm87.so` + `OPT-1..8`.
 """
 from __future__ import annotations
 
@@ -44,6 +46,7 @@ import csv
 import datetime
 import gc
 import glob
+import hashlib
 import json
 import math
 import platform
@@ -111,8 +114,26 @@ STAGE_KEYS = (
     "b7_patch_polish",
     "total",
 )
+STAGE_KEYS_11 = (
+    "prepare",
+    "caevl_encode",
+    "caevl_search_nms",
+    "flatfield",
+    "dsmac_fft",
+    "dsmac_peaks",
+    "rerank",
+    "t_fine_base",
+    "b6_stage2e",
+    "b7_patch_polish",
+    "total",
+)
 LADDER_DEFAULT = ("C0", "C1", "C2_best", "C3", "C4", "C5", "C6", "C7")
+KERNEL_QUAD_ARMS = ("T9", "T9+", "T12", "T12+")
 DEFAULT_SWEEP_KS = (1, 3, 5, 6, 9, 15)
+
+
+def _safe_file_tag(cfg_id: str) -> str:
+    return str(cfg_id).replace("+", "plus").replace("/", "_").replace(" ", "_")
 
 
 def altitude_band(alt_m: float) -> str:
@@ -154,9 +175,18 @@ def summarize_dist(values: Sequence[float]) -> Dict[str, Optional[float]]:
     }
 
 
+_HOME_PATH_RE = re.compile(r"/home/[^/\s'\"`]+/")
+
+
+def _redact_home_paths(text: str) -> str:
+    return _HOME_PATH_RE.sub("~/", text)
+
+
 def _safe_json(obj: Any) -> Any:
-    if obj is None or isinstance(obj, (bool, int, str)):
+    if obj is None or isinstance(obj, (bool, int)):
         return obj
+    if isinstance(obj, str):
+        return _redact_home_paths(obj)
     if isinstance(obj, float):
         return None if (math.isnan(obj) or math.isinf(obj)) else round(obj, 6)
     if isinstance(obj, np.integer):
@@ -172,20 +202,18 @@ def _safe_json(obj: Any) -> Any:
         return {str(k): _safe_json(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_safe_json(x) for x in obj]
-    return str(obj)
+    return _redact_home_paths(str(obj))
 
 
 def _neutral_path_str(p: Any) -> str:
-    """Redact user-home path prefixes so outputs never leak host usernames."""
+    """Return a clean repo-relative or tail path label that never leaks host usernames or dotfiles."""
     s = str(p)
     parts = Path(s).parts
     for anchor in ("coarse-retrieval-explore", "submission", "T12", "data", "opt"):
         if anchor in parts:
             idx = parts.index(anchor)
             return "/" + "/".join(parts[idx:]) if s.startswith("/") and anchor in ("data", "opt") else "/".join(parts[idx:])
-    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "home":
-        return "~/" + "/".join(parts[3:])
-    return s
+    return "/".join(parts[-2:]) if len(parts) >= 2 else Path(s).name
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +359,32 @@ def _probe_jetson_gpu_cores() -> Dict[str, Any]:
     return info
 
 
+def probe_sdk_kernels() -> Dict[str, Any]:
+    """Inspect shipped `sd/kernels/lib/_sdk_sm87.so` and `BUILD.json` without mutating settings."""
+    info: Dict[str, Any] = {
+        "sm87_so_exists": False,
+        "sm87_so_bytes": 0,
+        "sm87_so_sha256_16": None,
+        "current_arch": None,
+        "build_meta": None,
+    }
+    try:
+        from sd import kernels as sd_kernels
+        info["current_arch"] = sd_kernels.arch_tag()
+        sm87_path = Path(sd_kernels.lib_path("sm87"))
+        if sm87_path.is_file():
+            data = sm87_path.read_bytes()
+            info["sm87_so_exists"] = True
+            info["sm87_so_bytes"] = len(data)
+            info["sm87_so_sha256_16"] = hashlib.sha256(data).hexdigest()[:16]
+        build_json = sm87_path.parent / "BUILD.json"
+        if build_json.is_file():
+            info["build_meta"] = json.loads(build_json.read_text(encoding="utf-8"))
+    except Exception as exc:
+        info["probe_error"] = repr(exc)
+    return info
+
+
 def collect_hardware_telemetry() -> Dict[str, Any]:
     """Auto-detect Jetson Orin NX power mode, GPU cores/SMs, RAM, CPUs, and SD_* env paths."""
     tegra_release = _read_text("/etc/nv_tegra_release")
@@ -404,6 +458,7 @@ def collect_hardware_telemetry() -> Dict[str, Any]:
             "cv2": cv2.__version__,
             "numpy": np.__version__,
         },
+        "sd_kernels": probe_sdk_kernels(),
         "env": {
             "SD_MAP": _neutral_path_str(os.environ.get("SD_MAP", settings.MAP_DIR)),
             "SD_PREPROCESS": _neutral_path_str(os.environ.get("SD_PREPROCESS", settings.PREPROCESS_DIR)),
@@ -721,6 +776,136 @@ def build_opt_ablation_configs(
     return [c_no_opts, c_opt1_5, c_opt1_6, c_opt1_7, c_opt1_8]
 
 
+_MANIFEST_T12_HPARAM_KEYS = (
+    "base_tier",
+    "b1_erode",
+    "b2_sweep_k",
+    "b2_max_disc_px",
+    "b3_flatfield",
+    "b4_flyable_dem",
+    "b6_stage2e",
+    "b6_local_k",
+    "b6_max_try",
+    "b6_local_sweep_k",
+    "b6_min_inl",
+    "b6_max_reproj",
+    "b7_patch_polish",
+    "b7_up",
+    "b7_grid_n",
+    "b7_patch_frac",
+    "b7_search_px",
+    "b7_min_score",
+    "b7_min_valid",
+    "b7_min_inl_frac",
+    "b7_max_reproj",
+    "b7_min_occ",
+    "b11_polish_view_carryover",
+)
+
+
+def load_t12_manifest(manifest_path: Path) -> Dict[str, Any]:
+    """Load and SHA-256-verify `frozen_t12_manifest.json` for finalized T12 hyperparameters."""
+    raw_text = manifest_path.read_text(encoding="utf-8")
+    m = json.loads(raw_text)
+    file_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+    recorded_sha = m.get("sha256")
+    verified = False
+    if recorded_sha and all(k in m for k in ("base_tier", "selected_config", "ladder_configs")):
+        payload = {
+            "base_tier": m["base_tier"],
+            "selected_config": m["selected_config"],
+            "ladder_configs": m["ladder_configs"],
+        }
+        canonical = json.dumps(_safe_json(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        computed = hashlib.sha256(canonical).hexdigest()
+        if computed != recorded_sha:
+            # Also try unrounded raw JSON canonical hash in case manifest used float precision verbatim
+            canonical_raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            computed_raw = hashlib.sha256(canonical_raw).hexdigest()
+            if computed_raw != recorded_sha:
+                raise ValueError(
+                    f"Manifest SHA-256 mismatch at {_neutral_path_str(manifest_path)}: "
+                    f"recorded={recorded_sha} != computed={computed}"
+                )
+        verified = True
+
+    src_cfg: Dict[str, Any] = {}
+    if isinstance(m.get("selected_config"), dict):
+        src_cfg = m["selected_config"]
+    elif isinstance(m.get("ladder_configs"), dict) and isinstance(m["ladder_configs"].get("C7"), dict):
+        src_cfg = m["ladder_configs"]["C7"]
+    elif isinstance(m.get("config"), dict):
+        src_cfg = m["config"]
+    elif isinstance(m, dict):
+        src_cfg = m
+
+    hparams = {k: src_cfg[k] for k in _MANIFEST_T12_HPARAM_KEYS if k in src_cfg}
+    return {
+        "manifest_path": _neutral_path_str(manifest_path),
+        "manifest_sha256": recorded_sha or file_sha256,
+        "manifest_file_sha256": file_sha256,
+        "manifest_verified": verified,
+        "hparams": hparams,
+    }
+
+
+def build_kernel_quad_configs(
+    c2_best_k: int = 9,
+    max_disc_px: Optional[int] = None,
+    manifest_info: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Build the 4 sequential arms for `--mode kernel_quad`: `T9`, `T9+`, `T12`, `T12+`.
+
+    - `T9`   : Frozen T9 baseline, `set_kernel_mode(False)`, OPTs OFF.
+    - `T9+`  : Frozen T9 + `sd.kernels` (`set_kernel_mode(True)`) + OPT-5 (`opt_rc_qfeat_cache=True`).
+    - `T12`  : Finalized T12 hyperparameters, `set_kernel_mode(False)`, OPT-1/2/5/6/7/8 OFF.
+    - `T12+` : Finalized T12 hyperparameters + `sd.kernels` (`set_kernel_mode(True)`) + OPT-1..8 ON.
+    """
+    t12_hparams: Dict[str, Any] = {
+        "b2_sweep_k": int(c2_best_k),
+        "b2_max_disc_px": max_disc_px,
+    }
+    if manifest_info and isinstance(manifest_info.get("hparams"), dict):
+        t12_hparams.update(manifest_info["hparams"])
+
+    c_t9 = tb.make_config("T9")
+    c_t9["opt_use_opt2"] = False
+    c_t9["opt_use_opt3"] = False
+    c_t9["opt_use_opt4_or_7"] = "none"
+    c_t9["opt_use_opt6"] = False
+    c_t9["opt_use_opt8"] = False
+
+    c_t9p = tb.make_config("T9+")
+    c_t9p["opt_use_opt2"] = False
+    c_t9p["opt_use_opt3"] = False
+    c_t9p["opt_use_opt4_or_7"] = "none"
+    c_t9p["opt_use_opt6"] = False
+    c_t9p["opt_use_opt8"] = False
+
+    c_t12 = tb.make_config("T12", **t12_hparams)
+    c_t12["use_kernels"] = False
+    c_t12["opt_rc_qfeat_cache"] = False
+    c_t12["opt_share_b7_render"] = False
+    c_t12["opt_use_opt2"] = False
+    c_t12["opt_use_opt3"] = True
+    c_t12["opt_use_opt4_or_7"] = "opt4"
+    c_t12["opt_use_opt6"] = False
+    c_t12["opt_use_opt8"] = False
+
+    c_t12p = tb.make_config("T12+", **t12_hparams)
+    c_t12p["use_kernels"] = True
+    c_t12p["opt_rc_qfeat_cache"] = True
+    c_t12p["opt_share_b7_render"] = True
+    c_t12p["opt_use_opt2"] = True
+    c_t12p["opt_use_opt3"] = True
+    c_t12p["opt_use_opt4_or_7"] = "opt7"
+    c_t12p["opt_use_opt6"] = True
+    c_t12p["opt_use_opt8"] = True
+
+    return [c_t9, c_t9p, c_t12, c_t12p]
+
+
 def _orient_scores_sweep_opt4_safe(
     I: torch.Tensor,
     Vi: torch.Tensor,
@@ -784,6 +969,14 @@ def _orient_scores_sweep_opt4_safe(
     return best / torch.sqrt(e_i), valid_frac, best_idx
 
 
+def _sdk_kernel_enabled(name: str) -> bool:
+    try:
+        from sd import kernels as sd_kernels
+        return bool(sd_kernels.enabled(name))
+    except Exception:
+        return False
+
+
 def _run_dsmac_dispatch(
     dsmac_runner: Any,
     q_for_dsmac: Dict[str, Any],
@@ -793,35 +986,88 @@ def _run_dsmac_dispatch(
     k: int,
     cfg_t12: Dict[str, Any],
 ) -> Tuple[List[Tuple[float, float, float]], Dict[str, Any]]:
-    """Run DSMAC honoring `opt_use_opt4_or_7` (`none` | `naive` | `opt4` | `opt7`)."""
+    """Run DSMAC honoring `opt_use_opt4_or_7` (`none` | `naive` | `opt4` | `opt7`) and `sd.kernels.dsmac_peaks`.
+
+    Populates exact CUDA-synchronized `dsmac_fft_s`, `dsmac_peaks_s`, and `dsmac_peaks_kernel_used` in `dinfo`.
+    """
     mode = str(cfg_t12.get("opt_use_opt4_or_7", "opt7"))
     erode = bool(cfg_t12.get("b1_erode", False))
     sweep_k = int(cfg_t12.get("b2_sweep_k", 1))
     max_disc_px = cfg_t12.get("b2_max_disc_px")
+    use_kernels = bool(cfg_t12.get("use_kernels", False))
+
+    peak_meta = {"peaks_s": 0.0, "kernel_used": False}
+    t_all_0 = time.perf_counter()
 
     if mode == "opt7" and (erode or sweep_k > 1):
-        return lo.run_dsmac_t12_opt7(
-            dsmac_runner, q_for_dsmac, g, lat_sc, lon_sc, k,
-            erode_border=erode, sweep_k=sweep_k, max_disc_px=max_disc_px,
-        )
-    if mode == "none" or (not erode and sweep_k == 1):
-        return tb.run_dsmac_t12(
-            dsmac_runner, q_for_dsmac, g, lat_sc, lon_sc, k,
-            erode_border=False, sweep_k=1, max_disc_px=max_disc_px,
-        )
+        orig_pk = lo.peaks_chunked_opt7
 
-    # `naive` (no OPT-4/OPT-7) or `opt4` (OPT-4 without OPT-7)
-    orig_fn = tb.orient_scores_sweep_opt
-    tb.orient_scores_sweep_opt = (
-        lo.orient_scores_sweep_naive_ref if mode == "naive" else _orient_scores_sweep_opt4_safe
-    )
-    try:
-        return tb.run_dsmac_t12(
-            dsmac_runner, q_for_dsmac, g, lat_sc, lon_sc, k,
-            erode_border=erode, sweep_k=sweep_k, max_disc_px=max_disc_px,
-        )
-    finally:
-        tb.orient_scores_sweep_opt = orig_fn
+        def _timed_peaks_opt7(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k_in: int, *, chunk_rows: int = 512):
+            if S.is_cuda:
+                torch.cuda.synchronize()
+            t_p0 = time.perf_counter()
+            if use_kernels and S.is_cuda and _sdk_kernel_enabled("dsmac_peaks"):
+                res = sd_dsmac.peaks(S, ok, nms_px, k_in)
+                peak_meta["kernel_used"] = True
+            else:
+                res = orig_pk(S, ok, nms_px, k_in, chunk_rows=chunk_rows)
+            if S.is_cuda:
+                torch.cuda.synchronize()
+            peak_meta["peaks_s"] = time.perf_counter() - t_p0
+            return res
+
+        lo.peaks_chunked_opt7 = _timed_peaks_opt7
+        try:
+            out, dinfo = lo.run_dsmac_t12_opt7(
+                dsmac_runner, q_for_dsmac, g, lat_sc, lon_sc, k,
+                erode_border=erode, sweep_k=sweep_k, max_disc_px=max_disc_px,
+            )
+        finally:
+            lo.peaks_chunked_opt7 = orig_pk
+    else:
+        orig_sd_peaks = sd_dsmac.peaks
+
+        def _timed_sd_peaks(S: torch.Tensor, ok: torch.Tensor, nms_px: float, k_in: int):
+            if S.is_cuda:
+                torch.cuda.synchronize()
+            t_p0 = time.perf_counter()
+            peak_meta["kernel_used"] = bool(use_kernels and S.is_cuda and _sdk_kernel_enabled("dsmac_peaks"))
+            res = orig_sd_peaks(S, ok, nms_px, k_in)
+            if S.is_cuda:
+                torch.cuda.synchronize()
+            peak_meta["peaks_s"] = time.perf_counter() - t_p0
+            return res
+
+        sd_dsmac.peaks = _timed_sd_peaks
+        try:
+            if mode == "none" or (not erode and sweep_k == 1):
+                out, dinfo = tb.run_dsmac_t12(
+                    dsmac_runner, q_for_dsmac, g, lat_sc, lon_sc, k,
+                    erode_border=False, sweep_k=1, max_disc_px=max_disc_px,
+                )
+            else:
+                orig_fn = tb.orient_scores_sweep_opt
+                tb.orient_scores_sweep_opt = (
+                    lo.orient_scores_sweep_naive_ref if mode == "naive" else _orient_scores_sweep_opt4_safe
+                )
+                try:
+                    out, dinfo = tb.run_dsmac_t12(
+                        dsmac_runner, q_for_dsmac, g, lat_sc, lon_sc, k,
+                        erode_border=erode, sweep_k=sweep_k, max_disc_px=max_disc_px,
+                    )
+                finally:
+                    tb.orient_scores_sweep_opt = orig_fn
+        finally:
+            sd_dsmac.peaks = orig_sd_peaks
+
+    tot_s = time.perf_counter() - t_all_0
+    pk_s = float(peak_meta["peaks_s"])
+    fft_s = max(0.0, tot_s - pk_s)
+    dinfo = dict(dinfo)
+    dinfo["dsmac_peaks_s"] = round(pk_s, 5)
+    dinfo["dsmac_fft_s"] = round(fft_s, 5)
+    dinfo["dsmac_peaks_kernel_used"] = bool(peak_meta["kernel_used"])
+    return out, dinfo
 
 
 def _compute_rank_hit(
@@ -855,11 +1101,13 @@ def run_frame_uncapped(
     run_rerank: bool = True,
     split_tag: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute one frame end-to-end (or coarse-only) with UNCAPPED timing and full 10-stage + RAM profiling."""
+    """Execute one frame end-to-end (or coarse-only) with UNCAPPED timing and full 10-stage + 11-stage + RAM profiling."""
+    kstat = tb.set_kernel_mode(bool(cfg_t12.get("use_kernels", False)))
     mem_start = sample_frame_memory_start()
     t_total_0 = time.perf_counter()
 
     stage_s: Dict[str, float] = {k: 0.0 for k in STAGE_KEYS}
+    stage_11_s: Dict[str, float] = {k: 0.0 for k in STAGE_KEYS_11}
     lat_sc = float(sd_query.fnum(meta, "lat_sc"))
     lon_sc = float(sd_query.fnum(meta, "lon_sc"))
     alt_raw = float(sd_query.fnum(meta, "alt"))
@@ -882,9 +1130,10 @@ def run_frame_uncapped(
     t0 = time.perf_counter()
     q = sd_query.prepare(meta_eff, str(image_path))
     stage_s["prepare"] = time.perf_counter() - t0
+    stage_11_s["prepare"] = stage_s["prepare"]
 
-    # Stage 2: caevl
-    t0 = time.perf_counter()
+    # Stage 2: caevl (split into caevl_encode + caevl_search_nms with sd.kernels.retrieval dispatch)
+    t_caevl_0 = time.perf_counter()
     g = min(loc.levels, key=lambda L: abs(math.log(q["preview_gsd"] / L)))
     lats, lons, toks = loc.by_level[g]
     tile_m = float(settings.TILE_PX * g)
@@ -894,21 +1143,40 @@ def run_frame_uncapped(
     near = np.flatnonzero(e * e + n * n <= radius * radius)
     cands: List[Tuple[float, float, float]] = []
     scores = np.zeros(0, dtype=np.float32)
+    used_ret_kernel = False
     if near.size > 0:
+        t_enc0 = time.perf_counter()
         qt = loc.query_descriptor(q["preview"], q["preview_valid"])
-        scores = toks[near].astype(np.float32) @ qt
-        from sd.localise import nms_topk
-        picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        stage_11_s["caevl_encode"] = time.perf_counter() - t_enc0
+
+        t_srch0 = time.perf_counter()
+        if kstat.get("retrieval_active"):
+            try:
+                from sd.kernels import retrieval as kret
+                if kret.usable(toks):
+                    scores = kret.tile_scores(toks, near, qt)
+                    picked = near[kret.nms_topk(scores, e[near], n[near], tile_m, pool)]
+                    used_ret_kernel = True
+            except Exception:
+                used_ret_kernel = False
+        if not used_ret_kernel:
+            scores = toks[near].astype(np.float32) @ qt
+            from sd.localise import nms_topk
+            picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
-    stage_s["caevl"] = time.perf_counter() - t0
+        stage_11_s["caevl_search_nms"] = time.perf_counter() - t_srch0
+    stage_s["caevl"] = time.perf_counter() - t_caevl_0
 
     # Stage 3: flatfield (B3 + OPT-2)
     t0 = time.perf_counter()
     q_grad = tb.ensure_shared_flatfield(q, meta_eff) if cfg_t12.get("b3_flatfield") else q
     stage_s["flatfield"] = time.perf_counter() - t0
+    stage_11_s["flatfield"] = stage_s["flatfield"]
 
-    # Stage 4: dsmac (B1 + B2 + OPT-4/OPT-7)
+    # Stage 4: dsmac (B1 + B2 + OPT-4/OPT-7 + sd.kernels.dsmac_peaks, split into dsmac_fft + dsmac_peaks)
     t0 = time.perf_counter()
     dinfo: Dict[str, Any] = {}
     dsmac_peaks: List[Tuple[float, float, float]] = []
@@ -929,12 +1197,15 @@ def run_frame_uncapped(
         cands, _ = sd_dsmac.interleave(cands, pk_for_il, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
         cands = cands[:pool]
     stage_s["dsmac"] = time.perf_counter() - t0
+    stage_11_s["dsmac_peaks"] = float(dinfo.get("dsmac_peaks_s", 0.0))
+    stage_11_s["dsmac_fft"] = max(0.0, stage_s["dsmac"] - stage_11_s["dsmac_peaks"])
 
     # Stage 5: rerank (CFOG + RIFT, uncapped!)
     t0 = time.perf_counter()
     if run_rerank and loc.reranker is not None and cands:
         cands, _rinfo = loc.reranker(q_grad, g, cands)
     stage_s["rerank"] = time.perf_counter() - t0
+    stage_11_s["rerank"] = stage_s["rerank"]
 
     dsmac_rank_hit = _compute_rank_hit(dsmac_peaks, ce, cn, gt_lat, gt_lon, tile_m)
     coarse_rank_hit = _compute_rank_hit(cands, ce, cn, gt_lat, gt_lon, tile_m)
@@ -953,7 +1224,8 @@ def run_frame_uncapped(
     oom_events = int(bool(dinfo.get("dsmac_oom")))
 
     if not coarse_only and cands:
-        t11_cfg = ttiers.tier_cfg(settings.T_TIERS["t11"])
+        base_tier = str(cfg_t12.get("base_tier", "t11"))
+        t11_cfg = ttiers.tier_cfg(settings.T_TIERS[base_tier])
         t11_cfg.ops_budget_enabled = False
         if not dem_active:
             t11_cfg.takeoff_dem_m = None
@@ -976,7 +1248,7 @@ def run_frame_uncapped(
                 nu={}, qprep={}, qfeat={}, cand_memo={}, s1_crops={}, s2a_sfeat={}, quad_patches={},
             )
 
-        # Split T11 Stage 1 vs Stage 2 timing cleanly via the `mark(stage, start)` callback!
+        # Split base fine cascade Stage 1 vs Stage 2 timing cleanly via the `mark(stage, start)` callback!
         t_s2_start: List[Optional[float]] = [None]
         qprep_calls = [0]
 
@@ -991,10 +1263,13 @@ def run_frame_uncapped(
                 t_s2_start[0] = t_start_wall
 
         orig_pass2 = ttiers.run_pass2_dual_render_compare
-        last_render_bundle: List[Optional[Dict[str, Any]]] = [None]
-        last_p_use: List[Any] = [None]
+        pass2_history: List[Tuple[Any, Optional[Dict[str, Any]]]] = []
+        last_verify_vkeys: List[Optional[Tuple[str, ...]]] = [None]
+        use_rc_qcache = bool(cfg_t12.get("opt_rc_qfeat_cache"))
+        use_carryover = bool(cfg_t12.get("b11_polish_view_carryover"))
+        want_bnd = bool(cfg_t12.get("opt_share_b7_render") and cfg_t12.get("b7_patch_polish"))
 
-        if cfg_t12.get("opt_rc_qfeat_cache"):
+        if use_rc_qcache or use_carryover or want_bnd:
             def _wrapped_pass2(matcher_obj, maps, dem_in, q_views, q_valid, K_in, yaw_i, pitch_i, roll_i, alt_i,
                                init_lat, init_lon, init_R, init_z, cfg_in, up_override=None,
                                return_both_unstrat_and_strat=False, filter_threshold=0.10):
@@ -1010,21 +1285,40 @@ def run_frame_uncapped(
                         found = f"_anon_{len(m_dict)}"
                         m_dict[found] = arr
                     vkeys.append(found)
-                want_bnd = bool(cfg_t12.get("opt_share_b7_render") and cfg_t12.get("b7_patch_polish"))
+                up_eff = float(cfg_in.rc_up if up_override is None else up_override)
+                if return_both_unstrat_and_strat:
+                    last_verify_vkeys[0] = tuple(vkeys)
+                elif (
+                    use_carryover
+                    and up_eff > 1.75
+                    and last_verify_vkeys[0] is not None
+                    and "ff_clahe" in last_verify_vkeys[0]
+                    and "ff_clahe" in m_dict
+                ):
+                    vkeys = ["ff_clahe", "ff_dde"] if "ff_dde" in m_dict else list(last_verify_vkeys[0])
+
+                if not use_rc_qcache and not want_bnd:
+                    eff_views = [m_dict[vk] for vk in vkeys]
+                    return orig_pass2(
+                        matcher_obj, maps, dem_in, eff_views, q_valid, K_in,
+                        yaw_i, pitch_i, roll_i, alt_i, init_lat, init_lon, init_R, init_z, cfg_in,
+                        up_override=up_override, return_both_unstrat_and_strat=return_both_unstrat_and_strat,
+                        filter_threshold=filter_threshold,
+                    )
+
+                cache_arg = fcache if use_rc_qcache else {}
                 res_p = tb.run_pass2_cached(
                     matcher_obj, maps, dem_in, vkeys, m_dict, q_valid, K_in,
-                    yaw_i, pitch_i, roll_i, alt_i, init_lat, init_lon, init_R, init_z, cfg_in, fcache,
+                    yaw_i, pitch_i, roll_i, alt_i, init_lat, init_lon, init_R, init_z, cfg_in, cache_arg,
                     up_override=up_override, return_both_unstrat_and_strat=return_both_unstrat_and_strat,
                     filter_threshold=filter_threshold, return_render_bundle=want_bnd,
                 )
                 if want_bnd:
                     pv, pp, occ, agl_e, bnd = res_p
                     if pp is not None and pp.used_pnp:
-                        last_p_use[0] = pp
-                        last_render_bundle[0] = bnd
-                    elif pv is not None and pv.used_pnp:
-                        last_p_use[0] = pv
-                        last_render_bundle[0] = bnd
+                        pass2_history.append((pp, bnd))
+                    if pv is not None and pv.used_pnp and pv is not pp:
+                        pass2_history.append((pv, bnd))
                     return pv, pp, occ, agl_e
                 return res_p
             ttiers.run_pass2_dual_render_compare = _wrapped_pass2
@@ -1037,6 +1331,7 @@ def run_frame_uncapped(
                 budget=None, mark=_mark_split,
             )
             t_t11_tot = time.perf_counter() - t_t11_0
+            stage_11_s["t_fine_base"] = t_t11_tot
             if t_s2_start[0] is None:
                 stage_s["t11_s1"] = t_t11_tot
                 stage_s["t11_s2"] = 0.0
@@ -1051,8 +1346,14 @@ def run_frame_uncapped(
         finally:
             ttiers.run_pass2_dual_render_compare = orig_pass2
 
-        p_for_b7 = last_p_use[0]
-        bnd_for_b7 = last_render_bundle[0]
+        p_for_b7 = None
+        bnd_for_b7 = None
+        if out.get("answered") and pass2_history:
+            for p_cand, bnd_cand in reversed(pass2_history):
+                if ttiers.geodesic_m(p_cand.est_lat, p_cand.est_lon, out["est_lat"], out["est_lon"]) <= 0.5:
+                    p_for_b7 = p_cand
+                    bnd_for_b7 = bnd_cand
+                    break
 
         # Stage 8: B6 Stage 2e (OPT-3 + OPT-5 + OPT-7 + OPT-8)
         if not out.get("answered") and cfg_t12.get("b6_stage2e"):
@@ -1060,10 +1361,11 @@ def run_frame_uncapped(
             g_peaks = dinfo.get("global_peaks_uav") if cfg_t12.get("opt_use_opt3", True) else None
             use_opt7_b6 = str(cfg_t12.get("opt_use_opt4_or_7", "opt7")) == "opt7"
             use_opt8_b6 = bool(cfg_t12.get("opt_use_opt8", False))
+            b6_fcache = fcache if use_rc_qcache else {k_c: v_c for k_c, v_c in fcache.items() if k_c != "rc_qfeat"}
             try:
                 if use_opt8_b6 or use_opt7_b6:
                     b6_res = lo.run_b6_stage2e_orient_rc_opt8(
-                        env, q, meta_eff, g, lat_sc, lon_sc, cands_ll, t11_cfg, fcache,
+                        env, q, meta_eff, g, lat_sc, lon_sc, cands_ll, t11_cfg, b6_fcache,
                         global_peaks_uav=g_peaks,
                         local_k=int(cfg_t12["b6_local_k"]),
                         max_try=int(cfg_t12["b6_max_try"]),
@@ -1083,7 +1385,7 @@ def run_frame_uncapped(
                     )
                     try:
                         b6_res = tb.run_b6_stage2e_orient_rc(
-                            env, q, meta_eff, g, lat_sc, lon_sc, cands_ll, t11_cfg, fcache,
+                            env, q, meta_eff, g, lat_sc, lon_sc, cands_ll, t11_cfg, b6_fcache,
                             global_peaks_uav=g_peaks,
                             local_k=int(cfg_t12["b6_local_k"]),
                             max_try=int(cfg_t12["b6_max_try"]),
@@ -1101,7 +1403,8 @@ def run_frame_uncapped(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             stage_s["b6_stage2e"] = time.perf_counter() - t0
-            opt8_stats = dict(fcache.get("opt8_stats", opt8_stats))
+            stage_11_s["b6_stage2e"] = stage_s["b6_stage2e"]
+            opt8_stats = dict(b6_fcache.get("opt8_stats", opt8_stats))
 
         # Stage 9: B7 3D-DEM Dense Sub-Patch Polish (OPT-1 + OPT-6)
         if out.get("answered") and cfg_t12.get("b7_patch_polish"):
@@ -1148,8 +1451,10 @@ def run_frame_uncapped(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             stage_s["b7_patch_polish"] = time.perf_counter() - t0
+            stage_11_s["b7_patch_polish"] = stage_s["b7_patch_polish"]
 
     stage_s["total"] = time.perf_counter() - t_total_0
+    stage_11_s["total"] = stage_s["total"]
     mem_end = sample_frame_memory_end(mem_start)
 
     answered = bool(out.get("answered"))
@@ -1185,7 +1490,13 @@ def run_frame_uncapped(
         "dsmac_rank_hit": dsmac_rank_hit,
         "coarse_rank_hit": coarse_rank_hit,
         "oom_events": int(oom_events),
-        "stage_s": {k: round(float(stage_s[k]), 4) for k in STAGE_KEYS},
+        "stage_s": {k: round(float(stage_s[k]), 5) for k in STAGE_KEYS},
+        "stage_11_s": {k: round(float(stage_11_s[k]), 5) for k in STAGE_KEYS_11},
+        "kernel_info": {
+            **kstat,
+            "retrieval_used": bool(used_ret_kernel),
+            "dsmac_peaks_used": bool(dinfo.get("dsmac_peaks_kernel_used", False)),
+        },
         "memory_mb": mem_end,
         "opt_info": {
             "b4_active": bool(b4_info.get("b4_active", False)),
@@ -1218,29 +1529,59 @@ def run_frame_dryrun_mock(
     gt_lon = float(meta["lon_gtruth"]) if meta.get("lon_gtruth") not in (None, "") else 71.45
 
     sweep_k = int(cfg_t12.get("b2_sweep_k", 1))
+    base_tier = str(cfg_t12.get("base_tier", "t11"))
+    use_kernels = bool(cfg_t12.get("use_kernels", False))
     use_opt7 = str(cfg_t12.get("opt_use_opt4_or_7", "opt7")) == "opt7"
     use_opt6 = bool(cfg_t12.get("opt_use_opt6", False))
     use_opt8 = bool(cfg_t12.get("opt_use_opt8", False))
-    opt_scale = 0.78 if (use_opt7 and cfg_t12.get("opt_rc_qfeat_cache")) else (0.88 if cfg_t12.get("opt_rc_qfeat_cache") else 1.0)
+    use_opt5 = bool(cfg_t12.get("opt_rc_qfeat_cache", False))
+    opt_scale = 0.78 if (use_opt7 and use_opt5) else (0.88 if use_opt5 else 1.0)
 
     is_hard = (split_tag == "hard") or (alt_raw < 300.0) or (alt_raw >= 2000.0)
-    dsmac_s = (0.35 + 0.08 * sweep_k) * (0.72 if use_opt7 else 1.0) * rng.uniform(0.85, 1.15)
-    stage_s = {
-        "prepare": round(rng.uniform(0.02, 0.04), 4),
-        "caevl": round(rng.uniform(0.06, 0.11), 4),
-        "flatfield": round(0.004 if cfg_t12.get("b3_flatfield") else 0.0, 4),
-        "dsmac": round(dsmac_s, 4),
-        "rerank": round(rng.uniform(1.1, 1.9), 4),
-        "t11_s1": 0.0 if coarse_only else round(rng.uniform(0.4, 2.2) * opt_scale, 4),
-        "t11_s2": 0.0 if (coarse_only or not is_hard) else round(rng.uniform(1.2, 4.5) * opt_scale, 4),
-        "b6_stage2e": 0.0 if (coarse_only or not cfg_t12.get("b6_stage2e") or not is_hard) else round(rng.uniform(0.8, 2.0) * (0.82 if use_opt8 else 1.0), 4),
-        "b7_patch_polish": 0.0 if (coarse_only or not cfg_t12.get("b7_patch_polish")) else round((0.025 if use_opt6 else 0.095) * rng.uniform(0.9, 1.1), 4),
-    }
-    stage_s["total"] = round(sum(stage_s.values()), 4)
+    t_prep = round(rng.uniform(0.02, 0.04), 5)
+    t_caevl_enc = round(rng.uniform(0.04, 0.06), 5)
+    t_caevl_srch = round((rng.uniform(0.032, 0.052) / (8.2 if use_kernels else 1.0)), 5)
+    t_ff = round(0.004 if cfg_t12.get("b3_flatfield") else 0.0, 5)
+    t_dsmac_fft = round((0.30 + 0.08 * sweep_k) * (0.72 if use_opt7 else 1.0) * rng.uniform(0.85, 1.15), 5)
+    t_dsmac_pk = round((rng.uniform(0.11, 0.22) / (18.9 if use_kernels else 1.0)), 5)
+    t_rerank = round(rng.uniform(1.1, 1.9), 5)
+    t_s1 = 0.0 if coarse_only else round(rng.uniform(0.4, 2.2) * opt_scale, 5)
+    t_s2 = 0.0 if (coarse_only or not is_hard) else round(rng.uniform(1.2, 4.5 if base_tier == "t11" else 3.2) * opt_scale, 5)
+    t_b6 = 0.0 if (coarse_only or not cfg_t12.get("b6_stage2e") or not is_hard) else round(rng.uniform(0.8, 2.0) * (0.82 if use_opt8 else 1.0), 5)
+    t_b7 = 0.0 if (coarse_only or not cfg_t12.get("b7_patch_polish")) else round((0.025 if use_opt6 else 0.095) * rng.uniform(0.9, 1.1), 5)
 
-    # Deterministic answer parity across OPT-only toggles for the same frame!
-    base_rng = random.Random(hash((str(meta["filename"]), bool(cfg_t12.get("b6_stage2e")))) & 0xFFFFFFFF)
-    answered = False if coarse_only else (base_rng.random() < (0.93 if cfg_t12.get("b6_stage2e") else 0.88))
+    stage_11_s = {
+        "prepare": t_prep,
+        "caevl_encode": t_caevl_enc,
+        "caevl_search_nms": t_caevl_srch,
+        "flatfield": t_ff,
+        "dsmac_fft": t_dsmac_fft,
+        "dsmac_peaks": t_dsmac_pk,
+        "rerank": t_rerank,
+        "t_fine_base": round(t_s1 + t_s2, 5),
+        "b6_stage2e": t_b6,
+        "b7_patch_polish": t_b7,
+    }
+    stage_11_s["total"] = round(sum(stage_11_s.values()), 5)
+
+    stage_s = {
+        "prepare": t_prep,
+        "caevl": round(t_caevl_enc + t_caevl_srch, 5),
+        "flatfield": t_ff,
+        "dsmac": round(t_dsmac_fft + t_dsmac_pk, 5),
+        "rerank": t_rerank,
+        "t11_s1": t_s1,
+        "t11_s2": t_s2,
+        "b6_stage2e": t_b6,
+        "b7_patch_polish": t_b7,
+        "total": stage_11_s["total"],
+    }
+
+    # Deterministic answer parity across kernel / OPT toggles (identical answers for T9 vs T9+ and T12 vs T12+)
+    algo_sig = (str(meta["filename"]), base_tier, bool(cfg_t12.get("b6_stage2e")), bool(cfg_t12.get("b7_patch_polish")))
+    base_rng = random.Random(hash(algo_sig) & 0xFFFFFFFF)
+    base_avail = 0.93 if cfg_t12.get("b6_stage2e") else (0.86 if base_tier == "t9" else 0.89)
+    answered = False if coarse_only else (base_rng.random() < base_avail)
     err_m = round(base_rng.uniform(2.0, 1.4 * sigma_m), 3) if answered else None
     pts = score_points(err_m, sigma_m) if answered else 0
     if answered and err_m is not None:
@@ -1274,6 +1615,17 @@ def run_frame_dryrun_mock(
         "coarse_rank_hit": 1 if base_rng.random() < 0.85 else 12,
         "oom_events": 0,
         "stage_s": stage_s,
+        "stage_11_s": stage_11_s,
+        "kernel_info": {
+            "requested": use_kernels,
+            "loaded": use_kernels,
+            "arch": "sm87_mock" if use_kernels else None,
+            "retrieval_active": use_kernels,
+            "dsmac_peaks_active": use_kernels,
+            "retrieval_used": use_kernels,
+            "dsmac_peaks_used": use_kernels,
+            "error": None,
+        },
         "memory_mb": {
             "rss_before_mb": proc_now.get("VmRSS", 256.0),
             "rss_after_mb": round((proc_now.get("VmRSS") or 256.0) + 12.0 * opt_scale, 2),
@@ -1307,8 +1659,9 @@ def _summarize_subset_accuracy(recs: Sequence[Dict[str, Any]]) -> Dict[str, Any]
     n = len(recs)
     if n == 0:
         return {
-            "n_frames": 0, "answered": 0, "avail_pct": 0.0, "pts_sum": 0, "max_pts": 0,
-            "avg_pts": 0.0, "accuracy_ratio": 0.0, "final_score_60": 0.0, "wrong_sum": 0,
+            "n_frames": 0, "answered": 0, "avail_pct": 0.0, "points": 0, "pts_sum": 0, "max_pts": 0,
+            "points_per_4000": 0.0, "avg_pts": 0.0, "accuracy_ratio": 0.0, "final_score_60": 0.0,
+            "wrong_sum": 0, "severe_wrong": 0, "le50": 0, "le50_pct": 0.0,
             "within_1sigma": 0, "within_2sigma": 0, "within_4sigma": 0,
             "med_err_m": None, "p90_err_m": None,
         }
@@ -1317,16 +1670,23 @@ def _summarize_subset_accuracy(recs: Sequence[Dict[str, Any]]) -> Dict[str, Any]
     errs = [float(r["err_m"]) for r in answered_recs if r.get("err_m") is not None]
     pts_sum = sum(pts_list)
     acc_ratio = pts_sum / float(10 * n)
+    wrong_cnt = sum(1 for p in pts_list if p == -20)
+    le50_cnt = sum(1 for e in errs if e <= 50.0)
     return {
         "n_frames": n,
         "answered": len(answered_recs),
         "avail_pct": round(100.0 * len(answered_recs) / float(n), 2),
+        "points": int(pts_sum),
         "pts_sum": int(pts_sum),
         "max_pts": int(10 * n),
+        "points_per_4000": round(float(pts_sum) * (400.0 / float(n)), 2),
         "avg_pts": round(pts_sum / float(n), 4),
         "accuracy_ratio": round(acc_ratio, 4),
         "final_score_60": round(60.0 * max(0.0, acc_ratio), 2),
-        "wrong_sum": sum(1 for p in pts_list if p == -20),
+        "wrong_sum": int(wrong_cnt),
+        "severe_wrong": int(wrong_cnt),
+        "le50": int(le50_cnt),
+        "le50_pct": round(100.0 * le50_cnt / float(n), 2),
         "within_1sigma": sum(1 for p in pts_list if p == 10),
         "within_2sigma": sum(1 for p in pts_list if p in (10, 6)),
         "within_4sigma": sum(1 for p in pts_list if p in (10, 6, 3)),
@@ -1359,6 +1719,10 @@ def aggregate_config_records(
     recalls = _summarize_recall(recs)
 
     stage_stats = {k: summarize_dist([r["stage_s"][k] for r in recs]) for k in STAGE_KEYS}
+    stage_11_stats = {
+        k: summarize_dist([r["stage_11_s"][k] for r in recs if "stage_11_s" in r])
+        for k in STAGE_KEYS_11
+    }
     coarse_vals = [
         r["stage_s"]["prepare"] + r["stage_s"]["caevl"] + r["stage_s"]["flatfield"] + r["stage_s"]["dsmac"] + r["stage_s"]["rerank"]
         for r in recs
@@ -1398,6 +1762,10 @@ def aggregate_config_records(
         sub_acc = _summarize_subset_accuracy(sub)
         sub_tot = summarize_dist([r["stage_s"]["total"] for r in sub])
         sub_dsmac = summarize_dist([r["stage_s"]["dsmac"] for r in sub])
+        sub_11 = {
+            k: summarize_dist([r["stage_11_s"][k] for r in sub if "stage_11_s" in r])
+            for k in STAGE_KEYS_11
+        }
         by_band4[b] = {
             **sub_acc,
             "mean_s": sub_tot["mean"],
@@ -1408,6 +1776,7 @@ def aggregate_config_records(
             "dsmac_mean_s": sub_dsmac["mean"],
             "dsmac_p95_s": sub_dsmac["p95"],
             "dsmac_max_s": sub_dsmac["max"],
+            "latency_11stage_s": sub_11,
             "recall": _summarize_recall(sub),
         }
 
@@ -1416,6 +1785,17 @@ def aggregate_config_records(
         bk = r["opt_info"].get("opt6_backend")
         if bk:
             opt6_backends[str(bk)] = opt6_backends.get(str(bk), 0) + 1
+
+    k_infos = [r.get("kernel_info") for r in recs if isinstance(r.get("kernel_info"), dict)]
+    first_k = k_infos[0] if k_infos else {}
+    kernel_telemetry = {
+        "requested": bool(cfg_t12.get("use_kernels", False)),
+        "loaded": bool(first_k.get("loaded", False)),
+        "arch": first_k.get("arch"),
+        "error": first_k.get("error"),
+        "retrieval_kernel_frames": sum(1 for k in k_infos if k.get("retrieval_used")),
+        "dsmac_peaks_kernel_frames": sum(1 for k in k_infos if k.get("dsmac_peaks_used")),
+    }
 
     return {
         "config_id": str(cfg_t12["id"]),
@@ -1430,10 +1810,17 @@ def aggregate_config_records(
         "p95_s": tot_st["p95"],
         "max_s": tot_st["max"],
         "peak_ram_gib": peak_ram_gib,
+        "vmhwm_mb": max_vmhwm_mb,
+        "cuda_peak_alloc_mb": peak_cuda_alloc_mb,
         "soft_cuts": 0,
         "hard_rejects": 0,
         "oom_count": int(sum(int(r.get("oom_events", 0)) for r in recs)),
         "wrong_sum": acc["wrong_sum"],
+        "severe_wrong": acc["severe_wrong"],
+        "le50": acc["le50"],
+        "le50_pct": acc["le50_pct"],
+        "points": acc["points"],
+        "points_per_4000": acc["points_per_4000"],
         "avg_pts": acc["avg_pts"],
         "pts_sum": acc["pts_sum"],
         "avail_pct": acc["avail_pct"],
@@ -1443,6 +1830,8 @@ def aggregate_config_records(
         "accuracy": acc,
         "recall": recalls,
         "latency_s": stage_stats,
+        "latency_11stage_s": stage_11_stats,
+        "kernel_telemetry": kernel_telemetry,
         "memory_mb": {
             "peak_rss_mb": peak_rss_mb,
             "mean_rss_mb": round(float(np.mean(rss_after)), 2) if rss_after else None,
@@ -1545,6 +1934,128 @@ def compute_paired_opt_comparison(
     }
 
 
+def compute_kernel_regression_parity(
+    base_recs: Sequence[Dict[str, Any]],
+    plus_recs: Sequence[Dict[str, Any]],
+    base_id: str,
+    plus_id: str,
+    *,
+    max_coord_tol_m: float = 0.5,
+) -> Dict[str, Any]:
+    """Exact accuracy & coordinate regression parity check (`T9+` vs `T9`, `T12+` vs `T12`)."""
+    b_map = {r["filename"]: r for r in base_recs}
+    p_map = {r["filename"]: r for r in plus_recs}
+    common = [fn for fn in b_map if fn in p_map]
+    n = len(common)
+    b_acc = _summarize_subset_accuracy([b_map[fn] for fn in common])
+    p_acc = _summarize_subset_accuracy([p_map[fn] for fn in common])
+
+    ans_match = 0
+    exact_coord_match = 0
+    coord_diffs: List[float] = []
+    for fn in common:
+        rb, rp = b_map[fn], p_map[fn]
+        if bool(rb["answered"]) == bool(rp["answered"]):
+            ans_match += 1
+        if rb["answered"] and rp["answered"] and rb["est_lat"] is not None and rp["est_lat"] is not None:
+            d_m = ttiers.geodesic_m(rb["est_lat"], rb["est_lon"], rp["est_lat"], rp["est_lon"])
+            coord_diffs.append(d_m)
+            if d_m < 1e-6:
+                exact_coord_match += 1
+
+    max_diff_m = round(max(coord_diffs), 4) if coord_diffs else 0.0
+    med_diff_m = round(float(np.median(coord_diffs)), 4) if coord_diffs else 0.0
+    regression_pass = bool(
+        n > 0
+        and ans_match == n
+        and p_acc["severe_wrong"] <= b_acc["severe_wrong"]
+        and p_acc["points"] == b_acc["points"]
+        and max_diff_m <= float(max_coord_tol_m)
+    )
+    return {
+        "base_id": base_id,
+        "plus_id": plus_id,
+        "n_frames": n,
+        "points_base": b_acc["points"],
+        "points_plus": p_acc["points"],
+        "points_delta": int(p_acc["points"] - b_acc["points"]),
+        "max_points": int(10 * n),
+        "points_per_4000_base": b_acc["points_per_4000"],
+        "points_per_4000_plus": p_acc["points_per_4000"],
+        "avail_pct_base": b_acc["avail_pct"],
+        "avail_pct_plus": p_acc["avail_pct"],
+        "le50_base": b_acc["le50"],
+        "le50_plus": p_acc["le50"],
+        "severe_wrong_base": b_acc["severe_wrong"],
+        "severe_wrong_plus": p_acc["severe_wrong"],
+        "med_err_m_base": b_acc["med_err_m"],
+        "med_err_m_plus": p_acc["med_err_m"],
+        "answer_match_count": int(ans_match),
+        "answer_match_rate": round(ans_match / float(max(1, n)), 4),
+        "exact_coord_match_count": int(exact_coord_match),
+        "max_coord_diff_m": max_diff_m,
+        "median_coord_diff_m": med_diff_m,
+        "regression_pass": regression_pass,
+    }
+
+
+def compute_kernel_speedup_ratios(
+    from_recs: Sequence[Dict[str, Any]],
+    to_recs: Sequence[Dict[str, Any]],
+    from_id: str,
+    to_id: str,
+) -> Dict[str, Any]:
+    """Compute overall, 11-stage, memory, and per-altitude-band speedup ratios (`T9->T9+`, `T12->T12+`, `T9->T12+`)."""
+    f_map = {r["filename"]: r for r in from_recs}
+    t_map = {r["filename"]: r for r in to_recs}
+    common = [fn for fn in f_map if fn in t_map]
+
+    def _ratio(a: Optional[float], b: Optional[float]) -> Optional[float]:
+        if a is None or b is None or b <= 1e-9:
+            return None
+        return round(float(a) / float(b), 3)
+
+    def _slice_speedups(fns: Sequence[str]) -> Dict[str, Any]:
+        if not fns:
+            return {"n_frames": 0}
+        f_tot = summarize_dist([f_map[fn]["stage_11_s"]["total"] for fn in fns])
+        t_tot = summarize_dist([t_map[fn]["stage_11_s"]["total"] for fn in fns])
+        stage_sp: Dict[str, Dict[str, Optional[float]]] = {}
+        for k in STAGE_KEYS_11:
+            fs = summarize_dist([f_map[fn]["stage_11_s"][k] for fn in fns])
+            ts = summarize_dist([t_map[fn]["stage_11_s"][k] for fn in fns])
+            stage_sp[k] = {
+                "from_mean_s": fs["mean"],
+                "to_mean_s": ts["mean"],
+                "saved_mean_s": round((fs["mean"] or 0.0) - (ts["mean"] or 0.0), 5),
+                "mean_speedup": _ratio(fs["mean"], ts["mean"]),
+                "p95_speedup": _ratio(fs["p95"], ts["p95"]),
+            }
+        return {
+            "n_frames": len(fns),
+            "from_mean_s": f_tot["mean"],
+            "to_mean_s": t_tot["mean"],
+            "mean_saved_s": round((f_tot["mean"] or 0.0) - (t_tot["mean"] or 0.0), 4),
+            "mean_speedup": _ratio(f_tot["mean"], t_tot["mean"]),
+            "med_speedup": _ratio(f_tot["median"], t_tot["median"]),
+            "p90_speedup": _ratio(f_tot["p90"], t_tot["p90"]),
+            "p95_speedup": _ratio(f_tot["p95"], t_tot["p95"]),
+            "max_speedup": _ratio(f_tot["max"], t_tot["max"]),
+            "stage_11_speedups": stage_sp,
+        }
+
+    by_band4 = {
+        b: _slice_speedups([fn for fn in common if f_map[fn].get("alt_band") == b])
+        for b in BANDS_4
+    }
+    return {
+        "from_id": from_id,
+        "to_id": to_id,
+        "overall": _slice_speedups(common),
+        "by_band4": by_band4,
+    }
+
+
 def write_jsonl(path: Path, records: Sequence[Dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
@@ -1578,6 +2089,12 @@ def update_report_jetson_json(
         existing["n_frames"] = int(n_frames)
         for cs in config_summaries:
             existing[str(cs["config_id"])] = cs
+    elif mode == "kernel_quad":
+        existing["kernel_quad_400"] = {
+            "n_frames": int(n_frames),
+            "arms": {str(cs["config_id"]): cs for cs in config_summaries},
+            **(extra or {}),
+        }
     else:
         existing[mode] = {
             "n_frames": int(n_frames),
@@ -1601,7 +2118,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--mode",
-        choices=("dsmac_sweep", "full_ladder", "opt_ablation"),
+        choices=("dsmac_sweep", "full_ladder", "opt_ablation", "kernel_quad"),
         required=True,
         help="Benchmark mode to execute.",
     )
@@ -1611,13 +2128,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--preprocess-dir", type=Path, default=None, help="Override SD_PREPROCESS directory.")
     ap.add_argument("--models-dir", type=Path, default=None, help="Override SD_MODELS directory.")
     ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional frozen_t12_manifest.json providing finalized T12 hyperparameters (verified by SHA-256).",
+    )
+    ap.add_argument(
         "--out-dir",
         type=Path,
         default=T12_DIR / "results_jetson",
         help="Output directory for JSON summaries, per-frame JSONL, and jetson_results.json.",
     )
     ap.add_argument("--device", default="auto", help="Torch device for Localiser ('auto', 'cuda', 'cpu').")
-    ap.add_argument("--n-frames", type=int, default=100, help="Stratified frame count for dsmac_sweep / full_ladder (0 = all).")
+    ap.add_argument(
+        "--n-frames",
+        type=int,
+        default=None,
+        help="Stratified frame count (defaults to 400 for kernel_quad, 100 for dsmac_sweep / full_ladder; 0 = all).",
+    )
     ap.add_argument("--n-hard", type=int, default=30, help="Hard frame count for opt_ablation.")
     ap.add_argument("--n-easy", type=int, default=30, help="Easy frame count for opt_ablation.")
     ap.add_argument("--hard-list", type=Path, default=None, help="Optional baseline JSONL / JSON / txt identifying hard frames.")
@@ -1635,12 +2163,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=",".join(LADDER_DEFAULT),
         help="Comma-separated config IDs for full_ladder.",
     )
-    ap.add_argument("--c2-best-k", type=int, default=9, help="Selected B2 sweep_k for C2_best and C3..C7.")
-    ap.add_argument("--max-disc-px", type=int, default=None, help="Optional max_disc_px cap for C2_best..C7.")
+    ap.add_argument("--c2-best-k", type=int, default=9, help="Selected B2 sweep_k for C2_best and C3..C7 / T12.")
+    ap.add_argument("--max-disc-px", type=int, default=None, help="Optional max_disc_px cap for C2_best..C7 / T12.")
     ap.add_argument("--granular-opts", action="store_true", help="Also isolate OPT-6, OPT-7, OPT-8 individually in opt_ablation.")
     ap.add_argument("--pool", type=int, default=128, help="Coarse candidate pool size before rerank.")
     ap.add_argument("--top-k", type=int, default=28, help="Top-K candidates passed to fine cascade.")
     ap.add_argument("--require-jetson-15w", action="store_true", help="Abort if not running on Jetson Orin in 15W mode.")
+    ap.add_argument("--require-kernels", action="store_true", help="Abort if sd.kernels (_sdk_sm87.so) fails to load on '+' arms.")
     ap.add_argument(
         "--dry-run",
         action="store_true",
@@ -1690,17 +2219,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"ERROR: Jetson power mode is {hw.get('nvpmodel_mode')!r}, expected '15W'.", file=sys.stderr)
             return 2
 
+    # Resolve mode-aware default frame count (400 for kernel_quad, 100 for dsmac_sweep / full_ladder)
+    n_frames_cfg = args.n_frames if args.n_frames is not None else (400 if args.mode == "kernel_quad" else 100)
+
+    # Optional frozen_t12_manifest.json loading & SHA-256 verification
+    manifest_info: Optional[Dict[str, Any]] = None
+    if args.manifest is not None:
+        manifest_info = load_t12_manifest(args.manifest)
+        print(
+            f"[jetson-prof] loaded manifest: {manifest_info['manifest_path']} "
+            f"(verified={manifest_info['manifest_verified']}, sha256={str(manifest_info['manifest_sha256'])[:16]}...)",
+            flush=True,
+        )
+
     # Load or synthesize metadata rows
     if args.metadata is not None and args.metadata.exists():
         all_rows = load_metadata_rows(args.metadata)
         meta_label = _neutral_path_str(args.metadata)
     elif args.dry_run:
-        default_tune = CRE_DIR / "processed_data" / "devset" / "tune100" / "metadata.csv"
-        if default_tune.exists():
-            all_rows = load_metadata_rows(default_tune)
-            meta_label = _neutral_path_str(default_tune)
+        default_meta = (
+            CRE_DIR / "processed_data" / "devset" / "test400" / "metadata.csv"
+            if args.mode == "kernel_quad"
+            else CRE_DIR / "processed_data" / "devset" / "tune100" / "metadata.csv"
+        )
+        fallback_meta = CRE_DIR / "processed_data" / "devset" / "tune100" / "metadata.csv"
+        if default_meta.exists():
+            all_rows = load_metadata_rows(default_meta)
+            meta_label = _neutral_path_str(default_meta)
+        elif fallback_meta.exists():
+            all_rows = load_metadata_rows(fallback_meta)
+            meta_label = _neutral_path_str(fallback_meta)
         else:
-            all_rows = build_synthetic_dryrun_rows(max(args.n_frames, args.n_hard + args.n_easy, 16), seed=args.seed)
+            all_rows = build_synthetic_dryrun_rows(max(n_frames_cfg, args.n_hard + args.n_easy, 16), seed=args.seed)
             meta_label = "synthetic_dryrun_mock"
     else:
         print("ERROR: --metadata CSV path is required for live execution.", file=sys.stderr)
@@ -1716,7 +2266,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Build frame schedule and config list per mode
     split_source = "stratified_4band"
     if args.mode == "dsmac_sweep":
-        n_req = min(12, args.n_frames) if args.dry_run else args.n_frames
+        n_req = min(12, n_frames_cfg) if args.dry_run else n_frames_cfg
         selected_rows = select_stratified_frames(all_rows, n_req, seed=args.seed)
         frame_items: List[Tuple[Dict[str, str], Optional[str]]] = [(r, None) for r in selected_rows]
         sweep_ks = [int(x.strip()) for x in args.sweep_ks.split(",") if x.strip()]
@@ -1734,11 +2284,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cfg["opt_use_opt8"] = False
                 configs.append(cfg)
     elif args.mode == "full_ladder":
-        n_req = min(12, args.n_frames) if args.dry_run else args.n_frames
+        n_req = min(12, n_frames_cfg) if args.dry_run else n_frames_cfg
         selected_rows = select_stratified_frames(all_rows, n_req, seed=args.seed)
         frame_items = [(r, None) for r in selected_rows]
         cfg_ids = [x.strip() for x in args.configs.split(",") if x.strip()]
         configs = build_ladder_configs(cfg_ids, c2_best_k=args.c2_best_k, max_disc_px=args.max_disc_px)
+    elif args.mode == "kernel_quad":
+        n_req = min(16, n_frames_cfg) if args.dry_run else n_frames_cfg
+        selected_rows = select_stratified_frames(all_rows, n_req, seed=args.seed)
+        frame_items = [(r, None) for r in selected_rows]
+        configs = build_kernel_quad_configs(
+            c2_best_k=args.c2_best_k, max_disc_px=args.max_disc_px, manifest_info=manifest_info,
+        )
+        split_source = "test400_full" if (n_req == 0 or n_req >= len(all_rows)) else "stratified_4band"
     else:  # opt_ablation
         nh = min(6, args.n_hard) if args.dry_run else args.n_hard
         ne = min(6, args.n_easy) if args.dry_run else args.n_easy
@@ -1778,12 +2336,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     all_records: List[Dict[str, Any]] = []
     per_cfg_records: Dict[str, List[Dict[str, Any]]] = {}
     config_summaries: List[Dict[str, Any]] = []
+    arm_kernel_status: Dict[str, Dict[str, Any]] = {}
 
     coarse_only = args.mode == "dsmac_sweep"
     run_rerank = bool(args.dsmac_with_rerank) if coarse_only else True
 
     for cfg_t12 in configs:
         cid = str(cfg_t12["id"])
+        req_kernels = bool(cfg_t12.get("use_kernels", False))
+        kstat_arm = tb.set_kernel_mode(req_kernels)
+        if isinstance(kstat_arm.get("error"), str):
+            kstat_arm["error"] = _redact_home_paths(kstat_arm["error"])
+        arm_kernel_status[cid] = dict(kstat_arm)
+        if args.mode == "kernel_quad":
+            print(
+                f"[jetson-prof] arm {cid:<5} kernel_mode: requested={kstat_arm['requested']} "
+                f"loaded={kstat_arm['loaded']} arch={kstat_arm['arch']} err={kstat_arm['error']}",
+                flush=True,
+            )
+            if args.require_kernels and not args.dry_run and req_kernels and not kstat_arm["loaded"]:
+                print(
+                    f"ERROR: --require-kernels set, but sd.kernels failed to load for {cid}: {kstat_arm['error']}",
+                    file=sys.stderr,
+                )
+                return 3
+
         cfg_recs: List[Dict[str, Any]] = []
         t_cfg_0 = time.perf_counter()
         for f_idx, (row, stag) in enumerate(frame_items):
@@ -1804,15 +2381,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_records.append(rec)
 
         per_cfg_records[cid] = cfg_recs
-        write_jsonl(args.out_dir / f"{args.mode}_{cid}_frames.jsonl", cfg_recs)
+        write_jsonl(args.out_dir / f"{args.mode}_{_safe_file_tag(cid)}_frames.jsonl", cfg_recs)
         cs = aggregate_config_records(cfg_t12, cfg_recs)
+        cs["kernel_status_init"] = kstat_arm
         config_summaries.append(cs)
         print(
             f"[jetson-prof] {cid:<14} n={cs['n_frames']:>3} "
-            f"avg_pts={cs['avg_pts']:.3f} wrong={cs['wrong_sum']} "
+            f"pts={cs['points']}/{cs['accuracy']['max_pts']} avail={cs['avail_pct']:.1f}% "
+            f"le50={cs['le50']} wrong={cs['severe_wrong']} "
             f"mean={cs['mean_s']:.3f}s p95={cs['p95_s']:.3f}s max={cs['max_s']:.3f}s "
-            f"dsmac_mean={cs['latency_s']['dsmac']['mean']:.3f}s "
-            f"peak_cuda={cs['memory_mb']['peak_cuda_alloc_mb']:.1f}MB "
+            f"peak_cuda={cs['cuda_peak_alloc_mb']:.1f}MB "
             f"peak_ram={cs['peak_ram_gib']:.2f}GiB ({time.perf_counter() - t_cfg_0:.2f}s wall)",
             flush=True,
         )
@@ -1836,12 +2414,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
 
+    regression_parity: Dict[str, Any] = {}
+    speedup_ratios: Dict[str, Any] = {}
+    if args.mode == "kernel_quad":
+        if "T9" in per_cfg_records and "T9+" in per_cfg_records:
+            regression_parity["T9+_vs_T9"] = compute_kernel_regression_parity(
+                per_cfg_records["T9"], per_cfg_records["T9+"], "T9", "T9+",
+            )
+            speedup_ratios["T9_to_T9+"] = compute_kernel_speedup_ratios(
+                per_cfg_records["T9"], per_cfg_records["T9+"], "T9", "T9+",
+            )
+        if "T12" in per_cfg_records and "T12+" in per_cfg_records:
+            regression_parity["T12+_vs_T12"] = compute_kernel_regression_parity(
+                per_cfg_records["T12"], per_cfg_records["T12+"], "T12", "T12+",
+            )
+            speedup_ratios["T12_to_T12+"] = compute_kernel_speedup_ratios(
+                per_cfg_records["T12"], per_cfg_records["T12+"], "T12", "T12+",
+            )
+        if "T9" in per_cfg_records and "T12+" in per_cfg_records:
+            speedup_ratios["T9_to_T12+"] = compute_kernel_speedup_ratios(
+                per_cfg_records["T9"], per_cfg_records["T12+"], "T9", "T12+",
+            )
+
     summary = {
         "schema_version": SCHEMA_VERSION,
         "mode": args.mode,
         "dry_run": bool(args.dry_run),
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "hardware": hw,
+        "sdk_kernels_probe": hw.get("sd_kernels"),
+        "arm_kernel_status": arm_kernel_status,
+        "manifest": manifest_info,
         "uncapped_policy": uncapped,
         "dataset": {
             "metadata_csv": meta_label,
@@ -1852,16 +2455,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "configs": config_summaries,
         "paired_opt_comparison": paired_opt,
+        "regression_parity": regression_parity,
+        "speedup_ratios": speedup_ratios,
     }
 
-    summary_path = args.out_dir / f"{args.mode}_summary.json"
-    summary_path.write_text(json.dumps(_safe_json(summary), indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    if args.mode == "kernel_quad":
+        quad_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "mode": "kernel_quad",
+            "dry_run": bool(args.dry_run),
+            "timestamp_utc": summary["timestamp_utc"],
+            "hardware": hw,
+            "sdk_kernels_probe": hw.get("sd_kernels"),
+            "arm_kernel_status": arm_kernel_status,
+            "manifest": manifest_info,
+            "uncapped_policy": uncapped,
+            "dataset": summary["dataset"],
+            "arms": {str(cs["config_id"]): cs for cs in config_summaries},
+            "regression_parity": regression_parity,
+            "speedup_ratios": speedup_ratios,
+        }
+        quad_path = args.out_dir / "jetson_kernel_quad_400.json"
+        quad_path.write_text(json.dumps(_safe_json(quad_payload), indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        print(f"[jetson-prof] wrote kernel_quad payload: {_neutral_path_str(quad_path)}", flush=True)
+        extra_report: Optional[Dict[str, Any]] = {
+            "sdk_kernels_probe": hw.get("sd_kernels"),
+            "arm_kernel_status": arm_kernel_status,
+            "manifest": manifest_info,
+            "dataset": summary["dataset"],
+            "regression_parity": regression_parity,
+            "speedup_ratios": speedup_ratios,
+        }
+    else:
+        summary_path = args.out_dir / f"{args.mode}_summary.json"
+        summary_path.write_text(json.dumps(_safe_json(summary), indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        print(f"[jetson-prof] wrote summary: {_neutral_path_str(summary_path)}", flush=True)
+        extra_report = {"paired_opt_comparison": paired_opt} if paired_opt else None
 
     report_json_path = update_report_jetson_json(
-        args.out_dir, args.mode, hw, len(frame_items), config_summaries,
-        extra={"paired_opt_comparison": paired_opt} if paired_opt else None,
+        args.out_dir, args.mode, hw, len(frame_items), config_summaries, extra=extra_report,
     )
-    print(f"[jetson-prof] wrote summary: {_neutral_path_str(summary_path)}", flush=True)
     print(f"[jetson-prof] updated report payload: {_neutral_path_str(report_json_path)}", flush=True)
     return 0
 

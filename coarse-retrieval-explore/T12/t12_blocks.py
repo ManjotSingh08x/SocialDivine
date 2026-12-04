@@ -255,9 +255,14 @@ def run_dsmac_t12(
     east = (xx + tw * 0.5 - S_px * 0.5) * gsd_c
     north = (S_px * 0.5 - (yy + th * 0.5)) * gsd_c
     ok = (vfrac >= sd_dsmac.MIN_VALID) & (east * east + north * north <= R * R)
+    if S.is_cuda:
+        torch.cuda.synchronize(S.device)
+    t_pk0 = time.perf_counter()
     pk = sd_dsmac.peaks(S, ok, 0.5 * tile_m / gsd_c, k)
+    t_peaks = time.perf_counter() - t_pk0
     if not pk:
-        return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px, "dsmac_s": round(time.perf_counter() - t0, 4)}
+        return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px,
+                    "dsmac_peaks_s": round(t_peaks, 5), "dsmac_s": round(time.perf_counter() - t0, 4)}
 
     e = np.array([float(east[0, x]) for _, x in pk], dtype=np.float64)
     n = np.array([float(north[y, 0]) for y, _ in pk], dtype=np.float64)
@@ -292,6 +297,7 @@ def run_dsmac_t12(
         "dsmac_px": int(S_px),
         "dsmac_sweep_k": int(len(pairs)),
         "dsmac_ratio": round(float(ratio), 4),
+        "dsmac_peaks_s": round(t_peaks, 5),
         "dsmac_s": round(time.perf_counter() - t0, 4),
         "global_peaks_uav": global_uav[:8],
     }
@@ -476,6 +482,7 @@ def run_pass2_cached(
     filter_threshold: float = 0.10,
     max_shift_m: float = 200.0,
     return_render_bundle: bool = False,
+    use_qfeat_cache: bool = True,
 ) -> Any:
     """OPT-5 + OPT-1: Bit-identical drop-in for ttiers.run_pass2_dual_render_compare.
 
@@ -546,12 +553,17 @@ def run_pass2_cached(
 
     uv_parts, obj_parts, sc_parts = [], [], []
     for vk in view_keys:
-        ck = (vk, W_r, H_r)
-        if ck not in rc_qcache:
+        if use_qfeat_cache:
+            ck = (vk, W_r, H_r)
+            if ck not in rc_qcache:
+                q_im = modes[vk]
+                q_up = cv2.resize(q_im, (W_r, H_r), interpolation=interp) if interp is not None else q_im
+                rc_qcache[ck] = ttiers.extract_disk_features(matcher_obj, q_up, qm_up, subpixel=True)
+            q_feat = rc_qcache[ck]
+        else:
             q_im = modes[vk]
             q_up = cv2.resize(q_im, (W_r, H_r), interpolation=interp) if interp is not None else q_im
-            rc_qcache[ck] = ttiers.extract_disk_features(matcher_obj, q_up, qm_up, subpixel=True)
-        q_feat = rc_qcache[ck]
+            q_feat = ttiers.extract_disk_features(matcher_obj, q_up, qm_up, subpixel=True)
         if q_feat is None:
             continue
         mm = ttiers.match_preextracted_disk(matcher_obj, q_feat, s_feat, filter_threshold=filter_threshold)
@@ -919,6 +931,7 @@ def run_b6_stage2e_orient_rc(
     max_reproj_override: Optional[float] = None,
     max_shift_rel_alt: float = 0.25,
     polish_view_carryover: bool = True,
+    use_qfeat_cache: bool = True,
 ) -> Optional[Tuple[Dict[str, Any], Any, Optional[Dict[str, Any]]]]:
     """B6: Stage 2e gradient-orientation alignment -> direct 3D DEM Double-Lock (100% 3D verified!).
 
@@ -1052,6 +1065,7 @@ def run_b6_stage2e_orient_rc(
                 up_override=try_up, return_both_unstrat_and_strat=True,
                 filter_threshold=0.05, max_shift_m=max(200.0, float(max_shift_rel_alt) * alt_i),
                 return_render_bundle=True,
+                use_qfeat_cache=use_qfeat_cache,
             )
             pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= max_pol_px)
             ok_i = bool(
@@ -1086,6 +1100,7 @@ def run_b6_stage2e_orient_rc(
                 p_use.est_lat, p_use.est_lon, R_pol, z_cl, cfg, fcache,
                 up_override=cfg.rc_polish_up, return_both_unstrat_and_strat=False,
                 filter_threshold=0.10, return_render_bundle=True,
+                use_qfeat_cache=use_qfeat_cache,
             )
             if p_clean is not None and p_clean.used_pnp:
                 sh_m = ttiers.geodesic_m(p_clean.est_lat, p_clean.est_lon, p_use.est_lat, p_use.est_lon)
@@ -1123,10 +1138,42 @@ def run_b6_stage2e_orient_rc(
 # Unified T12 Sandbox Pipeline Runner (Configuration IDs C0..C7, Uncapped Latency!)
 # ---------------------------------------------------------------------------
 
+def set_kernel_mode(enabled: bool) -> Dict[str, Any]:
+    """Toggle sd.kernels (origin/speedup-kernels: retrieval + dsmac_peaks) cleanly and return telemetry."""
+    en = bool(enabled)
+    if hasattr(settings, "KERNELS") and isinstance(settings.KERNELS, dict):
+        settings.KERNELS["retrieval"] = en
+        settings.KERNELS["dsmac_peaks"] = en
+    else:
+        settings.KERNELS = {"retrieval": en, "dsmac_peaks": en}
+    loaded = False
+    arch = None
+    err = None
+    try:
+        from sd import kernels as sd_kernels
+        arch = sd_kernels.arch_tag()
+        if en:
+            ops = sd_kernels.load()
+            loaded = ops is not None
+            err = sd_kernels.error()
+    except Exception as e:
+        err = repr(e)
+    return {
+        "requested": en,
+        "loaded": loaded,
+        "arch": arch,
+        "retrieval_active": bool(en and loaded),
+        "dsmac_peaks_active": bool(en and loaded),
+        "error": err,
+    }
+
+
 def make_config(cfg_id: str, **overrides) -> Dict[str, Any]:
-    """Build an explicit T12 ablation configuration dictionary (zero person names)."""
+    """Build an explicit T12 / T9 / T9+ / T12+ ablation configuration dictionary (zero person names)."""
     base = {
         "id": cfg_id,
+        "base_tier": "t11",
+        "use_kernels": False,
         "b1_erode": False,
         "b2_sweep_k": 1,
         "b2_max_disc_px": None,
@@ -1167,6 +1214,15 @@ def make_config(cfg_id: str, **overrides) -> Dict[str, Any]:
                    opt_rc_qfeat_cache=True, opt_share_b7_render=True),
         "C7": dict(b1_erode=True, b2_sweep_k=9, b3_flatfield=True, b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True,
                    b11_polish_view_carryover=True, opt_rc_qfeat_cache=True, opt_share_b7_render=True),
+        # Speedup-kernel quad comparison (T9 / T9+ / T12 / T12+)
+        "T9":   dict(base_tier="t9", use_kernels=False, opt_rc_qfeat_cache=False),
+        "T9+":  dict(base_tier="t9", use_kernels=True,  opt_rc_qfeat_cache=True),
+        "T12":  dict(base_tier="t11", use_kernels=False, b1_erode=True, b2_sweep_k=9, b3_flatfield=True,
+                     b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True, b11_polish_view_carryover=True,
+                     opt_rc_qfeat_cache=False, opt_share_b7_render=False),
+        "T12+": dict(base_tier="t11", use_kernels=True,  b1_erode=True, b2_sweep_k=9, b3_flatfield=True,
+                     b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True, b11_polish_view_carryover=True,
+                     opt_rc_qfeat_cache=True, opt_share_b7_render=True),
     }
     if cfg_id in presets:
         base.update(presets[cfg_id])
@@ -1183,8 +1239,9 @@ def run_coarse_t12(
     pool: int = 128,
     top_k: int = 28,
 ) -> Tuple[float, List[Tuple[float, float, float]], Dict[str, Any]]:
-    """Run T12 coarse stage (CAEVL raw -> DSMAC B1/B2/B3 -> CFOG+RIFT B3) with per-stage timing."""
+    """Run T12/T9 coarse stage (CAEVL raw -> DSMAC B1/B2/B3 -> CFOG+RIFT B3) with kernel dispatch & stage timing."""
     t_all = time.perf_counter()
+    kstat = set_kernel_mode(bool(cfg_t12.get("use_kernels", False)))
     lat_sc = float(sd_query.fnum(meta, "lat_sc"))
     lon_sc = float(sd_query.fnum(meta, "lon_sc"))
 
@@ -1197,14 +1254,30 @@ def run_coarse_t12(
     radius = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m * 0.5
     near = np.flatnonzero(e * e + n * n <= radius * radius)
     if near.size == 0:
-        return g, [], {"coarse_s": round(time.perf_counter() - t_all, 4)}
+        return g, [], {"coarse_s": round(time.perf_counter() - t_all, 4), "kernels": kstat}
 
+    t_enc0 = time.perf_counter()
     qt = loc.query_descriptor(q["preview"], q["preview_valid"])
-    scores = toks[near].astype(np.float32) @ qt
-    from sd.localise import nms_topk
-    picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
+    t_encode = time.perf_counter() - t_enc0
+
+    t_srch0 = time.perf_counter()
+    used_ret_kernel = False
+    if kstat["retrieval_active"]:
+        try:
+            from sd.kernels import retrieval as kret
+            if kret.usable(toks):
+                scores = kret.tile_scores(toks, near, qt)
+                picked = near[kret.nms_topk(scores, e[near], n[near], tile_m, pool)]
+                used_ret_kernel = True
+        except Exception:
+            used_ret_kernel = False
+    if not used_ret_kernel:
+        scores = toks[near].astype(np.float32) @ qt
+        from sd.localise import nms_topk
+        picked = near[nms_topk(scores, e[near], n[near], tile_m, pool)]
     score_of = dict(zip(near.tolist(), scores.tolist()))
     cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
+    t_search_nms = time.perf_counter() - t_srch0
     t_caevl = time.perf_counter() - t0
 
     # B3 + OPT-2: Shared 0.6 ms Huber flat-field for DSMAC & CFOG+RIFT ONLY (CAEVL remains raw!)
@@ -1212,7 +1285,7 @@ def run_coarse_t12(
     q_grad = ensure_shared_flatfield(q, meta) if cfg_t12["b3_flatfield"] else q
     t_ff = time.perf_counter() - t0
 
-    # B1 + B2 + OPT-4: DSMAC full-disc il_16
+    # B1 + B2 + OPT-4: DSMAC full-disc il_16 (auto-uses sd.kernels.dsmac_peaks when use_kernels=True!)
     t0 = time.perf_counter()
     dinfo: Dict[str, Any] = {}
     if loc.dsmac is not None:
@@ -1239,11 +1312,15 @@ def run_coarse_t12(
     t_rerank = time.perf_counter() - t0
 
     return g, cands[:top_k], {
+        "caevl_encode_s": round(t_encode, 5),
+        "caevl_search_nms_s": round(t_search_nms, 5),
         "caevl_s": round(t_caevl, 4),
         "ff_s": round(t_ff, 4),
+        "dsmac_peaks_s": round(float(dinfo.get("dsmac_peaks_s", 0.0)), 5),
         "dsmac_s": round(t_dsmac, 4),
         "rerank_s": round(t_rerank, 4),
         "coarse_s": round(time.perf_counter() - t_all, 4),
+        "kernels": dict(kstat, retrieval_used=used_ret_kernel),
         "dsmac_info": dinfo,
         "rerank_info": rinfo,
     }
@@ -1319,6 +1396,7 @@ def run_fine_t12(
                 yaw_i, pitch_i, roll_i, alt_i, init_lat, init_lon, init_R, init_z, cfg_in, fcache,
                 up_override=up_override, return_both_unstrat_and_strat=return_both_unstrat_and_strat,
                 filter_threshold=filter_threshold, return_render_bundle=want_bnd,
+                use_qfeat_cache=bool(cfg_t12.get("opt_rc_qfeat_cache", False)),
             )
             if want_bnd:
                 pv, pp, occ, agl_e, bnd = res_p
@@ -1361,6 +1439,7 @@ def run_fine_t12(
             min_inl_override=cfg_t12.get("b6_min_inl"),
             max_reproj_override=cfg_t12.get("b6_max_reproj"),
             polish_view_carryover=bool(cfg_t12["b11_polish_view_carryover"]),
+            use_qfeat_cache=bool(cfg_t12.get("opt_rc_qfeat_cache", False)),
         )
         t_b6 = time.perf_counter() - t_b6_0
         if b6_res is not None:
