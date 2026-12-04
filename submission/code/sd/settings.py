@@ -446,8 +446,11 @@ DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvM
 # candidates with these on vs off (scripts/kernels/equiv_candidates.py); coarse stage 48.8 -> 38.2 s over the 30.
 #   retrieval    CAEVL search: fused gather + fp16->fp32, C++ greedy NMS (bit-identical scores / picks, 8.2x)
 #   dsmac_peaks  DSMAC local-max NMS: van Herk window max on the GPU (bit-identical peaks, 18.9x)
+#   dsmac_grad   DSMAC orientation field: 7x7 blur + Sobel + polar fused (bit-identical to cuDNN under the production
+#                flags, peak GPU memory <= reference, 1.7x); with all three on, 10/10 real400 frames (centred_map)
+#                give identical candidates, coarse 22.6 -> 13.0 s
 # Other GPUs (x86 twin: no sm build shipped) load nothing and keep the Python path.
-KERNELS = {"retrieval": True, "dsmac_peaks": True}
+KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True}
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                            # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness

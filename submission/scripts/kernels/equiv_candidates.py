@@ -19,6 +19,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "code"))
 from sd import kernels, settings  # noqa: E402
+import sd.disklg.lightglue  # noqa: E402,F401  production cuDNN flags (deterministic), as the T-tier Localiser sets them
 import sd.localise as sl  # noqa: E402
 from sd.query import prepare  # noqa: E402
 
