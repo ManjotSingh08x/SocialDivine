@@ -17,6 +17,7 @@ import re
 import shutil
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
@@ -131,28 +132,73 @@ def _interp_grid(g, h, w, rows=(0, None), cols=(0, None)):
     return (_interp_weights(h, *rows) @ np.asarray(g, np.float64) @ _interp_weights(w, *cols).T).astype(np.float32)
 
 
-class MapSource:
-    """One GeoTIFF plus its global stretch and optional uint8 pyramid memmaps."""
+class _DatasetLRU:
+    """Bounded per-process LRU of open rasterio handles to avoid EMFILE on large multi-scene maps."""
 
-    def __init__(self, path, stretch, pyramid=None):
+    def __init__(self, max_open=32):
+        self.max_open = max(1, int(max_open))
+        self._handles = OrderedDict()
+
+    def get(self, path):
+        ds = self._handles.get(path)
+        if ds is not None and not ds.closed:
+            self._handles.move_to_end(path)
+            return ds
+        ds = rasterio.open(path)
+        self._handles[path] = ds
+        self._handles.move_to_end(path)
+        while len(self._handles) > self.max_open:
+            _, old = self._handles.popitem(last=False)
+            try:
+                old.close()
+            except Exception:
+                pass
+        return ds
+
+    def close_all(self):
+        for ds in self._handles.values():
+            try:
+                ds.close()
+            except Exception:
+                pass
+        self._handles.clear()
+
+
+class MapSource:
+    """One GeoTIFF plus its global stretch and optional uint8 pyramid memmaps (lazy LRU handle)."""
+
+    def __init__(self, path, stretch, pyramid=None, _lru=None):
         self.path = path
-        self.ds = rasterio.open(path)
-        self.bands = grey_bands(self.ds)
-        self.alpha_idx = alpha_band(self.ds)
-        self.nodata = self.ds.nodata
-        self.crs = self.ds.crs
-        self.inv = ~self.ds.transform
-        self.bounds_wgs84 = tuple(transform_bounds(self.crs, WGS84, *self.ds.bounds, densify_pts=21))
+        self._lru = _lru
+        self._own_ds = None
+        with rasterio.open(path) as ds:
+            self.width = int(ds.width)
+            self.height = int(ds.height)
+            self.bands = grey_bands(ds)
+            self.alpha_idx = alpha_band(ds)
+            self.nodata = ds.nodata
+            self.crs = ds.crs
+            self.inv = ~ds.transform
+            self.bounds_wgs84 = tuple(transform_bounds(self.crs, WGS84, *ds.bounds, densify_pts=21))
         self.stretch = tuple(stretch)
         self.pyramid = {}
         for f, p in (pyramid or {}).items():
             if os.path.isfile(p):
                 self.pyramid[int(f)] = np.load(p, mmap_mode="r")
 
+    @property
+    def ds(self):
+        if self._lru is not None:
+            return self._lru.get(self.path)
+        if self._own_ds is None or self._own_ds.closed:
+            self._own_ds = rasterio.open(self.path)
+        return self._own_ds
+
     def _native(self, c0, r0, c1, r1, q):
+        ds = self.ds
         win = Window(c0, r0, c1 - c0, r1 - r0)
         oh, ow = max(1, math.ceil((r1 - r0) / q)), max(1, math.ceil((c1 - c0) / q))
-        data = self.ds.read(
+        data = ds.read(
             self.bands,
             window=win,
             out_shape=(len(self.bands), oh, ow),
@@ -163,7 +209,7 @@ class MapSource:
             if np.isfinite(self.nodata):
                 valid &= data[0] != float(self.nodata)
         elif self.alpha_idx is not None:
-            a = self.ds.read(self.alpha_idx, window=win, out_shape=(oh, ow), resampling=Resampling.nearest)
+            a = ds.read(self.alpha_idx, window=win, out_shape=(oh, ow), resampling=Resampling.nearest)
             valid &= a > 0
         else:
             valid &= data[0] != 0
@@ -182,11 +228,11 @@ class MapSource:
         x, y = local_to_crs(east, north, lat0, lon0, self.crs)
         col, row = self.inv * (np.asarray(x), np.asarray(y))
         cmin, cmax, rmin, rmax = col.min(), col.max(), row.min(), row.max()
-        if cmax < 0 or rmax < 0 or cmin > self.ds.width or rmin > self.ds.height:
+        if cmax < 0 or rmax < 0 or cmin > self.width or rmin > self.height:
             return None, None
         s = max(float(np.hypot(col[0, -1] - col[0, 0], row[0, -1] - row[0, 0])) / max(w - 1, 1), 1e-9)
         c0, r0 = max(0, int(math.floor(cmin)) - 2), max(0, int(math.floor(rmin)) - 2)
-        c1, r1 = min(self.ds.width, int(math.ceil(cmax)) + 3), min(self.ds.height, int(math.ceil(rmax)) + 3)
+        c1, r1 = min(self.width, int(math.ceil(cmax)) + 3), min(self.height, int(math.ceil(rmax)) + 3)
         if c1 <= c0 or r1 <= r0:
             return None, None
         factors = [f for f in self.pyramid if f <= s]
@@ -237,16 +283,21 @@ class MapSource:
 class MapSet:
     """Collection of MapSource rasters with north-up metric rendering across scene seams."""
 
-    def __init__(self, sources):
+    def __init__(self, sources, max_open_files=32):
         self.sources = sources
+        self._lru = _DatasetLRU(max_open=max_open_files)
+        for s in self.sources:
+            if s._lru is None:
+                s._lru = self._lru
 
     @classmethod
-    def from_index(cls, index, map_dir, preprocess_dir):
+    def from_index(cls, index, map_dir, preprocess_dir, max_open_files=32):
+        lru = _DatasetLRU(max_open=max_open_files)
         out = []
         for m in index["maps"]:
             pyr = {f: os.path.join(preprocess_dir, p) for f, p in m.get("pyramid", {}).items()}
-            out.append(MapSource(os.path.join(map_dir, m["file"]), m["stretch"], pyr))
-        return cls(out)
+            out.append(MapSource(os.path.join(map_dir, m["file"]), m["stretch"], pyr, _lru=lru))
+        return cls(out, max_open_files=max_open_files)
 
     def render(self, lat0, lon0, gsd, w, h):
         img = np.zeros((h, w), np.float32)

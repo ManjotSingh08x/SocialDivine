@@ -1,8 +1,9 @@
 # Jetson container (timed run): NVIDIA Jetson Orin NX 16 GB, 15 W
 
-Everything is inside the image: `code/` (entry point `code/run`), `models/` (CAEVL; DISK "epipolar" + the team's
-retrained LightGlue, p67 and p100; XoFTR 640; the Copernicus DEM tile for the PnP step), and the Python packages.
-Nothing is downloaded at run time. Models, data and licences: `DECLARATIONS.md`.
+Everything is inside the image: `code/` (entry point `code/run`, default `FINE_SCHEDULE = "t11"` with `CAEVL`
+retrieval + DISK `"epipolar"` + retrained LightGlue `p100` + satellite-on-DEM MAP-PnP), `models/` (CAEVL; DISK
+`"epipolar"` + LightGlue `p100`; fallback dev DEM tile), and the Python packages
+(including `scipy==1.13.1`). Nothing is downloaded at run time. Models, data and licences: `DECLARATIONS.md`.
 
 ## Build (on the Jetson)
 ```
@@ -33,8 +34,10 @@ Behaviour:
 - Each image is answered on its own: no information is carried between images, and file names, order and timing are
   not used.
 
-Latency per image on the Orin NX at 15 W with this pipeline (mid-term harness, full compressed map, defaults):
-400 real dev frames mean 6.4 s, p95 11.7 s; 800 synthetic frames mean 4.3 s, p95 7.4 s. Whole-machine memory during
-a run is about 8.6 to 9.9 GB of the shared 16 GB.
+Latency and memory on the Orin NX at 15 W with the default `T11` pipeline (`CAEVL`, `K=24`, `PYRAMID_IN_RAM = False`,
+`MMAP_PAGECACHE_DROP_AVAIL_MB = 5120`, full compressed map):
+100 real dev tuning frames (`rand42_tune100`, solo 15 W): mean 7.66 s, max 20.28 s (0 over 30 s, 0 wrong), peak whole-machine
+RSS ~7.7 GiB (`~7.6 GiB` minimum free RAM, 0 OOM/NvMap retries/swap). On 4-seed `test400` (1,600 frames): 3,326.2 / 4,000
+mean total points (91.3% availability, 0 wrong); on `syn800`: 7,735 / 8,000 (0 wrong).
 
 The mid-term harness protocol is still available: `docker run -i ... --entrypoint /opt/sd/code/run IMAGE serve`.

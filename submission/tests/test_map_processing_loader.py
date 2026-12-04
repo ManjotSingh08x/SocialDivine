@@ -120,7 +120,7 @@ def test_legacy_uncentred_tokens_still_centred(monkeypatch, tmp_path):
     assert np.array_equal(loc.by_level[1.6][2], expected)
 
 
-@pytest.mark.parametrize("schedule,expect_xoftr", [("akul_final", True), ("t9", False)])
+@pytest.mark.parametrize("schedule,expect_xoftr", [("akul_final", True), ("t9", False), ("t11", False)])
 def test_gpu_models_loaded_before_maps_and_tokens(monkeypatch, tmp_path, schedule, expect_xoftr):
     """GPU models + warmup must execute BEFORE MapSet.from_index and _load_tokens; XoFTR kept when needed."""
     import sd.disklg as disklg_mod

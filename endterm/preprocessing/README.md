@@ -21,8 +21,11 @@ It is fully automatic: no prompts, annotation or manual steps. Every model, weig
 5. **Logs:** `preprocess.log`, timed steps written by the pipeline, and `run_preprocessing.log`, the start, end and
    total wall-clock time.
 
-Nothing is fitted to the released region beyond this. The CAEVL weights and the query-centring constant were fixed on
-the development region before release.
+Nothing is fitted to the released region by default: the shipped `CAEVL` weights and query-centring constant were fixed on
+the development region before release. If self-supervised region-adapted weights are later bundled into
+`<artefacts_dir>/models/<encoder>.pt` (along with `<artefacts_dir>/query_mean.json` containing matching
+`weights_sha256`), `code/preprocess` automatically detects and embeds the map with those weights, records
+`index.json["builder"]["weights_sha256"]`, and `code/run` verifies SHA-256 agreement at startup.
 
 ## Expected runtime and resources
 Development region: 7 Cartosat-3 PAN scenes, 72.9 GiB of raw rasters, 711,775 tiles.
