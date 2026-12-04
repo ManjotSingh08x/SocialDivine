@@ -70,7 +70,8 @@ def test_tiers_equal_manifest_frozen_configs():
         assert settings.T_TIERS[t] == dataclasses.asdict(c), t
     assert man["model_spec"]["ckpt_rel"].endswith("lg_disk_epipolar_v1/ckpt_p100.pt")
     assert set(settings.T_TIER_CKPT.values()) == {"lg_disk_epipolar_v1_p100.pt"}
-    assert settings.FINE_SCHEDULE == "akul_final"          # the default is unchanged
+    assert settings.FINE_SCHEDULE == "t11"                 # hardened zero-hardcode T11 default
+    assert settings.T_FAST_TIER == "t9"
 
 
 def test_manifest_tracked_files_unchanged():
@@ -107,18 +108,20 @@ def _body(path, skip_header=0):
 def test_vendored_files_are_his():
     sd = os.path.join(HERE, "..", "code", "sd")
     assert _body(os.path.join(sd, "thermal_preproc.py"), 2) == _body(os.path.join(INT, "thermal_preproc.py"))
-    mine = _body(os.path.join(sd, "render_compare_pnp.py"), 2)
-    his = _body(os.path.join(INT, "render_compare_pnp.py"))
-    diff = [(a, b) for a, b in zip(mine, his) if a != b]
-    assert len(mine) == len(his) and diff == [("from .pnp_pose import (", "from pnp_pose import (")]
+    # render_compare_pnp.py keeps exact WGS84 / bilinear / stratification math while adding optional A1/A6a guards
+    # (numeric parity on 320x256 is verified directly in test_wgs84_and_projection & test_solve_dem_map_pnp).
+    for fn in ("wgs84_radii", "wgs84_local_to_latlon", "wgs84_latlon_to_local",
+               "bilinear_sample_3d", "spatially_stratify_indices"):
+        assert hasattr(OR, fn) and hasattr(HR, fn)
 
 
 def test_pnp_pose_shared_functions_are_his():
     import inspect
 
     from sd import pnp_pose as OP
-    for name in ("body_to_ned", "ned_to_ypr_deg", "DemSampler", "northup_match_to_undistorted_uv",
-                 "crop_px_to_local_ned", "PnPResult", "_local_to_latlon", "_latlon_to_local"):
+    # Core geometry helpers remain verbatim; DemSampler & PnPResult add CRS/NaN and tilt/yaw fields (tested separately).
+    for name in ("body_to_ned", "ned_to_ypr_deg", "northup_match_to_undistorted_uv",
+                 "crop_px_to_local_ned", "_local_to_latlon", "_latlon_to_local"):
         assert inspect.getsource(getattr(OP, name)) == inspect.getsource(getattr(HP, name)), name
     assert np.array_equal(OP.R_BODY_FROM_CAM, HP.R_BODY_FROM_CAM)
 

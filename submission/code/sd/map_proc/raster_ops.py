@@ -15,6 +15,7 @@ import multiprocessing as mp
 import os
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
@@ -36,9 +37,12 @@ CTRL = 17
 WGS84 = CRS.from_epsg(4326)
 _A, _F = 6378137.0, 1.0 / 298.257223563
 _E2 = _F * (2.0 - _F)
-_TRANSFORMERS = {}
+_TLS = threading.local()
 _U8_LUT = np.concatenate([[0.0], (np.arange(1, 256) - 1) / 254.0]).astype(np.float32)
-_DEM_NAME_RE = re.compile(r"(?:^|[_\-/])(dem|dsm|dtm|glo30|srtm|copernicus_dsm)(?:[_\-.]|$)", re.IGNORECASE)
+_DEM_NAME_RE = re.compile(
+    r"(?:^|[_\-/])(dem|dsm|dtm|glo30|srtm|copernicus_dsm|alos|aw3d|aster|nasadem|elev|elevation)(?:[_\-.]|$)",
+    re.IGNORECASE,
+)
 
 
 # ---- geodesy -------------------------------------------------------------------------------------
@@ -76,10 +80,13 @@ def local_to_latlon(east, north, lat0, lon0):
 
 
 def local_to_crs(east, north, lat0, lon0, crs):
+    cache = getattr(_TLS, "transformers", None)
+    if cache is None:
+        cache = _TLS.transformers = {}
     key = (WGS84.srs, CRS(crs).srs)
-    tf = _TRANSFORMERS.get(key)
+    tf = cache.get(key)
     if tf is None:
-        tf = _TRANSFORMERS[key] = Transformer.from_crs(WGS84, CRS(crs), always_xy=True)
+        tf = cache[key] = Transformer.from_crs(WGS84, CRS(crs), always_xy=True)
     lat, lon = local_to_latlon(east, north, lat0, lon0)
     return tf.transform(lon, lat)
 
@@ -87,13 +94,25 @@ def local_to_crs(east, north, lat0, lon0, crs):
 # ---- map reader (standalone MapSource / MapSet) --------------------------------------------------
 
 def grey_bands(ds):
-    """1-based band indexes averaged into one grey channel."""
+    """1-based band indexes averaged into one grey channel (handles 1-band, 2-band Gray+Alpha, RGB, multispectral)."""
     if ds.count == 1:
         return [1]
     ci = {c: i + 1 for i, c in enumerate(ds.colorinterp)}
     if all(c in ci for c in (ColorInterp.red, ColorInterp.green, ColorInterp.blue)):
         return [ci[ColorInterp.red], ci[ColorInterp.green], ci[ColorInterp.blue]]
-    return [1, 2, 3]
+    if ds.count == 2:
+        if len(ds.colorinterp) >= 2 and ds.colorinterp[1] in (ColorInterp.alpha, ColorInterp.undefined):
+            return [1]
+        return [1, 2]
+    return list(range(1, min(ds.count, 3) + 1))
+
+
+def alpha_band(ds):
+    """1-based index of an explicit alpha band if present, else None."""
+    for i, c in enumerate(ds.colorinterp, 1):
+        if c == ColorInterp.alpha:
+            return i
+    return None
 
 
 @lru_cache(maxsize=64)
@@ -119,6 +138,7 @@ class MapSource:
         self.path = path
         self.ds = rasterio.open(path)
         self.bands = grey_bands(self.ds)
+        self.alpha_idx = alpha_band(self.ds)
         self.nodata = self.ds.nodata
         self.crs = self.ds.crs
         self.inv = ~self.ds.transform
@@ -138,7 +158,15 @@ class MapSource:
             out_shape=(len(self.bands), oh, ow),
             resampling=Resampling.average if q > 1 else Resampling.nearest,
         ).astype(np.float32)
-        valid = data[0] != (self.nodata if self.nodata is not None else 0)
+        valid = np.isfinite(data[0])
+        if self.nodata is not None:
+            if np.isfinite(self.nodata):
+                valid &= data[0] != float(self.nodata)
+        elif self.alpha_idx is not None:
+            a = self.ds.read(self.alpha_idx, window=win, out_shape=(oh, ow), resampling=Resampling.nearest)
+            valid &= a > 0
+        else:
+            valid &= data[0] != 0
         grey = data[0] if len(self.bands) == 1 else data.mean(axis=0)
         lo, hi = self.stretch
         img = np.clip((grey - lo) / (hi - lo), 0.0, 1.0)
@@ -257,12 +285,17 @@ def drop_page_cache(*paths):
 
 
 def is_dem_raster(path, ds):
-    """Heuristic distinguishing elevation DEM rasters from optical/PAN satellite imagery."""
+    """Heuristic distinguishing elevation DEM rasters (EPSG:4326 or projected, float or int16) from imagery."""
     if _DEM_NAME_RE.search(os.path.basename(path)):
         return True
-    if ds.count == 1 and ds.dtypes[0] in ("float32", "float64") and ds.crs is not None and ds.crs.is_geographic:
+    tags_s = " ".join(f"{k}={v}" for k, v in (ds.tags() or {}).items())
+    if tags_s and _DEM_NAME_RE.search(tags_s):
+        return True
+    if ds.count == 1 and ds.dtypes[0] in ("int16", "float32", "float64") and ds.crs is not None:
         rx, ry = abs(ds.res[0]), abs(ds.res[1])
-        if 1e-4 <= rx <= 2e-3 and 1e-4 <= ry <= 2e-3:
+        if ds.crs.is_geographic and 1e-4 <= rx <= 5e-3 and 1e-4 <= ry <= 5e-3:
+            return True
+        if ds.crs.is_projected and 10.0 <= rx <= 500.0 and 10.0 <= ry <= 500.0:
             return True
     return False
 
@@ -391,13 +424,14 @@ def _copy_one_raster(job):
     part = dst + ".part"
     with rasterio.open(src) as s:
         p = s.profile.copy()
+        pred = 3 if np.issubdtype(np.dtype(s.dtypes[0]), np.floating) else 2
         p.update(
             driver="GTiff",
             tiled=True,
             blockxsize=256,
             blockysize=256,
             compress="deflate",
-            predictor=2,
+            predictor=pred,
             zlevel=6,
             BIGTIFF="YES",
         )
@@ -433,15 +467,41 @@ def copy_rasters(sat_files, raw_dir, map_out_dir, workers=8, strip_rows=1024, lo
     return [os.path.splitext(rel)[0] + ".tif" for rel in sat_files]
 
 
-def sampled_stretch(ds, bands, nodata, grid=8, win=512):
-    """2-98 % global stretch sampled across an 8x8 grid of 512x512 windows."""
+def sampled_stretch(ds, bands, nodata, grid=8, win=512, alpha_idx=None):
+    """2-98 % global stretch sampled across an 8x8 grid of 512x512 windows (with full-scene decimated fallback)."""
+    a_idx = alpha_band(ds) if alpha_idx is None else alpha_idx
+
+    def _valid(d, w=None, oh_ow=None):
+        m = np.isfinite(d[0])
+        if nodata is not None:
+            if np.isfinite(nodata):
+                m &= d[0] != float(nodata)
+        elif a_idx is not None:
+            kw = {"window": w} if w is not None else {}
+            if oh_ow is not None:
+                kw["out_shape"] = oh_ow
+                kw["resampling"] = Resampling.nearest
+            m &= ds.read(a_idx, **kw) > 0
+        else:
+            m &= d[0] != 0
+        return m
+
     vals = []
     for r in np.linspace(0, max(0, ds.height - win), grid).astype(int):
         for c in np.linspace(0, max(0, ds.width - win), grid).astype(int):
-            d = ds.read(bands, window=Window(int(c), int(r), min(win, ds.width), min(win, ds.height))).astype(np.float64)
-            m = d[0] != (nodata if nodata is not None else 0)
-            vals.append(d.mean(0)[m][::4])
-    v = np.concatenate(vals)
+            w = Window(int(c), int(r), min(win, ds.width), min(win, ds.height))
+            d = ds.read(bands, window=w).astype(np.float64)
+            m = _valid(d, w=w)
+            if m.any():
+                vals.append(d.mean(0)[m][::4])
+    v = np.concatenate(vals) if vals else np.empty(0, dtype=np.float64)
+    if v.size < 1000:
+        # Thin rotated swaths can miss the 8x8 sample grid: fall back to a <= 4096 px decimated full-scene read.
+        scale = min(1.0, 4096.0 / max(1, max(ds.width, ds.height)))
+        oh, ow = max(1, int(ds.height * scale)), max(1, int(ds.width * scale))
+        d = ds.read(bands, out_shape=(len(bands), oh, ow), resampling=Resampling.nearest).astype(np.float64)
+        m = _valid(d, oh_ow=(oh, ow))
+        v = d.mean(0)[m]
     if v.size == 0:
         raise ValueError(f"{ds.name}: no valid pixels in the stretch sample")
     lo, hi = np.percentile(v, STRETCH_PERCENTILES)
@@ -480,7 +540,8 @@ def _build_one_pyramid(job):
     t = time.time()
     with rasterio.open(raw_path) as ds:
         bands = grey_bands(ds)
-        stretch = sampled_stretch(ds, bands, ds.nodata)
+        a_idx = alpha_band(ds)
+        stretch = sampled_stretch(ds, bands, ds.nodata, alpha_idx=a_idx)
         active = [f for f in factors if min(ds.width, ds.height) // f >= 16]
         if not active:
             raise ValueError(f"{raw_path}: too small ({ds.width}x{ds.height}) for factors {factors}")
@@ -507,9 +568,19 @@ def _build_one_pyramid(job):
             for c0 in range(0, ds.width, chunk_a):
                 cw = min(chunk_a, ds.width - c0)
                 pw = -(-cw // f_max) * f_max
-                d = ds.read(bands, window=Window(c0, r0, cw, rh)).astype(np.float32)
-                m = (d[0] != nd).astype(np.float32)
+                w_in = Window(c0, r0, cw, rh)
+                d = ds.read(bands, window=w_in).astype(np.float32)
+                vm = np.isfinite(d[0])
+                if ds.nodata is not None:
+                    if np.isfinite(ds.nodata):
+                        vm &= d[0] != float(ds.nodata)
+                elif a_idx is not None:
+                    vm &= ds.read(a_idx, window=w_in) > 0
+                else:
+                    vm &= d[0] != 0
+                m = vm.astype(np.float32)
                 grey = d[0] if len(bands) == 1 else d.mean(0)
+                grey = np.where(vm, grey, lo)
                 v = np.clip((grey - lo) * inv_span, 0.0, 1.0) * m
                 if ph != rh or pw != cw:
                     v = np.pad(v, ((0, ph - rh), (0, pw - cw)))

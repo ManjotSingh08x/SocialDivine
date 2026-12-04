@@ -171,14 +171,21 @@ class Localiser:
         if built_with != settings.RETRIEVAL_ENCODER:
             raise ValueError(f"preprocess tokens are {built_with}, settings.RETRIEVAL_ENCODER is "
                              f"{settings.RETRIEVAL_ENCODER}: re-run code/preprocess")
-        tokens = np.load(os.path.join(pre, "tokens.npy"), mmap_mode="r")  # (N, D) float16, L2-normalised
+        tok_path = os.path.join(pre, "tokens.npy")
+        self.tokens_path = tok_path
+        tokens = np.load(tok_path, mmap_mode="r")  # (N, D) float16, L2-normalised
         pre_centred = bool(self.index.get("tokens_centred", False))
+        enc_w = getattr(self, "_encoder_weights_path", None)
+        enc_art = bool(getattr(self, "_encoder_from_artefacts", False))
         if pre_centred:
             if not settings.CENTRE_DESCRIPTORS:
                 raise ValueError("preprocess/tokens.npy is pre-centred (tokens_centred=true) but "
                                  "CENTRE_DESCRIPTORS is False")
-            self.thermal_mean = centring.load_thermal_mean(centring.query_mean_path(), tokens.shape[1],
-                                                           settings.RETRIEVAL_ENCODER)
+            qm_path = centring.query_mean_path(settings.RETRIEVAL_ENCODER, preprocess_dir=pre)
+            self.thermal_mean = centring.load_thermal_mean(
+                qm_path, tokens.shape[1], settings.RETRIEVAL_ENCODER,
+                weights_path=enc_w, require_sha_match=enc_art,
+            )
             slices = self.index.get("level_slices")
             self.by_level = {}
             for g in self.levels:
@@ -202,8 +209,11 @@ class Localiser:
         # centred retrieval: tile tokens - their level's satellite mean, query - the thermal mean, re-normalised
         self.thermal_mean, sat_means = None, None
         if settings.CENTRE_DESCRIPTORS:
-            self.thermal_mean = centring.load_thermal_mean(centring.query_mean_path(), tokens.shape[1],
-                                                           settings.RETRIEVAL_ENCODER)
+            qm_path = centring.query_mean_path(settings.RETRIEVAL_ENCODER, preprocess_dir=pre)
+            self.thermal_mean = centring.load_thermal_mean(
+                qm_path, tokens.shape[1], settings.RETRIEVAL_ENCODER,
+                weights_path=enc_w, require_sha_match=enc_art,
+            )
             sat_means = centring.load_sat_means(pre, tiles, tokens, log)
         self.by_level = {}  # level -> (lats, lons, tokens as ranked: float32, L2-normalised, centred if enabled)
         for g in self.levels:
@@ -239,7 +249,24 @@ class Localiser:
                 raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
         # Load & warm up GPU models BEFORE opening large map pyramids / tiles / tokens so Linux page cache
         # does not starve NvMap CUDA allocations on Jetson Orin NX.
-        self.encoder = make_encoder(device=device)
+        # Support unseen-map self-supervised finetuned weights bundled in <preprocess_dir>/models/.
+        self._encoder_from_artefacts = False
+        self._encoder_weights_path = (
+            settings.MIXVPR_WEIGHTS if settings.RETRIEVAL_ENCODER == "mixvpr"
+            else (settings.CAEVL_WEIGHTS if settings.RETRIEVAL_ENCODER == "caevl" else None)
+        )
+        enc_kw = {}
+        art_enc_cands = [os.path.join(pre, "models", f"{settings.RETRIEVAL_ENCODER}.pt")]
+        if settings.RETRIEVAL_ENCODER == "caevl":
+            art_enc_cands.append(os.path.join(pre, "models", "caevl.pt"))
+        for art_enc in art_enc_cands:
+            if os.path.isfile(art_enc):
+                enc_kw["weights"] = art_enc
+                self._encoder_weights_path = art_enc
+                self._encoder_from_artefacts = True
+                log(f"encoder: using artefacts-bundled weights {art_enc}")
+                break
+        self.encoder = make_encoder(device=device, **enc_kw)
         self.matcher = None
         if not self.ttier:
             if settings.MATCHER in ("xoftr", "minima_xoftr"):  # same network; minima_xoftr = MINIMA's XoFTR weights
@@ -253,11 +280,16 @@ class Localiser:
         if settings.MATCHER2 or self.ttier:
             if settings.MATCHER2 == "disk_lg" or self.ttier:
                 from .disklg import DiskLG
-                ckpt = (os.path.join(settings.MODELS_DIR, "disklg", settings.T_TIER_CKPT[settings.FINE_SCHEDULE])
-                        if self.ttier else settings.DISK_LG_CKPT)
+                art_lg = os.path.join(pre, "models", "lg_disk.pt")
+                if os.path.isfile(art_lg):
+                    ckpt = art_lg
+                    log(f"DISK+LG: using artefacts-bundled weights {art_lg}")
+                else:
+                    ckpt = (os.path.join(settings.MODELS_DIR, "disklg", settings.T_TIER_CKPT[settings.FINE_SCHEDULE])
+                            if self.ttier else settings.DISK_LG_CKPT)
                 self.matcher2 = DiskLG(settings.DISK_LG_WEIGHTS, ckpt, device=str(pick_device(device)),
                                        max_kp=settings.DISK_LG_MAX_KP, impl=settings.DISK_LG_IMPL,
-                                       fp16=settings.DISK_LG_FP16)
+                                       fp16=settings.DISK_LG_FP16, load_adaptive=not self.ttier)
                 log(f"DISK+LG {os.path.basename(ckpt)}")
             else:
                 self.matcher2 = MinimaMatcher(settings.MATCHER2, device)

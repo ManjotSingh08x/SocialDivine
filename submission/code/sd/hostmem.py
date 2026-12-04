@@ -51,12 +51,39 @@ def apply_process_policy(log=print):
     return out
 
 
+def _mem_available_mb():
+    """Linux MemAvailable in MiB from /proc/meminfo, or None if unavailable."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) / 1024.0
+    except OSError:
+        return None
+    return None
+
+
 def after_frame(loc):
-    """Between frames (after the answer is out): drop the map's page cache, release torch's cached GPU blocks when the
-    caching allocator holds more than CUDA_EMPTY_CACHE_MB. Returns what was done (for the log)."""
+    """Between frames (after the answer is out): drop the map's page cache, evict mmap pyramid/token page cache when
+    MemAvailable dips below MMAP_PAGECACHE_DROP_AVAIL_MB (10,000 km2 Orin safety), and release torch's cached GPU
+    blocks when the caching allocator holds more than CUDA_EMPTY_CACHE_MB. Returns what was done (for the log)."""
     out = {}
     if settings.MAP_PAGECACHE_DROP and hasattr(getattr(loc, "maps", None), "drop_page_cache"):
         loc.maps.drop_page_cache()
+    avail_thresh = getattr(settings, "MMAP_PAGECACHE_DROP_AVAIL_MB", 5120)
+    if settings.MAP_PAGECACHE_DROP and avail_thresh is not None:
+        avail_mb = _mem_available_mb()
+        if avail_mb is not None and avail_mb < float(avail_thresh):
+            mmap_paths = []
+            if hasattr(getattr(loc, "maps", None), "mmap_pyramid_paths"):
+                mmap_paths.extend(loc.maps.mmap_pyramid_paths())
+            tok_p = getattr(loc, "tokens_path", None)
+            if tok_p and os.path.isfile(tok_p):
+                mmap_paths.append(tok_p)
+            if mmap_paths:
+                drop_file_cache(mmap_paths)
+                out["mmap_cache_drop_files"] = len(mmap_paths)
+                out["mem_avail_mb"] = round(avail_mb, 1)
     if settings.CUDA_EMPTY_CACHE_MB is not None:
         try:
             import torch
