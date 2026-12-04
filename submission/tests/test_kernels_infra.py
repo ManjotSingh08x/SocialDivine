@@ -45,7 +45,7 @@ def test_missing_library_falls_back(tmp_path, monkeypatch):
 @needs_lib
 def test_enabled_needs_setting():
     _fresh()
-    assert not kernels.enabled("ping")          # KERNELS is empty by default: nothing switches on by itself
+    assert not kernels.enabled("ping")          # a name not in settings.KERNELS is off
     settings.KERNELS["ping"] = True
     try:
         assert kernels.enabled("ping")
