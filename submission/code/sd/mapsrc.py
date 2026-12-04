@@ -101,6 +101,8 @@ def _interp_grid(g, h, w, rows=(0, None), cols=(0, None)):
     return (_interp_weights(h, *rows) @ np.asarray(g, np.float64) @ _interp_weights(w, *cols).T).astype(np.float32)
 
 
+_EMPTY = object()   # MapSource._plan: the crop overlaps this map but no output pixel samples it
+
 _U8_LUT = np.concatenate([[0.0], (np.arange(1, 256) - 1) / 254]).astype(np.float32)   # pyramid uint8 -> [0, 1]
 
 
@@ -182,6 +184,31 @@ class MapSource:
 
     def render(self, lat0, lon0, gsd, w, h):
         """Crop (h, w) at gsd m/px centred on (lat0, lon0); (None, None) if it misses this map."""
+        plan = self._plan(lat0, lon0, gsd, w, h)
+        if plan is None:
+            return None, None
+        img = np.zeros((h, w), np.float32)
+        cov_ok = np.zeros((h, w), bool)
+        if plan is _EMPTY:
+            return img, cov_ok
+        raster, mx, my, (v0, v1), (u0, u1) = plan
+        if raster[0] == "u8":
+            src, valid = _U8_LUT[raster[1]], raster[1] > 0
+        else:
+            src, valid = raster[1], raster[2]
+        map_x = _interp_grid(mx, h, w, (v0, v1), (u0, u1))
+        map_y = _interp_grid(my, h, w, (v0, v1), (u0, u1))
+        img[v0:v1, u0:u1] = cv2.remap(src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                                      borderValue=0)
+        cov = cv2.remap(valid.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        cov_ok[v0:v1, u0:u1] = cov >= 0.999
+        return img, cov_ok
+
+    def _plan(self, lat0, lon0, gsd, w, h):
+        """render()'s geometry and source raster, shared with MapSet.render_gpu: None if the crop misses this map,
+        _EMPTY if no output pixel samples it, else (raster, mx, my, (v0, v1), (u0, u1)): raster ("u8", pyramid block)
+        or ("f32", src, valid) from the GeoTIFF; mx, my the (CTRL, CTRL) source-pixel grid; the output window."""
         u = np.linspace(0, w - 1, CTRL)
         v = np.linspace(0, h - 1, CTRL)
         uu, vv = np.meshgrid(u, v)
@@ -191,13 +218,13 @@ class MapSource:
         col, row = self.inv * (np.asarray(x), np.asarray(y))  # continuous, pixel centre at k + 0.5
         cmin, cmax, rmin, rmax = col.min(), col.max(), row.min(), row.max()
         if cmax < 0 or rmax < 0 or cmin > self.width or rmin > self.height:
-            return None, None
+            return None
         # native source pixels per output pixel
         s = max(float(np.hypot(col[0, -1] - col[0, 0], row[0, -1] - row[0, 0])) / max(w - 1, 1), 1e-9)
         c0, r0 = max(0, int(math.floor(cmin)) - 2), max(0, int(math.floor(rmin)) - 2)
         c1, r1 = min(self.width, int(math.ceil(cmax)) + 3), min(self.height, int(math.ceil(rmax)) + 3)
         if c1 <= c0 or r1 <= r0:
-            return None, None
+            return None
         factors = [f for f in self.pyramid if f <= s]
         if s > settings.MAX_NATIVE_DECIMATION + 1 and factors:
             f = max(factors)
@@ -205,42 +232,33 @@ class MapSource:
             pc0, pr0 = c0 // f, r0 // f
             pc1, pr1 = min(p.shape[1], -(-c1 // f)), min(p.shape[0], -(-r1 // f))
             block = np.asarray(p[pr0:pr1, pc0:pc1])
-            src = _U8_LUT[block]
-            valid = block > 0
+            raster = ("u8", block)
             mx = (col / f - pc0 - 0.5)
             my = (row / f - pr0 - 0.5)
         else:
             q = int(min(settings.MAX_NATIVE_DECIMATION, max(1, math.floor(s))))
             with diag.Read("gdal", (os.path.basename(os.path.dirname(self.path)), c1 - c0, r1 - r0, q)):
                 src, valid, sx, sy = self._native(c0, r0, c1, r1, q)
+            raster = ("f32", src, valid)
             mx = (col - c0) / sx - 0.5
             my = (row - r0) / sy - 0.5
         # only the output window this file can cover: control points that land inside the source block, plus one
         # control cell around them (the mapping is smooth between control points); the rest stays 0 / invalid.
         # A control point counts as inside when it is within one control cell (in source pixels) of the block, so
         # every output pixel that samples the block lies in a cell with an inside corner.
-        sh, sw = src.shape
+        sh, sw = raster[1].shape
         cell = 2 + max(float(np.abs(np.diff(mx, axis=1)).max()), float(np.abs(np.diff(my, axis=0)).max()),
                        float(np.abs(np.diff(mx, axis=0)).max()), float(np.abs(np.diff(my, axis=1)).max()))
         inside = (mx > -cell) & (mx < sw + cell) & (my > -cell) & (my < sh + cell)
-        img = np.zeros((h, w), np.float32)
-        cov_ok = np.zeros((h, w), bool)
         if not inside.any():
-            return img, cov_ok
+            return _EMPTY
         ii, jj = np.nonzero(inside)
         cu, cv_ = np.linspace(0, w - 1, CTRL), np.linspace(0, h - 1, CTRL)
         u0 = int(math.floor(cu[max(jj.min() - 1, 0)]))
         u1 = int(math.ceil(cu[min(jj.max() + 1, CTRL - 1)])) + 1
         v0 = int(math.floor(cv_[max(ii.min() - 1, 0)]))
         v1 = int(math.ceil(cv_[min(ii.max() + 1, CTRL - 1)])) + 1
-        map_x = _interp_grid(mx, h, w, (v0, v1), (u0, u1))
-        map_y = _interp_grid(my, h, w, (v0, v1), (u0, u1))
-        img[v0:v1, u0:u1] = cv2.remap(src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
-                                      borderValue=0)
-        cov = cv2.remap(valid.astype(np.float32), map_x, map_y, cv2.INTER_LINEAR,
-                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        cov_ok[v0:v1, u0:u1] = cov >= 0.999
-        return img, cov_ok
+        return raster, mx, my, (v0, v1), (u0, u1)
 
 
 class MapSet:
@@ -324,6 +342,78 @@ class MapSet:
             if valid.all():
                 break
         return img, valid
+
+    def render_gpu(self, lat0, lon0, gsd, w, h, device):
+        """render() on the GPU (sd/kernels render_window, settings.KERNELS["render"]): (img float32 (h, w), valid bool
+        (h, w)) as CUDA tensors, bit-identical to render() (tests/test_kernels_render.py). Per map file only the
+        17 x 17 geometry and T = Ay @ grid (the same numpy product as _interp_grid's first) run on the CPU."""
+        with diag.Read("render", (round(float(gsd), 3), w, h)):
+            return self._render_gpu(lat0, lon0, gsd, w, h, device)
+
+    def _render_gpu(self, lat0, lon0, gsd, w, h, device):
+        import torch
+        from . import kernels
+        ops = kernels.load()
+        lut, tab = _gpu_tables(device)
+        img = torch.zeros((h, w), dtype=torch.float32, device=device)
+        valid = torch.zeros((h, w), dtype=torch.bool, device=device)
+        half_m = 0.5 * math.hypot(w, h) * gsd
+        m_lat, m_lon = geo.m_per_deg(lat0)
+        dlat, dlon = half_m / m_lat, half_m / m_lon
+        t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(device)  # noqa: E731
+        for src in self.sources:
+            bw, bs, be, bn = src.bounds_wgs84
+            if lon0 + dlon < bw or lon0 - dlon > be or lat0 + dlat < bs or lat0 - dlat > bn:
+                continue
+            plan = src._plan(lat0, lon0, gsd, w, h)
+            if plan is None or plan is _EMPTY:       # render(): None, or all-invalid -> takes nothing
+                continue
+            raster, mx, my, (v0, v1), (u0, u1) = plan
+            Ay = _interp_weights(h, v0, v1)
+            k0, aw, _ = _interp_cols(w, u0, u1)
+            Tx = Ay @ np.asarray(mx, np.float64)
+            Ty = Ay @ np.asarray(my, np.float64)
+            if raster[0] == "u8":
+                s_t, v_t = t(raster[1]), None
+            else:
+                s_t, v_t = t(np.asarray(raster[1], np.float32)), t(np.asarray(raster[2], np.uint8))
+            ops.render_window(t(Tx), t(Ty), t(k0), t(aw), s_t, v_t, lut, tab, img, valid, v0, u0,
+                              RENDER_IMODE, RENDER_RMODE, None)
+        return img, valid
+
+
+# sd/kernels/csrc/render.cu rounding modes, chosen by experiment (tests/test_kernels_render.py, inside
+# team4389:mid2-scipy, OpenCV 4.10 aarch64, 20 map-file windows of 6 real DSMAC discs): every interpolation mode
+# reproduces _interp_grid on 100 % of pixels; only rmode 2, fma(S3,w3, fma(S2,w2, fma(S0,w0, S1*w1))), reproduces
+# cv2.remap's image on 100 % (the others 80-96 %); the validity remap matches under every mode (exact products).
+RENDER_IMODE = 0
+RENDER_RMODE = 2
+
+
+def _interp_cols(n, lo=0, hi=None):
+    """_interp_weights(n, lo, hi)'s two non-zero columns per row: (k0 int32 (m,), weights float64 (m, 2)), the
+    same expressions (x0 = min(int(x), CTRL - 2); weights 1 - fx at k0, fx at k0 + 1)."""
+    A = _interp_weights(n, lo, hi)
+    hi = n if hi is None else hi
+    x0 = np.minimum(np.linspace(0, CTRL - 1, n)[lo:hi].astype(int), CTRL - 2)
+    r = np.arange(len(x0))
+    return x0.astype(np.int32), np.stack([A[r, x0], A[r, x0 + 1]], 1), A
+
+
+_GPU_TABLES = {}
+
+
+def _gpu_tables(device):
+    """(LUT uint8 -> [0, 1], OpenCV's 32 x 32 bilinear weight table) on `device`. The table is OpenCV's
+    initInterTab2D(INTER_LINEAR) for float: (1 - fy, fy) x (1 - fx, fx), f = i / 32 (all exact in float32)."""
+    import torch
+    key = str(device)
+    if key not in _GPU_TABLES:
+        f = np.arange(32, dtype=np.float32) * np.float32(1 / 32)
+        c = np.stack([np.float32(1) - f, f], 1)                                   # (32, 2)
+        tab = (c[:, None, :, None] * c[None, :, None, :]).astype(np.float32)      # (fy, fx, ky, kx)
+        _GPU_TABLES[key] = (torch.from_numpy(_U8_LUT.copy()).to(device), torch.from_numpy(tab.reshape(-1)).to(device))
+    return _GPU_TABLES[key]
 
 
 def compute_stretch(ds, bands, nodata, percentiles=None, alpha_idx=None):
