@@ -18,6 +18,10 @@ rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude overrides.json --exc
 for f in $MODEL_FILES; do mkdir -p "$out/models/$(dirname "$f")"; cp -p "$here/models/$f" "$out/models/$f"; done
 for l in "$here"/models/{caevl,disklg}/LICENSE*; do [ -f "$l" ] && cp -p "$l" "$out/models/$(basename "$(dirname "$l")")/"; done
 [ -d "$here/models/dem" ] && rsync -aL "$here/models/dem/" "$out/models/dem/"
+# Hand-over files that sit next to frozen/ (SPEC v3 section 5, kit README): README.md, report/, presentation/.
+# freeze.py packs only code/ and models/, so these do not change the freeze value.
+cp -p "$here/README.md" "$here/DECLARATIONS.md" "$out/"
+for d in report presentation; do if [ -d "$here/$d" ]; then rsync -a "$here/$d/" "$out/$d/"; fi; done
 PUBLIC_DATASETS="${PUBLIC_DATASETS:-Copernicus DEM GLO-30}"
 python3 "$kit/tools/freeze.py" "$out" --image "$3" --image-x86 "$4" --team 4389 \
   --public-datasets "$PUBLIC_DATASETS"

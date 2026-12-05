@@ -31,7 +31,8 @@ def verify_artefacts(raw_dir, out_dir, n_windows=4, win_px=256, log=print):
             raw_candidates = [os.path.join(raw_dir, stem + ext) for ext in (".tif", ".tiff", ".TIF", ".TIFF", ".jp2", ".vrt")]
             src = next((p for p in raw_candidates if os.path.isfile(p)), None)
             with rasterio.open(dst) as d:
-                assert d.profile.get("tiled"), f"{dst} is not internally tiled"
+                # rasterio reports tiled=False when one block spans the whole width (maps no wider than one tile)
+                assert d.profile.get("tiled") or d.width <= d.block_shapes[0][1], f"{dst} is not internally tiled"
                 assert d.compression is not None, f"{dst} is not compressed"
                 if src:
                     with rasterio.open(src) as s:
