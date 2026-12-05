@@ -36,9 +36,12 @@ if __name__ == "__main__":
             i += 1
     if len(pos) not in (0, 2):
         sys.exit("usage: preprocess <raw_reference_dir> <artefacts_dir> [--dem-dir <dir>]   |   preprocess")
-    from sd import build
+    from sd import build, settings
+    # Both forms index the same DEM: the public data shipped in models/dem (SPEC v3 section 4). Without this default the
+    # guideline form (raw dir -> artefacts dir) indexed no DEM unless --dem-dir was given, and serve then fell back to
+    # flat ground: a different method from the no-argument form that the harness runs.
+    dem_dir = dem_dir or os.path.join(settings.MODELS_DIR, "dem")
     if pos:
         build.run(map_dir=os.path.abspath(pos[0]), out_dir=os.path.abspath(pos[1]), copy_map=True, dem_dir=dem_dir)
     else:
-        from sd import settings  # SPEC v3: public data such as the released region's DEM ships in models/
-        build.run(dem_dir=dem_dir or os.path.join(settings.MODELS_DIR, "dem"))
+        build.run(dem_dir=dem_dir)
