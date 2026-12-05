@@ -5,6 +5,16 @@ Read it top to bottom once. Every command below has been run in this setup.
 
 **Start here:** §0 access, §0.2 how we work, §6 current work.
 
+**If your access is limited to `~/clonedrepos/interiitr/`** (as for the Claude taking this over):
+- Everything you need is in this file and in `~/clonedrepos/interiitr/HANDOVER-kernels/`: this doc plus the Gantt
+  charts of the `real400` runs.
+- The previous session's memory notes (`~/.claude/...`) and scratch files (`/tmp/...`) are outside your reach. Their
+  content is summarised here (§0.2).
+- SSH to the Orin uses the user's `~/.ssh` keys. If `ssh box@white.goose-salary.ts.net` is refused from your sandbox,
+  ask the user to allow it or to run the command (`! <command>` in the prompt).
+- All results that matter also live on the Orin (`~/runs/kernels/`, `~/kernels_dev/`) and in git, so they're
+  reproducible from there.
+
 ## 0. Access, machines and accounts
 
 All SSH goes over Tailscale (tailnet `turtle-dorian` for the team boxes, `goose-salary` for the Orin). Keys are the
@@ -194,10 +204,18 @@ The user asked for two things, then into PR #27 once proven:
    - **Proven identical:** `equiv_rerank.py --kernels "" --set RERANK_PROCS=3` gives 30/30 frames identical (order,
      CFOG peaks, RIFT inliers, cosine).
    - **But only 1.01× faster**, because the GPU path, not the threads, is critical.
-   - **Running when I left:** a sweep of `RERANK_CFOG_GPU_SHARE` 0.5 / 0.25 / 0.0 with `RERANK_PROCS=3`. With real
-     processes, CPU CFOG should now beat the slow float64 GPU path. Re-run it (command below) and pick the fastest
-     share that stays 30/30 identical. If it helps, set `RERANK_PROCS = 3` and the new share in settings, then prove
-     it end to end.
+   - **Share sweep with processes on** (`RERANK_PROCS=3`):
+
+     | `RERANK_CFOG_GPU_SHARE` | result |
+     |---|---|
+     | 0.75 (current setting) | 1.01× |
+     | 0.5 | **0.94×, slower** (still 30/30 identical) |
+     | 0.25, 0.0 | were still running when I left. Their output is only in my session's /tmp, which you can't see. Re-run with the §7 command if you want them. |
+
+     The 4 cores at 15 W saturate once more CFOG moves to the CPU, so lower shares are unlikely to win.
+   - **Current conclusion:** worker processes are exact but don't speed up the rerank on this hardware. Keep
+     `RERANK_PROCS = 0` unless a measurement says otherwise. The rerank's real limit is the GPU's float64 CFOG
+     features + NCC on the main thread.
 2. **Render rerank tiles with the GPU render kernel:** `rerank._tile` behind `settings.KERNELS["rerank_render"]`
    (not yet in the dict, so off). Written, **not yet tested**. Prove it with
    `equiv_rerank.py --kernels rerank_render` (in the image), then with both changes together.
