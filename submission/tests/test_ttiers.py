@@ -71,7 +71,8 @@ def test_tiers_equal_manifest_frozen_configs():
     assert man["model_spec"]["ckpt_rel"].endswith("lg_disk_epipolar_v1/ckpt_p100.pt")
     assert set(settings.T_TIER_CKPT.values()) == {"lg_disk_epipolar_v1_p100.pt"}
     assert settings.FINE_SCHEDULE == "t11"                 # hardened zero-hardcode T11 default
-    assert settings.T_FAST_TIER == "t11_fast"
+    assert not hasattr(settings, "T_FAST_TIER")
+    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12"}
 
 
 def test_manifest_tracked_files_unchanged():
@@ -82,11 +83,11 @@ def test_manifest_tracked_files_unchanged():
 
 def test_dotted_override(tmp_path, monkeypatch):
     p = tmp_path / "ov.json"
-    p.write_text(json.dumps({"T_TIERS.t9.verify_min_pnp_inliers": 150, "T_FAST_TIER": "t8"}))
+    p.write_text(json.dumps({"T_TIERS.t9.verify_min_pnp_inliers": 150, "T_DISK_AMP": False}))
     monkeypatch.setenv("SD_OVERRIDES", str(p))
     s2 = importlib.reload(settings)
     try:
-        assert s2.T_TIERS["t9"]["verify_min_pnp_inliers"] == 150 and s2.T_FAST_TIER == "t8"
+        assert s2.T_TIERS["t9"]["verify_min_pnp_inliers"] == 150 and s2.T_DISK_AMP is False
         ref = json.load(open(MANIFEST))["frozen_configs"]
         changed = {k for k in ref["T9"] if s2.T_TIERS["t9"][k] != ref["T9"][k]}
         assert changed == {"verify_min_pnp_inliers"}
@@ -460,11 +461,10 @@ def test_wall_clock_budget_refuses():
     assert not b.late("x", "rc") and b.left() == float("inf")
 
 
-def test_fast_fallback_switches_stage2_to_t8(monkeypatch):
-    """T9 with T8 as the fast path: when the time left after stage 1 is below fast_left_s2, the remaining stages are
-    T8's (1.5x ff_clahe Block C on the top 4), never T9's 0.65x / tail; above it, T9's stages run."""
+def test_tight_budget_keeps_full_stage2_until_deadline(monkeypatch):
+    """With <10 s left after stage 1, run_on_list does NOT swap tiers; stage 2 runs full cfg until Budget.late()."""
     import time as _t
-    hits = {True: 0, False: 0}
+    hits = 0
     for seed in range(40):
         oracle = Oracle(seed)
         _patch(monkeypatch, oracle, 500.0)
@@ -473,21 +473,17 @@ def test_fast_fallback_switches_stage2_to_t8(monkeypatch):
         q = {"image": _fake_nu(_fake_modes()["raw"], None, None, None, 500.0)[0], "valid": np.ones((300, 360), bool),
              "info": _fake_nu(_fake_modes()["raw"], None, None, None, 500.0)[2]}
         env = {"matcher": None, "maps": _FakeMaps(), "dem": _Dem(), "evaluate": None}
-        for short in (True, False):
-            budget = O.Budget(_t.time(), 1e6 if not short else 5.0, {})
-            tr = []
-            out = O.run_on_list(env, q, meta, 1.13, 27.1, 71.45, cands, O.tier_cfg(settings.T_TIERS["t9"]), {},
-                                budget=budget, cfg_fast=O.tier_cfg(settings.T_TIERS["t8"]), fast_left_s2=8.0, trace=tr)
-            tags = {x[1] for x in tr if x[0] == "match"}
-            if out["stage"] in ("stage1", "stage1_b_inside"):
-                continue
-            hits[short] += 1
-            assert (("fast", "s2") in tr) == short
-            if short:
-                assert out["fast"] == "s2" and not tags & {"s2a_blur", "s2b_tail"} and "s2_up15_ff" in tags
-            else:
-                assert out["fast"] is False and "s2_up15_ff" not in tags and "s2a_blur" in tags
-    assert hits[True] > 5 and hits[False] > 5
+        budget = O.Budget(_t.time(), 5.0, {})  # <10 s remaining, still above per-candidate cost
+        tr = []
+        out = O.run_on_list(env, q, meta, 1.13, 27.1, 71.45, cands, O.tier_cfg(settings.T_TIERS["t9"]), {},
+                            budget=budget, trace=tr)
+        if out["stage"] in ("stage1", "stage1_b_inside"):
+            continue
+        hits += 1
+        tags = {x[1] for x in tr if x[0] == "match"}
+        assert "s2a_blur" in tags and "s2_up15_ff" not in tags
+        assert "fast" not in out
+    assert hits > 5
 
 
 # ---- Localiser fixes: skip unused XoFTR, DEM warning / OOB guard, T10 flat takeoff_dem_m ---------------------------

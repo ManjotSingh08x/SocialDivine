@@ -48,11 +48,7 @@ def t_tier_k():
     if settings.FINE_SCHEDULE not in settings.T_TIERS:
         return None
     c = settings.T_TIERS[settings.FINE_SCHEDULE]
-    k = max(settings.TOP_K, c["s1_k"], c["s2b_k_tail_max"] if c["s2b_enabled"] else 0)
-    if settings.T_FAST_TIER:
-        f = settings.T_TIERS[settings.T_FAST_TIER]
-        k = max(k, f["s1_k"], f["s2b_k_tail_max"] if f["s2b_enabled"] else 0)
-    return k
+    return max(settings.TOP_K, c["s1_k"], c["s2b_k_tail_max"] if c["s2b_enabled"] else 0)
 
 
 def main():
