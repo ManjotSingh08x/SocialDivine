@@ -1279,7 +1279,12 @@ def _run_stage(
         pin_memory=(device.type == "cuda"),
         drop_last=False,
         worker_init_fn=_worker_init_fn if num_workers > 0 else None,
+        prefetch_factor=4 if num_workers > 0 else None,
+        persistent_workers=(num_workers > 0),
     )
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
 
     metrics_path = run_dir / "metrics.jsonl"
     poll_every = max(1, int(cfg.monitor.poll_control_every_steps))
@@ -1355,6 +1360,7 @@ def _run_stage(
             pin_memory=(device.type == "cuda"),
             drop_last=(len(tr_ds) >= batch_size),
             worker_init_fn=_worker_init_fn if num_workers > 0 else None,
+            prefetch_factor=4 if num_workers > 0 else None,
         )
 
         model.train()

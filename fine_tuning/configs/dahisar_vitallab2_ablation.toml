@@ -58,8 +58,8 @@ partial_cloud_prob = 0.18
 thin_haze_prob = 0.22
 airframe_strut_prob = 0.10
 cos4_vignette_prob = 0.75
-motion_blur_prob = 0.28
-psf_sigma_range_px = [0.4, 1.6]
+motion_blur_prob = 0.15
+psf_sigma_range_px = [0.3, 1.1]
 noise_std_range = [0.003, 0.016]
 lg_neg_pair_prob = 0.08
 lg_hard_distractor_frac = 0.70
@@ -74,7 +74,7 @@ lr_ae = 0.001
 lr_vicregl = 0.0003
 warmup_epochs = 3
 val_every_epochs = 3
-num_workers = 4
+num_workers = 8
 
 [disk]
 init_weights = "/tmp/sd_eval_vineet/data/models/disklg/epipolar-save.pth"
@@ -85,7 +85,7 @@ warmup_steps = 400
 steps = 6000
 val_every_steps = 1000
 pass2_frac = 0.40
-num_workers = 4
+num_workers = 8
 
 [lightglue]
 init_weights = "/tmp/sd_eval_vineet/data/models/disklg/disk_lightglue_v0-1_arxiv.pth"
@@ -97,7 +97,7 @@ val_every_steps = 1500
 val_max_hard_neg_fa = 0.02
 val_max_cloud_neg_fa = 0.02
 pass2_frac = 0.40
-num_workers = 4
+num_workers = 8
 
 [checkpoint]
 save_every_steps = 1000

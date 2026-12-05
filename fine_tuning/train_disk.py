@@ -343,7 +343,7 @@ def _to_rgb3_tensor(img: np.ndarray, mask: np.ndarray, device: torch.device) -> 
 def _group_spatial_buckets(
     tensors: Sequence[torch.Tensor],
     max_pad_ratio: float = 1.10,
-    max_batch: int = 4,
+    max_batch: int = 8,
 ) -> List[List[int]]:
     """Group `(3, H, W)` tensors so every padded sub-batch has `< 10%` padding and bounded VRAM."""
     n = len(tensors)
@@ -1110,6 +1110,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rank=rank,
             world_size=world_size,
         )
+        if device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision("high")
         nw = int(disk_cfg.num_workers)
         dl = DataLoader(
             ds,
@@ -1119,7 +1122,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             collate_fn=_collate_identity,
             drop_last=False,
             worker_init_fn=_worker_init_fn if nw > 0 else None,
-            prefetch_factor=2 if nw > 0 else None,
+            prefetch_factor=4 if nw > 0 else None,
         )
 
         gen = torch.Generator().manual_seed(int(cfg.seed) + 1009 * (rank + 1) + step)
@@ -1144,8 +1147,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             step_stats: List[Dict[str, float]] = []
             if valid_pairs:
                 # Micro-batch gradient accumulation (DISK uses InstanceNorm2d + strictly per-pair InfoNCE,
-                # so chunking valid_pairs into micro_bs=4 yields identical gradients at ~4x lower peak VRAM).
-                micro_bs = min(4, len(valid_pairs))
+                # so chunking valid_pairs into micro_bs=8 yields identical gradients at ~2x lower peak VRAM).
+                micro_bs = min(8, len(valid_pairs))
                 chunks = [valid_pairs[c0 : c0 + micro_bs] for c0 in range(0, len(valid_pairs), micro_bs)]
                 denom = float(len(valid_pairs))
                 loss_sum_f = 0.0
