@@ -23,4 +23,9 @@ TORCH_LIBRARY(sdk, m) {
   // with a uint8 valid. imode / rmode: rounding order of the float64 interpolation / the remap sum.
   m.def("render_window(Tensor Tx, Tensor Ty, Tensor ak0, Tensor aw, Tensor src, Tensor? valid, Tensor lut, "
         "Tensor tab, Tensor(a!) img, Tensor(b!) acc, int v0, int u0, int imode, int rmode, Tensor(c!)? dbg) -> ()");
+  // rerank phase congruency (sd/rerank._phase_congruency_torch, fast) after the inverse FFTs: per scale pass
+  // -> (sumAn, maxAn, raw energy, |eo| at scale 0); per pixel -> (M, m, A); modes = |z| and sum orders
+  m.def("pc_scales(Tensor eo, float eps, int amode, int smode) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("pc_moments(Tensor sumAn, Tensor maxAn, Tensor energy, Tensor noise, Tensor cos, Tensor sin, float eps, "
+        "float cutoff, float g, int omode) -> (Tensor, Tensor, Tensor)");
 }

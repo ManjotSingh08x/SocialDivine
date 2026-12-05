@@ -41,6 +41,7 @@ import torch
 import torch.nn.functional as F
 
 from . import handcrafted as hc
+from . import kernels as _kernels
 from . import settings
 
 P = dict(cfog_orients=9, cfog_sigma=1.5, rift_scales=4, rift_orients=6, rift_patch=48, rift_tol=3.0, min_overlap=0.5)
@@ -266,11 +267,52 @@ def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cu
     """_phase_congruency_torch in chunks: its largest tensor, the (B, O, S, H, W) complex64 filter responses, stays
     within RERANK_GPU_CHUNK_MB (16 tiles of 256 px: 192 MiB in one piece)."""
     c = _chunk(norient * nscale * grays.shape[1] * grays.shape[2] * 8, device)
+    f = _phase_congruency_torch
+    if (fast and nscale == 4 and norient == 6 and torch.device(device).type == "cuda"
+            and _kernels.enabled("phasecong")):
+        f = _phase_congruency_kernel
     out = []
     for a in range(0, len(grays), c):
-        out += _phase_congruency_torch(grays[a:a + c], valids[a:a + c], device, nscale, norient, k, cutoff, g, mult,
-                                       fast)
+        out += f(grays[a:a + c], valids[a:a + c], device, nscale, norient, k, cutoff, g, mult, fast)
     return out
+
+
+# sd/kernels/csrc/phasecong.cu (amode, smode, omode), measured by tests/test_kernels_phasecong.py inside
+# team4389:mid2-scipy on real tiles: |z| = hypotf and sequential sums over the 4 scales reproduce torch's abs / sum(2)
+# on 100 % (sqrt(re^2+im^2) 89 %, pairwise 58-76 %); over the 6 orientations only torch's 4-accumulator split
+# (a0+a4, a1+a5, a2, a3, combined in order) reproduces M on 100 % (sequential 95-99 %).
+PC_MODES = (0, 0, 1)
+
+
+@torch.inference_mode()
+def _phase_congruency_kernel(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6,
+                             fast=True):
+    """_phase_congruency_torch(fast=True) with the per-pixel maths after the inverse FFTs in two sd/kernels kernels
+    (pc_scales, pc_moments): the same values (tests/test_kernels_phasecong.py). FFTs, filters, the noise median and
+    the noise level are the same torch code."""
+    ops = _kernels.load()
+    amode, smode, omode = PC_MODES
+    eps = 1e-4
+    B, rows, cols = grays.shape
+    filt = _log_gabor_filters(rows, cols, nscale, norient, mult, device)
+    x = torch.from_numpy(np.ascontiguousarray(grays, np.float32)).to(device)
+    v = torch.from_numpy(np.ascontiguousarray(valids, bool)).to(device)
+    nv = v.flatten(1).sum(1)
+    fill = torch.where(nv > 0, (x * v).flatten(1).sum(1) / nv.clamp(min=1), torch.zeros_like(nv, dtype=x.dtype))
+    img = torch.where(v, x, fill[:, None, None])
+    eo = torch.fft.ifft2(torch.fft.fft2(img)[:, None, None] * filt[None])                 # (B, O, S, H, W)
+    sumAn, maxAn, energy, an0 = ops.pc_scales(eo.contiguous(), eps, amode, smode)
+    del eo
+    vm = v.flatten(1)
+    vm = torch.where(vm.any(1, keepdim=True), vm, torch.ones_like(vm))
+    tau = _median_like_quantile(an0.flatten(2), vm[:, None]).float() / math.sqrt(math.log(4))
+    total_tau = (tau * (1 - (1 / mult) ** nscale) / (1 - 1 / mult))[:, :, None, None]
+    noise = total_tau * math.sqrt(math.pi / 2) + k * total_tau * math.sqrt((4 - math.pi) / 2)
+    ang = torch.arange(norient, device=device, dtype=torch.float32) * math.pi / norient
+    M, m, A = ops.pc_moments(sumAn, maxAn, energy, noise.reshape(B, norient).contiguous(),
+                             torch.cos(ang).contiguous(), torch.sin(ang).contiguous(), eps, cutoff, g, omode)
+    M, m, A = M.cpu().numpy(), m.cpu().numpy(), A.cpu().numpy()
+    return [(M[b], m[b], A[b]) for b in range(B)]
 
 
 @torch.inference_mode()
