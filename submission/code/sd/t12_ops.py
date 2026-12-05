@@ -51,21 +51,20 @@ SWEEP_GRIDS: Dict[int, List[Tuple[float, float]]] = {
 
 # ---- B1 + GEN-4: Scale-Adaptive Template Border Erosion -----------------------------------------
 
-def erode_template_mask(mask: np.ndarray) -> np.ndarray:
+def erode_template_mask(mask: np.ndarray, ks: Optional[int] = None) -> np.ndarray:
     """Scale-adaptive inward erosion of the template validity mask (0 ms).
 
     Removes the zero-padding edge cliff along rotated north-up frame borders so Sobel gradient
-    orientation correlation scores only real ground edges.
+    orientation correlation scores only real ground edges. ks: kernel size instead of the
+    scale-adaptive one (T13: 3 below 200 m); None = T12 behaviour.
     """
     m = np.asarray(mask, dtype=bool)
     h, w = m.shape[:2]
     mn = min(h, w)
-    if mn >= 24:
-        ks = 5
-    elif mn >= 12:
-        ks = 3
-    else:
+    if mn < 12:
         return m
+    if ks is None:
+        ks = 5 if mn >= 24 else 3
     er = cv2.erode(np.pad(m, 1).astype(np.uint8), np.ones((ks, ks), np.uint8))[1:-1, 1:-1] > 0
     return er if int(er.sum()) >= 64 else m
 
@@ -75,6 +74,7 @@ def build_sweep_templates(
     Vt: np.ndarray,
     pairs: Sequence[Tuple[float, float]],
     erode_border: bool = True,
+    erode_ks: Optional[int] = None,
 ) -> Tuple[List[np.ndarray], np.ndarray]:
     """Generate symmetrically rotated/scaled templates and their shared eroded validity mask."""
     h, w = T.shape[:2]
@@ -90,7 +90,7 @@ def build_sweep_templates(
             ts.append(cv2.warpAffine(T, a_mat, (w, h), flags=cv2.INTER_LINEAR, borderValue=0.0).astype(np.float32))
             m &= cv2.warpAffine(Vt.astype(np.uint8), a_mat, (w, h), flags=cv2.INTER_NEAREST, borderValue=0) > 0
     if erode_border:
-        m = erode_template_mask(m)
+        m = erode_template_mask(m, erode_ks)
     return ts, m
 
 

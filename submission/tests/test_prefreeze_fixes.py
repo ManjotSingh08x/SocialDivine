@@ -135,7 +135,7 @@ def test_c3_and_c4_and_m6_pyramid_lru_madvise_and_connected_dataset_lru(tmp_path
 def test_no_dynamic_fast_fallback_and_m3_overrides(monkeypatch):
     assert not hasattr(settings, "T_FAST_TIER")
     assert not hasattr(settings, "resolve_fast_tier")
-    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12"}
+    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12", "t13"}
     assert settings.T_TIERS["t12"] is not settings.T_TIERS["t11"]
 
     # verify_max_yaw_deg can be disabled via negative value in T_BLOCK_OVERRIDES

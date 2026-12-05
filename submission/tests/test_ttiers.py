@@ -72,7 +72,7 @@ def test_tiers_equal_manifest_frozen_configs():
     assert set(settings.T_TIER_CKPT.values()) == {"lg_disk_epipolar_v1_p100.pt"}
     assert settings.FINE_SCHEDULE == "t11"                 # hardened zero-hardcode T11 default
     assert not hasattr(settings, "T_FAST_TIER")
-    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12"}
+    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12", "t13"}
 
 
 def test_manifest_tracked_files_unchanged():
