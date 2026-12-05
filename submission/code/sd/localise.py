@@ -176,6 +176,7 @@ class Localiser:
         tok_path = os.path.join(pre, "tokens.npy")
         self.tokens_path = tok_path
         tokens = np.load(tok_path, mmap_mode="r")  # (N, D) float16, L2-normalised
+        self._tokens_mmap = tokens
         pre_centred = bool(self.index.get("tokens_centred", False))
         enc_w = getattr(self, "_encoder_weights_path", None)
         enc_art = bool(getattr(self, "_encoder_from_artefacts", False))
@@ -315,6 +316,7 @@ class Localiser:
         tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
         self.levels = sorted(set(float(g) for g in tiles[:, 0]))
         self.thermal_mean, self.by_level, self.hh = None, {}, None
+        self._tokens_mmap = None
         if settings.COARSE == "default":
             self._load_tokens(pre, tiles, t)
         else:
@@ -348,7 +350,7 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None):
+    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None, deadline=None):
         """(level, [(lat, lon, cosine)]): the top k (default TOP_K) after NMS, reranked from the top RERANK_N when
         RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
@@ -386,7 +388,8 @@ class Localiser:
             t_ff = time.time()
             q_grad = t12_ops.ensure_shared_flatfield(q, meta)
             self._mark("flatfield", t_ff)
-        if self.dsmac is not None:
+        cancel = getattr(self, "cancel", None)
+        if self.dsmac is not None and not (cancel is not None and cancel.is_set()):
             t = time.time()
             dsmac_kw = {}
             if blk:
@@ -411,9 +414,12 @@ class Localiser:
             if info is not None:
                 info.update(dinfo, dsmac_s=round(time.time() - t, 3),
                             dsmac_in_pool=sum(s == "d" for s in src[:pool]))
-        if self.reranker is not None:
+        if self.reranker is not None and not (cancel is not None and cancel.is_set()):
             t_rr = time.time()
-            cands, rinfo = self.reranker(q_grad, g, cands)
+            try:
+                cands, rinfo = self.reranker(q_grad, g, cands, deadline=deadline)
+            except TypeError:
+                cands, rinfo = self.reranker(q_grad, g, cands)
             self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
@@ -787,13 +793,24 @@ class Localiser:
         if b4_info is not None:
             info["b4"] = b4_info
         k = None
-        if self.ttier:   # T9..T12 also try coarse ranks s1_k + 1 .. s2b_k_tail_max
-            k = max(settings.TOP_K, blk["s1_k"], blk["s2b_k_tail_max"] if blk["s2b_enabled"] else 0)
+        if self.ttier:   # T9..T12 also try coarse ranks s1_k + 1 .. s2b_k_tail_max and B6 local_k
+            k = max(
+                settings.TOP_K,
+                blk["s1_k"],
+                blk["s2b_k_tail_max"] if blk["s2b_enabled"] else 0,
+                int(blk.get("b6_local_k") or 0) if blk.get("b6_stage2e_orient_rc") else 0,
+            )
             fast_t = settings.resolve_fast_tier()
             if fast_t:
                 f = settings.resolve_tier_config(fast_t)
-                k = max(k, f["s1_k"], f["s2b_k_tail_max"] if f["s2b_enabled"] else 0)
-        g, cands = self.candidates(q, lat_sc, lon_sc, info, k, meta=meta_eff, blk=blk)
+                k = max(
+                    k,
+                    f["s1_k"],
+                    f["s2b_k_tail_max"] if f["s2b_enabled"] else 0,
+                    int(f.get("b6_local_k") or 0) if f.get("b6_stage2e_orient_rc") else 0,
+                )
+        g, cands = self.candidates(q, lat_sc, lon_sc, info, k, meta=meta_eff, blk=blk,
+                                   deadline=t0 + settings.DEADLINE_S)
         global_peaks_uav = info.pop("global_peaks_uav", None)
         if global_peaks_uav is not None:
             info["n_global_peaks"] = len(global_peaks_uav)

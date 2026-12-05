@@ -102,7 +102,8 @@ def orient_scores_sweep_opt(
     Ts: Sequence[torch.Tensor],
     Vt: torch.Tensor,
     return_best_idx: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    cancel: Any = None,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Memory-lean single-buffer GPU FFT gradient-orientation correlation across K templates."""
     from .handcrafted import next_fast_len
 
@@ -110,6 +111,8 @@ def orient_scores_sweep_opt(
     h, w = Vt.shape
     shape = (next_fast_len(H), next_fast_len(W))
     oh, ow = H - h + 1, W - w + 1
+    if oh <= 0 or ow <= 0 or not Ts:
+        raise ValueError(f"invalid DSMAC sweep shapes: image=({H},{W}) tpl=({h},{w}) n_tpl={len(Ts)}")
     M = Vt.float().contiguous()
     n_m = M.sum().clamp_min(1.0)
     Mf = torch.conj(torch.fft.rfft2(M, s=shape))
@@ -126,7 +129,7 @@ def orient_scores_sweep_opt(
         e_i = sd_dsmac._rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
         del mag2, Mf
         Gi = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 1)[0]
-        del xb
+        del xb, Vi_c
         Gi = torch.fft.fft2(Gi)
         Gt = None
     else:
@@ -135,6 +138,7 @@ def orient_scores_sweep_opt(
         g_mode = 0
         gx, gy = sd_dsmac._grad(I)
         mag = torch.sqrt(gx * gx + gy * gy) * Vi_c
+        del Vi_c
         ang2 = 2.0 * torch.atan2(gy, gx)
         del gx, gy
         e_i = sd_dsmac._rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
@@ -151,6 +155,9 @@ def orient_scores_sweep_opt(
     )
 
     for ti, T in enumerate(Ts):
+        if cancel is not None and cancel.is_set():
+            del Gi, Gt
+            return None, None, None
         if use_grad_kernel and ops is not None and g_k is not None:
             tb = ops.gauss7(T.contiguous(), g_k, g_mode)
             Gt_k, tmag2, _, _ = ops.sobel_orient(tb, M, shape[0], shape[1], g_mode, False, 3)
@@ -178,10 +185,11 @@ def orient_scores_sweep_opt(
         else:
             if return_best_idx and best_idx is not None:
                 better = num > best
-                best = torch.where(better, num, best)
-                best_idx = torch.where(better, torch.full_like(best_idx, ti), best_idx)
+                best[better] = num[better]
+                best_idx.masked_fill_(better, ti)
+                del better
             else:
-                best = torch.maximum(best, num)
+                torch.maximum(best, num, out=best)
 
     del Gi, Gt
     score = best / torch.sqrt(e_i)
@@ -208,8 +216,9 @@ def ensure_shared_flatfield(q: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str
     if not valid.any():
         q["ff_raw"] = und.astype(np.float32)
         q["ff_norm"] = np.zeros_like(und, dtype=np.float32)
-        q["q_ff"] = q
-        return q
+        q_ff = dict(q)
+        q["q_ff"] = q_ff
+        return q_ff
 
     ff_raw = huber_flatfield_2d(und, valid)
     lo, hi = np.percentile(ff_raw[valid], (2.0, 98.0))
@@ -243,7 +252,7 @@ def prepare_modes_fast(q: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.nd
     base = cv2.bilateralFilter(fill, d=9, sigmaColor=0.12, sigmaSpace=9.0)
     detail = fill - base
     enh = 0.65 * base + 1.65 * detail
-    ff_dde = np.zeros_like(ff_n, dtype=np.float32)
+    ff_dde = ff_n.copy()
     lo2, hi2 = np.percentile(enh[valid], (1.0, 99.0))
     if hi2 > lo2:
         ff_dde[valid] = np.clip((enh[valid] - lo2) / (hi2 - lo2), 0.0, 1.0)
@@ -299,16 +308,14 @@ def apply_b4_flyable_dem_agl(
     if zs.size < max(8, int(min_flyable_frac * n_disc_total)):
         return meta_out, None, {"b4_active": False, "reason": "no_finite_dem"}
 
-    # Mode 1: Missing/invalid alt_takeoff_pt_dem -> fallback to disc median elevation
+    # Mode 1: Missing/invalid alt_takeoff_pt_dem -> stay datum-free (None) instead of fabricating a fixed
+    # disc-median datum that would bias agl_expected_m over valleys/ridges on unseen hilly terrain.
     if not has_takeoff:
-        z_disc_med = float(np.median(zs))
-        meta_out["alt_takeoff_pt_dem"] = f"{z_disc_med:.4f}"
-        return meta_out, z_disc_med, {
-            "b4_active": True,
-            "reason": "missing_takeoff_fallback",
+        return meta_out, None, {
+            "b4_active": False,
+            "reason": "missing_takeoff_datum_free",
             "alt_raw_m": round(alt_raw, 2),
             "takeoff_dem_m": None,
-            "z_fly_med_m": round(z_disc_med, 2),
             "agl_eff_m": round(alt_raw, 2),
             "delta_alt_m": 0.0,
         }
@@ -428,7 +435,9 @@ def run_b7_dem_patch_polish(
             d.update(extra)
         return init_pose, d
 
-    if budget is not None and budget.late("b7_polish", "b7"):
+    if budget is not None and (
+        budget.late("b7_polish", "b7") if render_bundle is not None else budget.late("b7_polish", "rc", "b7")
+    ):
         return _keep("budget_refused")
 
     init_lat = float(init_pose.est_lat)
@@ -468,6 +477,8 @@ def run_b7_dem_patch_polish(
         g_nat = max(0.30, agl_est / max(float(K_cal[0, 0]), 200.0) / max(1.0, float(up) * 0.85), fov_m / 1800.0)
         cpx = int(min(1800, max(512, round(fov_m / g_nat))))
         sat_c, sat_v = maps.render(float(lat_fp), float(lon_fp), float(g_nat), cpx, cpx)
+        if budget is not None and budget.cancel is not None and budget.cancel.is_set():
+            return _keep("cancelled")
         if sat_c is None or sat_v.mean() < 0.2:
             return _keep("empty_sat_crop")
         I_r, M_r, P_ned = render_dem_perspective(
@@ -527,7 +538,7 @@ def run_b7_dem_patch_polish(
             e_loc = cv2.matchTemplate(es_w, np.ones((ph, pw), dtype=np.float32), cv2.TM_CCORR)
             S_cc = num / np.sqrt(np.maximum(e_loc * eq_sum, 1e-8))
             px_p, py_p, pk = _subpixel_peak_2d(S_cc)
-            if pk < float(min_patch_score):
+            if not (pk >= float(min_patch_score)):
                 continue
             du = px_p - float(sr)
             dv = py_p - float(sr)
@@ -548,6 +559,9 @@ def run_b7_dem_patch_polish(
         if mark is not None:
             mark("t_b7_polish", t_wall)
         return _keep("too_few_valid_patches", {"n_tried": n_tried, "n_valid": n_valid})
+
+    if budget is not None and budget.cancel is not None and budget.cancel.is_set():
+        return _keep("cancelled")
 
     uv_arr = np.asarray(uv_pts, dtype=np.float64)
     obj_arr = np.asarray(obj_pts, dtype=np.float64)
@@ -594,15 +608,15 @@ def run_b7_dem_patch_polish(
     )
     alt_tol_m = cfg.verify_alt_abs_tol_m + cfg.verify_alt_rel_tol * float(alt_i)
 
-    if occ < float(min_occ):
+    if not (occ >= float(min_occ)):
         return _keep("low_occ", {"occ": round(occ, 3), "n_valid": n_valid})
-    if inl_frac < float(min_inlier_frac):
+    if not (inl_frac >= float(min_inlier_frac)):
         return _keep("low_inl_frac", {"inl_frac": round(inl_frac, 3), "n_valid": n_valid})
-    if shift_m > max_shift_b7:
+    if not (shift_m <= max_shift_b7):
         return _keep("shift_exceeded", {"shift_m": round(shift_m, 2), "lim_m": round(max_shift_b7, 2)})
-    if dist_sc > float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M):
+    if not (dist_sc <= float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M)):
         return _keep("outside_search_disc", {"dist_sc": round(dist_sc, 1)})
-    if abs(p_b7.cam_agl_m - agl_exp) > alt_tol_m:
+    if not (abs(p_b7.cam_agl_m - agl_exp) <= alt_tol_m):
         return _keep("alt_mismatch", {"cam_agl": round(p_b7.cam_agl_m, 1), "agl_exp": round(agl_exp, 1)})
 
     return p_b7, {
@@ -666,9 +680,10 @@ def run_b6_stage2e_orient_rc(
     global_min_inl = int(getattr(cfg, "b6_global_min_inl", 200))
     global_min_occ = float(getattr(cfg, "b6_global_min_occ", 0.4375))
     max_global_peaks = int(getattr(cfg, "b6_max_global_peaks", 2))
-    polish_view_carryover = bool(getattr(cfg, "b11_polish_view_carryover", True))
-    use_qfeat_cache = bool(getattr(cfg, "opt_rc_qfeat_cache", True))
-    max_shift_rel_alt = float(getattr(cfg, "pnp_max_shift_rel_alt", 0.25) or 0.25)
+    polish_view_carryover = bool(getattr(cfg, "b11_polish_view_carryover", False))
+    use_qfeat_cache = bool(getattr(cfg, "opt_rc_qfeat_cache", False))
+    _msr = getattr(cfg, "pnp_max_shift_rel_alt", None)
+    max_shift_rel_alt = 0.25 if _msr is None else float(_msr)
 
     if max_try <= 0:
         return None
@@ -681,7 +696,11 @@ def run_b6_stage2e_orient_rc(
     if not Vt.any() or th < 8 or tw < 8:
         return None
 
-    dev = matcher.device if hasattr(matcher, "device") else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = (
+        torch.device(matcher.device)
+        if hasattr(matcher, "device")
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
     to_t = lambda a: (a.to(dev, torch.float32) if torch.is_tensor(a) else torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev))  # noqa: E731
     pairs = SWEEP_GRIDS.get(local_sweep_k, SWEEP_GRIDS[1])
     Ts_np, M_np = build_sweep_templates(T_img, Vt, pairs, erode_border=True)
@@ -695,8 +714,9 @@ def run_b6_stage2e_orient_rc(
     cw_px = max(tw + 16, int(math.ceil(win_m / gsd_c)) + tw)
     ch_px = max(th + 16, int(math.ceil(win_m / gsd_c)) + th)
     gpu_render_b6 = bool(dev.type == "cuda" and kernels.enabled("render") and hasattr(maps, "render_gpu"))
+    cancel_ev = getattr(budget, "cancel", None) if budget is not None else None
     for idx, (la, lo) in enumerate(cands_latlon[:local_k]):
-        if budget is not None and budget.cancel is not None and budget.cancel.is_set():
+        if budget is not None and budget.late("stage2e_orient_rc:align", "rc"):
             break
         sc_img = sc_val = None
         if gpu_render_b6:
@@ -710,11 +730,17 @@ def run_b6_stage2e_orient_rc(
         if sc_img is None or not bool(sc_val.any()):
             continue
         try:
-            S_map, vf, bidx = orient_scores_sweep_opt(to_t(sc_img), to_t(sc_val), Ts_t, M_t, return_best_idx=(len(pairs) > 1))
+            S_map, vf, bidx = orient_scores_sweep_opt(
+                to_t(sc_img), to_t(sc_val), Ts_t, M_t, return_best_idx=(len(pairs) > 1), cancel=cancel_ev
+            )
+            sc_img = sc_val = None
         except torch.OutOfMemoryError:
+            sc_img = sc_val = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             continue
+        if S_map is None or vf is None:
+            break
         ok_m = vf >= sd_dsmac.MIN_VALID
         if not ok_m.any():
             continue
@@ -722,7 +748,7 @@ def run_b6_stage2e_orient_rc(
         flat_i = int(torch.argmax(S_valid).item())
         py, px = divmod(flat_i, S_valid.shape[1])
         pk = float(S_valid[py, px].item())
-        if pk <= 0.0:
+        if not (pk > 0.0):
             continue
         east_fp = (px + tw * 0.5 - cw_px * 0.5) * gsd_c
         north_fp = (ch_px * 0.5 - (py + th * 0.5)) * gsd_c
@@ -795,7 +821,8 @@ def run_b6_stage2e_orient_rc(
         p_ver = p_pol = None
         bundle_last = None
 
-        for try_up in (cfg.rc_up, 1.0):
+        try_ups = (cfg.rc_up,) if abs(float(cfg.rc_up) - 1.0) < 1e-6 else (cfg.rc_up, 1.0)
+        for try_up in try_ups:
             if budget is not None and budget.late("stage2e_orient_rc:verify", "rc"):
                 return None
             ops["rc_dual"] = ops.get("rc_dual", 0) + 1
@@ -887,7 +914,7 @@ def run_b6_stage2e_orient_rc(
                     p_use = p_clean
                     bundle_last = bnd2
 
-        if ttiers.geodesic_m(p_use.est_lat, p_use.est_lon, lat_sc, lon_sc) > float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M):
+        if not (ttiers.geodesic_m(p_use.est_lat, p_use.est_lon, lat_sc, lon_sc) <= float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M)):
             continue
 
         out = {

@@ -56,7 +56,7 @@ class Worker:
         self.header_sent = False
         self.t_start = time.time()
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
-                                     bufsize=1)
+                                     bufsize=1, start_new_session=True)
         self._on_exit = on_exit
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -87,9 +87,14 @@ class Worker:
     def kill(self):
         self.retired.set()
         try:
-            self.proc.send_signal(signal.SIGKILL)
+            os.killpg(self.proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            try:
+                self.proc.send_signal(signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 class Supervisor:
@@ -184,12 +189,15 @@ class Supervisor:
         if self.broken or self.w.ready.is_set() is False:
             log("no worker became ready: answering every row no_match")
         print("READY", file=stdout, flush=True)
-        self.header = stdin.readline()
+        self.header = stdin.readline().lstrip("\ufeff")
+        header_cols = [c.strip() for c in next(csv.reader([self.header]))] if self.header.strip() else []
+        fn_idx = header_cols.index("filename") if "filename" in header_cols else 0
         for line in iter(stdin.readline, ""):
             t0 = time.time()
             if not line.strip():
                 continue
-            name = next(csv.reader([line]))[0]
+            row = next(csv.reader([line]))
+            name = row[fn_idx] if fn_idx < len(row) else row[0]
             print(self.answer(name, line, t0), file=stdout, flush=True)
         with self.lock:
             self.stopping = True

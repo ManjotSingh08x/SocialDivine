@@ -11,11 +11,13 @@ runs instead.
 import json
 import os
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB_DIR = os.path.join(HERE, "lib")
 
 _state = {"tried": False, "ops": None, "error": None}
+_LOAD_LOCK = threading.Lock()
 
 
 def arch_tag():
@@ -35,26 +37,30 @@ def load():
     """torch.ops.sdk once the library is loaded, else None (reason in error())."""
     if _state["tried"]:
         return _state["ops"]
-    _state["tried"] = True
-    try:
-        import torch
-        arch = arch_tag()
-        if arch is None:
-            raise RuntimeError("no CUDA device")
-        path = lib_path(arch)
-        if not os.path.isfile(path):
-            raise FileNotFoundError(path)
-        meta_path = os.path.join(LIB_DIR, "BUILD.json")
-        built = json.load(open(meta_path)).get(arch, {}) if os.path.isfile(meta_path) else {}
-        if built.get("torch") != torch.__version__:
-            raise RuntimeError(f"{os.path.basename(path)} built for torch {built.get('torch')}, "
-                               f"running {torch.__version__}")
-        torch.ops.load_library(path)
-        _state["ops"] = torch.ops.sdk
-    except Exception as e:  # any failure: Python fallback
-        _state["error"] = repr(e)
-        print(f"sd.kernels unavailable, Python fallback: {e!r}"[:300], file=sys.stderr, flush=True)
-    return _state["ops"]
+    with _LOAD_LOCK:
+        if _state["tried"]:
+            return _state["ops"]
+        try:
+            import torch
+            arch = arch_tag()
+            if arch is None:
+                raise RuntimeError("no CUDA device")
+            path = lib_path(arch)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            meta_path = os.path.join(LIB_DIR, "BUILD.json")
+            built = json.load(open(meta_path)).get(arch, {}) if os.path.isfile(meta_path) else {}
+            if built.get("torch") != torch.__version__:
+                raise RuntimeError(f"{os.path.basename(path)} built for torch {built.get('torch')}, "
+                                   f"running {torch.__version__}")
+            torch.ops.load_library(path)
+            _state["ops"] = torch.ops.sdk
+        except Exception as e:  # any failure: Python fallback
+            _state["error"] = repr(e)
+            print(f"sd.kernels unavailable, Python fallback: {e!r}"[:300], file=sys.stderr, flush=True)
+        finally:
+            _state["tried"] = True
+        return _state["ops"]
 
 
 def error():

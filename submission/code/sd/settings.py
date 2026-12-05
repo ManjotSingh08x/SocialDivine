@@ -350,7 +350,7 @@ T_BLOCK_OVERRIDES = {
     # T11 Safety Hardening & T10 Calibration
     "s1_veto_min_grid_occ": None,        # 0.0 = T8..10, 0.25 = T11+
     "s1_veto_use_p1_rot": None,          # False = T8..10, True = T11+
-    "verify_max_yaw_deg": None,          # None = T8..10, 25.0 = T11+
+    "verify_max_yaw_deg": None,          # None = keep tier default; negative (e.g. -1) = disable; 25.0 = T11+
     "pnp_max_shift_rel_alt": None,       # 0.0 = T8..10, 0.25 = T11+
     "boresight_pitch_deg": None,         # 0.525 = T10, 0.0 = zero-hardcode
     "boresight_roll_deg": None,          # -0.212 = T10, 0.0 = zero-hardcode
@@ -377,17 +377,21 @@ T_OPS_BUDGET = True
 # (his Orin model: render 145 ms + DISK 65/131/161 + LG 70/93/93; projection pass 700 ms, at 2.0x 800 ms; x1.5).
 T_PASS2_MAX_RENDER_PX = 960          # cap Pass-2 Sat-on-DEM render long side (identity on 320x256, prevents HD OOM)
 T_PASS2_MAX_POLISH_PX = 1152         # cap Pass-2 2.0x polish long side (identity on 320x256, safe on 640x512/1280x1024)
-T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "rc": 1.05, "rc20": 1.2,
-                  "render_quad": 2.0, "orient_rc": 1.2, "b7": 0.4}
+T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "match_quad": 1.6, "rc": 1.05, "rc20": 1.2,
+                  "render_quad": 2.0, "orient_rc": 1.2, "b7": 0.6}
 # Fast fallback: run T_FAST_TIER ("t11_fast" for t11; auto-paired "t12_fast" when FINE_SCHEDULE == "t12") under tight budget.
 T_FAST_TIER = "t11_fast"             # fallback tier when time left < T_FAST_MIN_LEFT_S / T_FAST_MIN_LEFT_S2_S (None = off)
-T_FAST_TIER_MAP = {"t11": "t11_fast", "t12": "t12_fast"}
+T_FAST_TIER_MAP = {
+    "t8": None, "t9": None, "t10": None,
+    "t11": "t11_fast", "t11_fast": "t11_fast",
+    "t12": "t12_fast", "t12_fast": "t12_fast",
+}
 T_FAST_MIN_LEFT_S = 14.0
 T_FAST_MIN_LEFT_S2_S = 10.0
 
 
 def resolve_fast_tier(tier_name=None):
-    """Return effective fast-fallback tier (auto-pairs t12 -> t12_fast unless T_FAST_TIER was explicitly customized)."""
+    """Return effective fast-fallback tier (auto-pairs t11/t12 unless T_FAST_TIER was explicitly customized)."""
     name = tier_name or FINE_SCHEDULE
     if not T_FAST_TIER:
         return None
@@ -403,7 +407,10 @@ def resolve_tier_config(tier_name=None):
     merged.update(T_PIPELINE_BLOCKS.get(name, _T_BASE_BLOCKS_OFF))
     for k, v in T_BLOCK_OVERRIDES.items():
         if v is not None:
-            merged[k] = v
+            if k == "verify_max_yaw_deg" and isinstance(v, (int, float)) and v < 0:
+                merged[k] = None
+            else:
+                merged[k] = v
     return merged
 MINIMA_REPO = os.environ.get("SD_MINIMA", os.path.join(CODE_DIR, "MINIMA"))
 MINIMA_WEIGHTS = os.path.join(MODELS_DIR, "minima")

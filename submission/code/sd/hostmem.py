@@ -25,13 +25,46 @@ The Orin's CPU and GPU share 16 GB. Three things made the run's memory behave ba
     single 640 MB U-Net activations) leave GBs cached. CUDA_EMPTY_CACHE_MB: between frames, release the cache when it
     holds more than this, so the next large cudaMalloc does not meet a full NvMap.
 """
+import mmap
 import os
 
 from . import settings
 
 
+def raise_nofile_limit(target=65536):
+    """Raise soft RLIMIT_NOFILE up to min(hard, target) to prevent EMFILE on large multi-scene maps."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard == resource.RLIM_INFINITY:
+            new_soft = max(soft, int(target))
+        else:
+            new_soft = max(soft, min(hard, int(target)))
+        if new_soft > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+            return new_soft
+        return soft
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def madvise_dontneed(arr):
+    """Unmap clean file-backed PTEs from a numpy memmap before posix_fadvise so Linux actually reclaims pages."""
+    mm = getattr(arr, "_mmap", None)
+    if mm is None:
+        return False
+    try:
+        mm.madvise(mmap.MADV_DONTNEED)
+        return True
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def apply_process_policy(log=print):
     out = {}
+    nofile = raise_nofile_limit()
+    if nofile is not None:
+        out["rlimit_nofile"] = int(nofile)
     if not settings.NUMPY_HUGEPAGE:
         try:
             import numpy.core.multiarray as ma
@@ -74,15 +107,23 @@ def after_frame(loc):
     if settings.MAP_PAGECACHE_DROP and avail_thresh is not None:
         avail_mb = _mem_available_mb()
         if avail_mb is not None and avail_mb < float(avail_thresh):
+            madv_cnt = 0
+            tok_mm = getattr(loc, "_tokens_mmap", None)
+            if madvise_dontneed(tok_mm):
+                madv_cnt += 1
+            maps_obj = getattr(loc, "maps", None)
+            if hasattr(maps_obj, "madvise_drop_pyramids"):
+                madv_cnt += int(maps_obj.madvise_drop_pyramids())
             mmap_paths = []
-            if hasattr(getattr(loc, "maps", None), "mmap_pyramid_paths"):
-                mmap_paths.extend(loc.maps.mmap_pyramid_paths())
+            if hasattr(maps_obj, "mmap_pyramid_paths"):
+                mmap_paths.extend(maps_obj.mmap_pyramid_paths())
             tok_p = getattr(loc, "tokens_path", None)
             if tok_p and os.path.isfile(tok_p):
                 mmap_paths.append(tok_p)
             if mmap_paths:
                 drop_file_cache(mmap_paths)
                 out["mmap_cache_drop_files"] = len(mmap_paths)
+                out["mmap_madvise_dropped"] = madv_cnt
                 out["mem_avail_mb"] = round(avail_mb, 1)
     if settings.CUDA_EMPTY_CACHE_MB is not None:
         try:
