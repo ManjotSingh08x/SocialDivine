@@ -59,6 +59,7 @@ for _p in (str(_T12_DIR), str(_SUBMISSION_CODE)):
 from sd import blas as sd_blas
 from sd import dsmac as sd_dsmac
 from sd import geo
+from sd import kernels as sd_kernels
 from sd import query as sd_query
 from sd import settings
 from sd import ttiers
@@ -557,46 +558,61 @@ def precompute_dsmac_map_opt7(
     oh, ow = H - h + 1, W - w + 1
 
     with torch.inference_mode():
-        M = Vt.float()
+        M = Vt.float().contiguous()
         n_m = M.sum().clamp_min(1.0)
         Mf = torch.conj(torch.fft.rfft2(M, s=shape))
-        valid_frac = (sd_dsmac._rcorr(Vi, Mf, shape)[:oh, :ow] / n_m).contiguous()
+        Vi_c = Vi.float().contiguous()
+        valid_frac = (sd_dsmac._rcorr(Vi_c, Mf, shape)[:oh, :ow] / n_m).contiguous()
 
-        gx, gy = sd_dsmac._grad(I)
-        r2 = gx * gx + gy * gy
-        vi_sq = Vi * Vi
-        mag2 = r2 * vi_sq
-
-        if use_fp16_energy:
-            # Scale into clean float16 range to avoid subnormal underflow; averaging over M keeps err < 2e-5
-            e_scale = float(mag2.max().item())
-            if e_scale > 0.0:
-                mag2_fp16 = (mag2 * (1.0 / e_scale)).to(torch.float16)
-                del mag2
-                e_i_scaled = sd_dsmac._rcorr(mag2_fp16.float(), Mf, shape)[:oh, :ow]
-                del mag2_fp16
-                e_i = (e_i_scaled * e_scale).clamp_min_(1e-8)
-                del e_i_scaled
-            else:
-                del mag2
-                e_i = torch.full((oh, ow), 1e-8, dtype=torch.float32, device=I.device)
-        else:
+        if I.is_cuda and sd_kernels.enabled("dsmac_grad"):
+            ops = sd_kernels.load()
+            g_k = torch.from_numpy(sd_dsmac._GAUSS).to(I)
+            g_mode = int(getattr(sd_dsmac, "GRAD_MODE", 0))
+            xb = ops.gauss7(I.contiguous(), g_k, g_mode)
+            mag2 = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 2)[1]
             e_i = sd_dsmac._rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min_(1e-8)
-            del mag2
+            del mag2, Mf
+            inv_sqrt_e_i = torch.rsqrt(e_i).contiguous()
+            del e_i
+            Gi = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 1)[0]
+            del xb
+            Gi = _fft2_inplace_safe(Gi)
+        else:
+            gx, gy = sd_dsmac._grad(I)
+            r2 = gx * gx + gy * gy
+            vi_sq = Vi_c * Vi_c
+            mag2 = r2 * vi_sq
 
-        inv_sqrt_e_i = torch.rsqrt(e_i).contiguous()
-        del e_i, Mf, vi_sq
+            if use_fp16_energy:
+                # Scale into clean float16 range to avoid subnormal underflow; averaging over M keeps err < 2e-5
+                e_scale = float(mag2.max().item())
+                if e_scale > 0.0:
+                    mag2_fp16 = (mag2 * (1.0 / e_scale)).to(torch.float16)
+                    del mag2
+                    e_i_scaled = sd_dsmac._rcorr(mag2_fp16.float(), Mf, shape)[:oh, :ow]
+                    del mag2_fp16
+                    e_i = (e_i_scaled * e_scale).clamp_min_(1e-8)
+                    del e_i_scaled
+                else:
+                    del mag2
+                    e_i = torch.full((oh, ow), 1e-8, dtype=torch.float32, device=I.device)
+            else:
+                e_i = sd_dsmac._rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min_(1e-8)
+                del mag2
 
-        # Allocate Gi only AFTER Mf and energy temporaries are freed; fill algebraically (zero polar/atan2)
-        Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
-        inv_r = torch.where(r2 > 0.0, torch.rsqrt(r2.clamp_min(1e-24)), torch.zeros_like(r2))
-        factor = inv_r * Vi
-        del r2, inv_r
-        Gi[:H, :W].real.copy_((gx * gx - gy * gy) * factor)
-        Gi[:H, :W].imag.copy_((2.0 * gx * gy) * factor)
-        del gx, gy, factor
+            inv_sqrt_e_i = torch.rsqrt(e_i).contiguous()
+            del e_i, Mf, vi_sq
 
-        Gi = _fft2_inplace_safe(Gi)
+            # Allocate Gi only AFTER Mf and energy temporaries are freed; fill algebraically (zero polar/atan2)
+            Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
+            inv_r = torch.where(r2 > 0.0, torch.rsqrt(r2.clamp_min(1e-24)), torch.zeros_like(r2))
+            factor = inv_r * Vi_c
+            del r2, inv_r
+            Gi[:H, :W].real.copy_((gx * gx - gy * gy) * factor)
+            Gi[:H, :W].imag.copy_((2.0 * gx * gy) * factor)
+            del gx, gy, factor
+
+            Gi = _fft2_inplace_safe(Gi)
 
     return PrecomputedDSMACMap(
         Gi=Gi,
@@ -646,19 +662,36 @@ def orient_scores_sweep_opt7(
         # 1. Pre-filter zero-energy templates on tiny (h, w) patches BEFORE big map allocations!
         active_templates: List[Tuple[int, torch.Tensor]] = []
         skipped_zero_indices: List[int] = []
+        use_grad_k = bool(I.is_cuda and sd_kernels.enabled("dsmac_grad"))
+        ops_g = sd_kernels.load() if use_grad_k else None
+        g_k = torch.from_numpy(sd_dsmac._GAUSS).to(I) if use_grad_k else None
+        g_mode = int(getattr(sd_dsmac, "GRAD_MODE", 0))
+        M_c = M.contiguous()
         for ti, T in enumerate(Ts):
-            tx, ty = sd_dsmac._grad(T)
-            tr2 = tx * tx + ty * ty
-            e_t = float((tr2 * (M * M)).sum().item())
-            if e_t <= float(energy_eps):
-                skipped_zero_indices.append(ti)
+            if use_grad_k and ops_g is not None and g_k is not None:
+                tb = ops_g.gauss7(T.contiguous(), g_k, g_mode)
+                tcpx_raw, tmag2, _, _ = ops_g.sobel_orient(tb, M_c, h, w, g_mode, False, 3)
+                e_t = float(tmag2.sum().item())
+                del tb, tmag2
+                if e_t <= float(energy_eps):
+                    skipped_zero_indices.append(ti)
+                    del tcpx_raw
+                    continue
+                tcpx_raw.mul_(1.0 / math.sqrt(e_t))
+                active_templates.append((ti, tcpx_raw))
+            else:
+                tx, ty = sd_dsmac._grad(T)
+                tr2 = tx * tx + ty * ty
+                e_t = float((tr2 * (M * M)).sum().item())
+                if e_t <= float(energy_eps):
+                    skipped_zero_indices.append(ti)
+                    del tx, ty, tr2
+                    continue
+                inv_sqrt_et = 1.0 / math.sqrt(e_t)
+                tcpx = torch.empty((h, w), dtype=torch.complex64, device=dev)
+                _write_doubled_angle_complex_into(tcpx, tx, ty, M, scale=inv_sqrt_et)
                 del tx, ty, tr2
-                continue
-            inv_sqrt_et = 1.0 / math.sqrt(e_t)
-            tcpx = torch.empty((h, w), dtype=torch.complex64, device=dev)
-            _write_doubled_angle_complex_into(tcpx, tx, ty, M, scale=inv_sqrt_et)
-            del tx, ty, tr2
-            active_templates.append((ti, tcpx))
+                active_templates.append((ti, tcpx))
 
         # Fast-path: all templates zero-energy -> skip map FFT completely!
         if not active_templates:
@@ -847,7 +880,11 @@ def run_dsmac_t12_opt7(
         S_px = int(math.ceil(2.0 * R / gsd_c)) + max(th, tw)
         Ts_np, M_np = tb.build_sweep_templates(T, Vt, pairs, erode_border=erode_border)
         dev = dsmac_runner.device
-        to_t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)  # noqa: E731
+        to_t = lambda a: (a.to(dev, torch.float32) if torch.is_tensor(a) else torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev))  # noqa: E731
+        gpu_render = bool(dev.type == "cuda" and sd_kernels.enabled("render") and hasattr(dsmac_runner.maps, "render_gpu"))
+        used_render_kernel = False
+        t_render_s = 0.0
+        t_fft_s = 0.0
 
         cache_key = (round(lat_sc, 6), round(lon_sc, 6), round(gsd_c, 4), S_px, th, tw, hash(M_np.tobytes()))
         pre_ctx = None
@@ -856,14 +893,31 @@ def run_dsmac_t12_opt7(
 
         img = val = None
         if pre_ctx is None:
-            img, val = dsmac_runner.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-            if not val.any() or not Vt.any() or (dsmac_runner.cancel is not None and dsmac_runner.cancel.is_set()):
-                return [], {"dsmac_peaks": 0, "dsmac_s": round(time.perf_counter() - t0, 4)}
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_r0 = time.perf_counter()
+            if gpu_render:
+                try:
+                    img, val = dsmac_runner.maps.render_gpu(lat_sc, lon_sc, gsd_c, S_px, S_px, dev)
+                    used_render_kernel = True
+                except torch.OutOfMemoryError:
+                    img = val = None
+                    used_render_kernel = False
+                    torch.cuda.empty_cache()
+            if img is None:
+                img, val = dsmac_runner.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+                used_render_kernel = False
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_render_s = time.perf_counter() - t_r0
+            if not bool(val.any()) or not Vt.any() or (dsmac_runner.cancel is not None and dsmac_runner.cancel.is_set()):
+                return [], {"dsmac_peaks": 0, "dsmac_render_s": round(t_render_s, 5), "dsmac_s": round(time.perf_counter() - t0, 4)}
 
         try:
             I_t = to_t(img) if img is not None else torch.empty((S_px, S_px), dtype=torch.float32, device=dev)
             Vi_t = to_t(val) if val is not None else torch.empty((S_px, S_px), dtype=torch.float32, device=dev)
             M_t = to_t(M_np)
+            t_f0 = time.perf_counter()
             if pre_ctx is None and precomputed_holder is not None:
                 pre_ctx = precompute_dsmac_map_opt7(I_t, Vi_t, M_t, use_fp16_energy=use_fp16_energy)
                 precomputed_holder["key"] = cache_key
@@ -878,6 +932,9 @@ def run_dsmac_t12_opt7(
                 use_fp16_energy=use_fp16_energy,
                 return_stats=True,
             )
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_fft_s = time.perf_counter() - t_f0
             del I_t, Vi_t, M_t
             break
         except torch.OutOfMemoryError:
@@ -900,10 +957,21 @@ def run_dsmac_t12_opt7(
     east = (xx + tw * 0.5 - S_px * 0.5) * gsd_c
     north = (S_px * 0.5 - (yy + th * 0.5)) * gsd_c
     ok = (vfrac >= sd_dsmac.MIN_VALID) & (east * east + north * north <= R * R)
-    pk = peaks_chunked_opt7(S, ok, 0.5 * tile_m / gsd_c, k, chunk_rows=chunk_rows)
+    if S.is_cuda:
+        torch.cuda.synchronize(S.device)
+    t_pk0 = time.perf_counter()
+    if S.is_cuda and sd_kernels.enabled("dsmac_peaks"):
+        pk = sd_dsmac.peaks(S, ok, 0.5 * tile_m / gsd_c, k)
+    else:
+        pk = peaks_chunked_opt7(S, ok, 0.5 * tile_m / gsd_c, k, chunk_rows=chunk_rows)
+    if S.is_cuda:
+        torch.cuda.synchronize(S.device)
+    t_peaks_s = time.perf_counter() - t_pk0
     if not pk:
         del S, vfrac, ok, east, north
-        return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px, "dsmac_s": round(time.perf_counter() - t0, 4)}
+        return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px,
+                    "dsmac_render_s": round(t_render_s, 5), "dsmac_fft_s": round(t_fft_s, 5),
+                    "dsmac_peaks_s": round(t_peaks_s, 5), "dsmac_s": round(time.perf_counter() - t0, 4)}
 
     e = np.array([float(east[0, x]) for _, x in pk], dtype=np.float64)
     n = np.array([float(north[y, 0]) for y, _ in pk], dtype=np.float64)
@@ -938,7 +1006,12 @@ def run_dsmac_t12_opt7(
         "dsmac_px": int(S_px),
         "dsmac_sweep_k": int(len(pairs)),
         "dsmac_ratio": round(float(ratio), 4),
+        "dsmac_render_s": round(t_render_s, 5),
+        "dsmac_fft_s": round(t_fft_s, 5),
+        "dsmac_peaks_s": round(t_peaks_s, 5),
         "dsmac_s": round(time.perf_counter() - t0, 4),
+        "used_render_kernel": used_render_kernel,
+        "used_grad_kernel": bool(dev.type == "cuda" and sd_kernels.enabled("dsmac_grad")),
         "global_peaks_uav": global_uav[:8],
         "opt7_stats": opt7_stats,
     }

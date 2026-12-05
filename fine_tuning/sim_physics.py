@@ -8,7 +8,7 @@
     non-monotone emissivity curve, global & local polarity flips, pixel-wise slant-range
     Beer-Lambert atmospheric attenuation + path radiance, smooth multi-octave fBm/Worley
     partial clouds & thin haze, corner airframe strut occlusions, cos^4 vignetting,
-    procedural additive 2D quartic r^4 narcissus lens glow, PRNU row/col stripes, dead pixels,
+    procedural additive 2D quartic r^4 narcissus lens glow, isotropic 2D PRNU gain/offset non-uniformity, dead pixels,
     radial PSF + motion blur, and verbatim `sd.thermal_preproc` restorations.
   - Exact bidirectional dense correspondences (< 0.5 px round-trip error) for both
     Pass-1 North-Up (Regime A) and Pass-2 3D-DEM Perspective (Regime B) fine pairs,
@@ -476,6 +476,10 @@ def synthesize_thermal_and_clouds(
         w_eff = w_loc * np.float32(strength)
         x = (np.float32(1.0) - w_eff) * x + w_eff * (np.float32(1.0) - x)
 
+    # Split an independent child RNG for DEM radiative terms so toggling DEM ON/OFF
+    # never desynchronizes downstream optics/noise RNG draws in paired A/B comparisons.
+    rng_dem = np.random.default_rng(int(rng.integers(0, 2**31 - 1)))
+
     # 4. DEM solar slope heating (n . s_sun)
     if cfg.dem_solar_heating and valid.any():
         dem_span = float(dem_rel[valid].max() - dem_rel[valid].min())
@@ -500,20 +504,34 @@ def synthesize_thermal_and_clouds(
             ny *= n_inv
             nz *= n_inv
 
-            az = float(rng.uniform(0.0, 2.0 * math.pi))
-            el = float(rng.uniform(math.radians(15.0), math.radians(75.0)))
+            az = float(rng_dem.uniform(0.0, 2.0 * math.pi))
+            el = float(rng_dem.uniform(math.radians(15.0), math.radians(75.0)))
             sx_s = math.cos(el) * math.sin(az)
             sy_s = math.cos(el) * math.cos(az)
             sz_s = math.sin(el)
             inc = np.clip(nx * sx_s + ny * sy_s + nz * sz_s, 0.0, 1.0)
-            solar_gain = float(rng.uniform(0.06, 0.22)) * (1.0 if rng.random() < 0.8 else -0.5)
+            solar_gain = float(rng_dem.uniform(0.06, 0.22)) * (1.0 if rng_dem.random() < 0.8 else -0.5)
             x = x + np.float32(solar_gain) * (inc - np.float32(sz_s))
 
     # 5. DEM elevation lapse rate (higher terrain is cooler)
     if cfg.dem_lapse_rate and valid.any():
         z_med = float(np.median(dem_rel[valid]))
-        lapse_per_m = float(rng.uniform(0.00015, 0.00045))
+        lapse_per_m = float(rng_dem.uniform(0.00015, 0.00045))
         x = x - np.float32(lapse_per_m) * (dem_rel - np.float32(z_med))
+
+    # 5b. Procedural multi-scale thermal-inertia drift, micro-hotspots & gamma contrast variation
+    if rng.random() < 0.65:
+        gamma_t = float(rng.uniform(0.75, 1.35))
+        x = np.power(np.clip(x, 0.0, 1.0), np.float32(gamma_t))
+    if rng.random() < 0.45:
+        drift = _fbm_field(h, w, rng, octaves=(2, 4, 8))
+        amp_d = float(rng.uniform(0.03, 0.10))
+        x = x + np.float32(amp_d) * (drift - np.float32(0.5))
+    if rng.random() < 0.25:
+        # Subtle localized thermal anomalies (rooftops, water pockets, warm soil patches)
+        spots = _worley_puff_field(h, w, rng, n_blobs=int(rng.integers(3, 8)))
+        spot_amp = float(rng.uniform(0.03, 0.10)) * (1.0 if rng.random() < 0.5 else -1.0)
+        x = x + np.float32(spot_amp) * (spots * spots)
 
     x = np.clip(x, 0.0, 1.0)
 
@@ -571,45 +589,52 @@ def synthesize_thermal_and_clouds(
         vig = np.float32(1.0) / ((np.float32(1.0) + np.float32(k_v) * r2_v) ** 2)
         rad = rad * vig
 
-    # 10. Procedural additive 2D quartic r^4 radial narcissus lens glow (randomized center)
+    # Measure post-optics valid scene dynamic range so sensor artifacts stay physically scaled
+    # (prevents plaid PRNU / static blow-up on low-contrast attenuated or cloudy scenes after CLAHE/DDE)
+    rad_std = float(np.std(rad[valid])) if valid.any() else 0.15
+    contrast_scale = float(np.clip(rad_std / 0.15, 0.25, 1.0))
+
+    # 10. Procedural additive 2D radial narcissus lens glow (randomized center, mild r^4 residual)
     if rng.random() < float(cfg.narcissus_quartic_prob):
-        nx0 = float(rng.uniform(-0.22, 0.22))
-        ny0 = float(rng.uniform(-0.22, 0.22))
+        nx0 = float(rng.uniform(-0.20, 0.20))
+        ny0 = float(rng.uniform(-0.20, 0.20))
         dx = xn - np.float32(nx0)
         dy = yn - np.float32(ny0)
         r2 = dx * dx + dy * dy
         sign = 1.0 if rng.random() < 0.5 else -1.0
-        amp = float(rng.uniform(0.08, 0.42)) * sign
-        c_lin_x = float(rng.uniform(-0.08, 0.08))
-        c_lin_y = float(rng.uniform(-0.08, 0.08))
-        c_quad = float(rng.uniform(0.3, 0.8)) * amp
-        c_quar = float(rng.uniform(0.2, 0.7)) * amp
+        amp = float(rng.uniform(0.04, 0.22)) * sign * max(0.5, contrast_scale)
+        c_lin_x = float(rng.uniform(-0.04, 0.04))
+        c_lin_y = float(rng.uniform(-0.04, 0.04))
+        c_quad = float(rng.uniform(0.50, 0.85)) * amp
+        c_quar = float(rng.uniform(0.10, 0.35)) * amp
         glow = c_lin_x * dx + c_lin_y * dy + c_quad * r2 + c_quar * (r2 * r2)
         rad = rad + glow.astype(np.float32)
 
-    # 11. Additive & multiplicative PRNU row/column stripes (uncooled microbolometer FPN)
+    # 11. Isotropic 2D PRNU sensor gain/offset non-uniformity (zero 1D row/col striping).
+    # Axis-aligned 1D row/column stripes are deliberately avoided because convolutional encoders
+    # (CAEVL/DISK) and Sobel/Canny/DDE filters amplify coherent horizontal/vertical linear artifacts.
     if rng.random() < float(cfg.prnu_stripe_prob):
-        s_mg = float(rng.uniform(0.005, 0.028))
-        s_ao = float(rng.uniform(0.004, 0.022))
-        g_col = (1.0 + rng.normal(0.0, s_mg, size=(1, w))).astype(np.float32)
-        g_row = (1.0 + rng.normal(0.0, s_mg * 0.5, size=(h, 1))).astype(np.float32)
-        o_col = rng.normal(0.0, s_ao, size=(1, w)).astype(np.float32)
-        o_row = rng.normal(0.0, s_ao * 0.5, size=(h, 1)).astype(np.float32)
-        rad = rad * g_col * g_row + o_col + o_row
+        g_2d = _fbm_field(h, w, rng, octaves=(2, 4, 8))
+        o_2d = _fbm_field(h, w, rng, octaves=(2, 4))
+        s_mg = float(rng.uniform(0.015, 0.050))
+        s_ao = float(rng.uniform(0.005, 0.020)) * contrast_scale
+        rad = rad * (np.float32(1.0) + np.float32(s_mg) * (g_2d - np.float32(0.5)))
+        rad = rad + np.float32(s_ao) * (o_2d - np.float32(0.5))
 
-    # 12. NETD thermal readout noise + dead/hot pixels
+    # 12. NETD thermal readout noise + rare mild warm/cool pixels (post-NUC realistic range)
     n_lo, n_hi = cfg.noise_std_range
-    sigma_n = float(rng.uniform(float(n_lo), float(n_hi)))
-    rad = rad + rng.normal(0.0, sigma_n, size=(h, w)).astype(np.float32)
+    sigma_n = float(rng.uniform(float(n_lo), float(n_hi))) * max(0.35, contrast_scale)
+    if sigma_n > 0.0:
+        rad = rad + rng.normal(0.0, sigma_n, size=(h, w)).astype(np.float32)
 
-    if cfg.dead_pixel_frac > 0.0:
+    if cfg.dead_pixel_frac > 0.0 and rng.random() < 0.30:
         n_dead = int(round(h * w * float(cfg.dead_pixel_frac)))
         if n_dead > 0:
             flat_idx = rng.choice(h * w, size=min(n_dead, h * w), replace=False)
             rr, cc = np.unravel_index(flat_idx, (h, w))
             half = flat_idx.size // 2
-            lo_rail = float(np.percentile(rad[valid], 1.0)) - 0.5 if valid.any() else -0.5
-            hi_rail = float(np.percentile(rad[valid], 99.0)) + 0.5 if valid.any() else 1.5
+            lo_rail = float(np.percentile(rad[valid], 1.0)) - 0.12 if valid.any() else -0.12
+            hi_rail = float(np.percentile(rad[valid], 99.0)) + 0.12 if valid.any() else 1.12
             rad[rr[:half], cc[:half]] = lo_rail
             rad[rr[half:], cc[half:]] = hi_rail
 

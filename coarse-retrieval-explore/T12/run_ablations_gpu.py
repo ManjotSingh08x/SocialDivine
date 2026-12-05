@@ -658,7 +658,8 @@ def _prepare_frame_for_cfg(
     if cfg_t12.get("b4_flyable_dem", False):
         t_b4 = time.perf_counter()
         meta_b4, to_b4, b4_info = t12.apply_b4_flyable_dem_agl(
-            meta_raw, dem, float(item["lat_sc"]), float(item["lon_sc"])
+            meta_raw, dem, float(item["lat_sc"]), float(item["lon_sc"]),
+            deadband_m=float(cfg_t12.get("b4_deadband_m", 40.0)),
         )
         b4_info["b4_ms"] = round((time.perf_counter() - t_b4) * 1000.0, 3)
         if b4_info.get("b4_active"):

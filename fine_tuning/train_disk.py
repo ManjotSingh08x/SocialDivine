@@ -343,8 +343,9 @@ def _to_rgb3_tensor(img: np.ndarray, mask: np.ndarray, device: torch.device) -> 
 def _group_spatial_buckets(
     tensors: Sequence[torch.Tensor],
     max_pad_ratio: float = 1.10,
+    max_batch: int = 4,
 ) -> List[List[int]]:
-    """Group `(3, H, W)` tensors so every padded sub-batch has `< 10%` padding (fixes InstanceNorm2d)."""
+    """Group `(3, H, W)` tensors so every padded sub-batch has `< 10%` padding and bounded VRAM."""
     n = len(tensors)
     if n == 0:
         return []
@@ -355,6 +356,8 @@ def _group_spatial_buckets(
         h, w = dims[idx]
         placed = False
         for grp in groups:
+            if max_batch > 0 and len(grp) >= max_batch:
+                continue
             gh = max(h, max(dims[j][0] for j in grp))
             gw = max(w, max(dims[j][1] for j in grp))
             gh16 = ((gh + 15) // 16) * 16
@@ -1140,32 +1143,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             loss_val = 0.0
             step_stats: List[Dict[str, float]] = []
             if valid_pairs:
-                xs0 = [_to_rgb3_tensor(p.img0, p.mask0, device) for p in valid_pairs]
-                xs1 = [_to_rgb3_tensor(p.img1, p.mask1, device) for p in valid_pairs]
-
-                with _amp_context(amp_enabled, amp_dtype, device):
-                    s0_list = _forward_unet_bucketed(runner, xs0, max_pad_ratio=1.10)
-                    s1_list = _forward_unet_bucketed(runner, xs1, max_pad_ratio=1.10)
-                    with torch.no_grad():
-                        t0_list = _forward_unet_bucketed(teacher.unet, xs0, max_pad_ratio=1.10)
-                        t1_list = _forward_unet_bucketed(teacher.unet, xs1, max_pad_ratio=1.10)
-
-                pair_losses: List[torch.Tensor] = []
-                for i, pair in enumerate(valid_pairs):
-                    l_i, st_i = dense_3d_infonce_loss(
-                        s0_list[i], s1_list[i], t0_list[i], t1_list[i], pair, disk_cfg, device, gen
+                # Micro-batch gradient accumulation (DISK uses InstanceNorm2d + strictly per-pair InfoNCE,
+                # so chunking valid_pairs into micro_bs=4 yields identical gradients at ~4x lower peak VRAM).
+                micro_bs = min(4, len(valid_pairs))
+                chunks = [valid_pairs[c0 : c0 + micro_bs] for c0 in range(0, len(valid_pairs), micro_bs)]
+                denom = float(len(valid_pairs))
+                loss_sum_f = 0.0
+                n_finite = 0
+                for ci, chunk in enumerate(chunks):
+                    is_last = ci == (len(chunks) - 1)
+                    sync_ctx = (
+                        runner.no_sync()
+                        if (world_size > 1 and not is_last and hasattr(runner, "no_sync"))
+                        else contextlib.nullcontext()
                     )
-                    if l_i is not None and torch.isfinite(l_i):
-                        pair_losses.append(l_i)
-                        step_stats.append(st_i)
+                    xs0 = [_to_rgb3_tensor(p.img0, p.mask0, device) for p in chunk]
+                    xs1 = [_to_rgb3_tensor(p.img1, p.mask1, device) for p in chunk]
+                    with sync_ctx:
+                        with _amp_context(amp_enabled, amp_dtype, device):
+                            s0_list = _forward_unet_bucketed(runner, xs0, max_pad_ratio=1.10)
+                            s1_list = _forward_unet_bucketed(runner, xs1, max_pad_ratio=1.10)
+                            with torch.no_grad():
+                                t0_list = _forward_unet_bucketed(teacher.unet, xs0, max_pad_ratio=1.10)
+                                t1_list = _forward_unet_bucketed(teacher.unet, xs1, max_pad_ratio=1.10)
 
-                if pair_losses:
-                    batch_loss = torch.stack(pair_losses).mean()
-                else:
-                    # Keep DDP gradient graph synchronized if a degenerate step had < 8 clear keypoints
-                    batch_loss = (s0_list[0]["desc"].sum() + s0_list[0]["det"].sum()) * 0.0
+                        chunk_losses: List[torch.Tensor] = []
+                        for i, pair in enumerate(chunk):
+                            l_i, st_i = dense_3d_infonce_loss(
+                                s0_list[i], s1_list[i], t0_list[i], t1_list[i], pair, disk_cfg, device, gen
+                            )
+                            if l_i is not None and torch.isfinite(l_i):
+                                chunk_losses.append(l_i)
+                                step_stats.append(st_i)
 
-                scaler.scale(batch_loss).backward()
+                        if chunk_losses:
+                            chunk_sum = torch.stack(chunk_losses).sum()
+                            loss_sum_f += float(chunk_sum.detach().item())
+                            n_finite += len(chunk_losses)
+                            scaler.scale(chunk_sum / denom).backward()
+                        elif is_last and n_finite == 0:
+                            # Keep DDP gradient graph synchronized if a degenerate step had < 8 clear keypoints
+                            dummy_loss = (s0_list[0]["desc"].sum() + s0_list[0]["det"].sum()) * 0.0
+                            scaler.scale(dummy_loss).backward()
+                    del xs0, xs1, s0_list, s1_list, t0_list, t1_list, chunk_losses
+
                 if float(disk_cfg.grad_clip) > 0.0:
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(
@@ -1174,7 +1195,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     )
                 scaler.step(opt)
                 scaler.update()
-                loss_val = float(batch_loss.detach().item())
+                loss_val = (loss_sum_f / float(n_finite)) if n_finite > 0 else 0.0
 
             step += 1
             global_bs = len(batch_pairs) * world_size
@@ -1212,6 +1233,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     samples_per_s=round(sps, 2),
                     loss=loss_val,
                 )
+
+            if rank == 0 and ckpt_mgr is not None:
+                _ms_map = {
+                    max(1, int(round(total_steps / 3.0))): "p33",
+                    max(1, int(round(2.0 * total_steps / 3.0))): "p66",
+                    total_steps: "p100",
+                }
+                if step in _ms_map:
+                    _ms_tag = _ms_map[step]
+                    _ms_path = run_dir / "exports" / f"disk_{_ms_tag}.pt"
+                    _ms_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_torch_save(
+                        {
+                            "extractor": {k: v.detach().cpu() for k, v in disk.state_dict().items()},
+                            "meta": {
+                                "trainable_scope": str(disk_cfg.trainable_scope),
+                                "milestone": _ms_tag,
+                                "step": int(step),
+                                "seen": int(seen),
+                                "config_sha256": config_sha256(cfg),
+                            },
+                        },
+                        _ms_path,
+                    )
+                    print(f"[train_disk] exported milestone {_ms_tag} -> {_ms_path}", flush=True)
 
             # Validation
             if step % val_every == 0 or step == total_steps:

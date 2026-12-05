@@ -20,7 +20,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "code"))
-from sd import settings  # noqa: E402
+from sd import centring, settings  # noqa: E402
 from sd.models import make_encoder, seed_all  # noqa: E402
 from sd.query import prepare  # noqa: E402
 
@@ -37,11 +37,17 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--frames", required=True, help="tuning frames (filenames or stems), one per line")
     ap.add_argument("--encoder", default=None, help="default: settings.RETRIEVAL_ENCODER")
-    ap.add_argument("--weights", default=None, help="CAEVL checkpoint (default settings.CAEVL_WEIGHTS)")
+    ap.add_argument("--weights", default=None, help="CAEVL/MixVPR checkpoint (default settings.CAEVL_WEIGHTS / MIXVPR_WEIGHTS)")
     a = ap.parse_args()
     kind = a.encoder or settings.RETRIEVAL_ENCODER
     seed_all(settings.SEED)
-    enc = make_encoder(kind, weights=a.weights) if (kind == "caevl" and a.weights) else make_encoder(kind)
+    enc = make_encoder(kind, weights=a.weights) if (kind in ("caevl", "mixvpr") and a.weights) else make_encoder(kind)
+    default_weights = {
+        "caevl": settings.CAEVL_WEIGHTS,
+        "mixvpr": settings.MIXVPR_WEIGHTS,
+    }.get(kind, settings.DINOV3_DIR)
+    weights_path = a.weights or default_weights
+    weights_sha256 = centring.file_sha256(weights_path) if (weights_path and os.path.isfile(weights_path)) else None
     want = read_frames(a.frames)
     rows = [r for r in csv.DictReader(open(os.path.join(a.dataset, "metadata.csv"), newline=""))
             if os.path.splitext(r["filename"])[0] in want]
@@ -59,7 +65,8 @@ def main():
                 f"the {len(toks)} tuning frames listed in {os.path.basename(a.frames)}; subtracted from every query "
                 "descriptor before the cosine (sd/centring.py)",
         "encoder": kind, "frames": len(toks), "frames_file": os.path.basename(a.frames),
-        "weights": a.weights or (settings.CAEVL_WEIGHTS if kind == "caevl" else settings.DINOV3_DIR),
+        "weights": weights_path,
+        "weights_sha256": weights_sha256,
         "computed_on": "submission/tools/query_mean.py",
         "dim": int(mu.shape[0]), "mean": [float(v) for v in mu],
     }

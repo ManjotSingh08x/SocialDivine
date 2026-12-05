@@ -37,6 +37,7 @@ from scipy.optimize import least_squares
 
 from sd import dsmac as sd_dsmac
 from sd import geo
+from sd import kernels as sd_kernels
 from sd import query as sd_query
 from sd import settings
 from sd import ttiers
@@ -126,11 +127,11 @@ def orient_scores_sweep_opt(
     Vt: torch.Tensor,
     return_best_idx: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """OPT-4: Memory-lean single-buffer in-place FFT orientation correlation across K templates.
+    """OPT-4 + dsmac_grad: Memory-lean single-buffer in-place GPU FFT orientation correlation across K templates.
 
-    Computes the map gradient FFT (Gi), valid fraction, and local map energy (e_i) ONCE, then reuses a
-    SINGLE pre-allocated complex64 workspace buffer `Gt` across all K templates (in-place conj_ and mul_)
-    to eliminate ~160 MB per-template reallocation churn and NvMap fragmentation on Jetson Orin NX.
+    Computes the map gradient FFT (Gi), valid fraction, and local map energy (e_i) ONCE, using the fused
+    CUDA `dsmac_grad` (`gauss7` + `sobel_orient`) kernel whenever `I.is_cuda and kernels.enabled('dsmac_grad')`,
+    then reuses a single complex64 workspace across all K templates to eliminate allocation churn on Orin NX.
     """
     from sd.handcrafted import next_fast_len
 
@@ -138,41 +139,69 @@ def orient_scores_sweep_opt(
     h, w = Vt.shape
     shape = (next_fast_len(H), next_fast_len(W))
     oh, ow = H - h + 1, W - w + 1
-    M = Vt.float()
+    M = Vt.float().contiguous()
     n_m = M.sum().clamp_min(1.0)
     Mf = torch.conj(torch.fft.rfft2(M, s=shape))
-    valid_frac = (sd_dsmac._rcorr(Vi, Mf, shape)[:oh, :ow] / n_m).contiguous()
+    Vi_c = Vi.float().contiguous()
+    valid_frac = (sd_dsmac._rcorr(Vi_c, Mf, shape)[:oh, :ow] / n_m).contiguous()
 
-    gx, gy = sd_dsmac._grad(I)
-    mag = torch.sqrt(gx * gx + gy * gy) * Vi
-    ang2 = 2.0 * torch.atan2(gy, gx)
-    del gx, gy
-    e_i = sd_dsmac._rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
-    del Mf
+    use_grad_kernel = bool(I.is_cuda and sd_kernels.enabled("dsmac_grad"))
+    if use_grad_kernel:
+        ops = sd_kernels.load()
+        g_k = torch.from_numpy(sd_dsmac._GAUSS).to(I)
+        g_mode = int(getattr(sd_dsmac, "GRAD_MODE", 0))
+        xb = ops.gauss7(I.contiguous(), g_k, g_mode)
+        mag2 = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 2)[1]
+        e_i = sd_dsmac._rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+        del mag2, Mf
+        Gi = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 1)[0]
+        del xb
+        Gi = torch.fft.fft2(Gi)
+        Gt = None
+    else:
+        ops = None
+        g_k = None
+        g_mode = 0
+        gx, gy = sd_dsmac._grad(I)
+        mag = torch.sqrt(gx * gx + gy * gy) * Vi_c
+        ang2 = 2.0 * torch.atan2(gy, gx)
+        del gx, gy
+        e_i = sd_dsmac._rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+        del Mf
+        Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
+        Gi[:H, :W] = torch.polar(mag, ang2)
+        del mag, ang2
+        Gi = torch.fft.fft2(Gi)
+        # Single reusable complex64 workspace tensor for all K templates (OPT-4)
+        Gt = torch.empty(shape, dtype=torch.complex64, device=I.device)
 
-    Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
-    Gi[:H, :W] = torch.polar(mag, ang2)
-    del mag, ang2
-    Gi = torch.fft.fft2(Gi)
-
-    # Single reusable complex64 workspace tensor for all K templates (OPT-4)
-    Gt = torch.empty(shape, dtype=torch.complex64, device=I.device)
     best: Optional[torch.Tensor] = None
     best_idx: Optional[torch.Tensor] = (
         torch.zeros((oh, ow), dtype=torch.int16, device=I.device) if return_best_idx else None
     )
 
     for ti, T in enumerate(Ts):
-        tx, ty = sd_dsmac._grad(T)
-        tmag = torch.sqrt(tx * tx + ty * ty) * M
-        e_t = (tmag * tmag).sum().clamp_min(1e-8)
-        Gt.zero_()
-        Gt[:h, :w] = torch.polar(tmag, 2.0 * torch.atan2(ty, tx))
-        del tx, ty, tmag
-        Gt = torch.fft.fft2(Gt)
-        Gt.imag.neg_()
-        Gt.mul_(Gi)
-        num = torch.fft.ifft2(Gt).real[:oh, :ow]
+        if use_grad_kernel and ops is not None and g_k is not None:
+            tb = ops.gauss7(T.contiguous(), g_k, g_mode)
+            Gt_k, tmag2, _, _ = ops.sobel_orient(tb, M, shape[0], shape[1], g_mode, False, 3)
+            e_t = tmag2.sum().clamp_min(1e-8)
+            del tb, tmag2
+            Gt_k = torch.fft.fft2(Gt_k)
+            Gt_k.imag.neg_()
+            Gt_k.mul_(Gi)
+            num = torch.fft.ifft2(Gt_k).real[:oh, :ow]
+            del Gt_k
+        else:
+            tx, ty = sd_dsmac._grad(T)
+            tmag = torch.sqrt(tx * tx + ty * ty) * M
+            e_t = (tmag * tmag).sum().clamp_min(1e-8)
+            Gt.zero_()
+            Gt[:h, :w] = torch.polar(tmag, 2.0 * torch.atan2(ty, tx))
+            del tx, ty, tmag
+            Gt = torch.fft.fft2(Gt)
+            Gt.imag.neg_()
+            Gt.mul_(Gi)
+            num = torch.fft.ifft2(Gt).real[:oh, :ow]
         num = num / torch.sqrt(e_t)
         if best is None:
             best = num.contiguous()
@@ -201,7 +230,8 @@ def run_dsmac_t12(
     sweep_k: int = 1,
     max_disc_px: Optional[int] = None,
 ) -> Tuple[List[Tuple[float, float, float]], Dict[str, Any]]:
-    """Run DSMAC with B1 (border erosion), B2 (symmetric sweep), OPT-4 (single-buffer FFT), and OPT-3 peak export.
+    """Run DSMAC with B1 (border erosion), B2 (symmetric sweep), OPT-4 (single-buffer FFT), OPT-3 peak export,
+    and all DSMAC CUDA kernels (`render_window`, `dsmac_grad`, `dsmac_peaks`) when enabled in `settings.KERNELS`.
 
     Returns `([(lat, lon, score)], dinfo)` where `dinfo["global_peaks_uav"]` caches deduplicated UAV-frame
     proposals (plus best yaw/scale index) so Stage 2e (OPT-3) NEVER re-renders or re-correlates the 5 km disc!
@@ -217,18 +247,40 @@ def run_dsmac_t12(
         gsd_cap = (2.0 * R) / float(max_disc_px)
         gsd_c = max(gsd_c, gsd_cap)
 
+    dev = dsmac_runner.device
+    gpu_render = bool(dev.type == "cuda" and sd_kernels.enabled("render") and hasattr(dsmac_runner.maps, "render_gpu"))
+    used_render_kernel = False
+    t_render_s = 0.0
+    t_fft_s = 0.0
     S = vfrac = best_idx = None
     th = tw = S_px = 0
     for attempt in range(2):
         T, Vt = sd_dsmac.template(q_for_dsmac, gsd_c)
         th, tw = T.shape
         S_px = int(math.ceil(2.0 * R / gsd_c)) + max(th, tw)
-        img, val = dsmac_runner.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
-        if not val.any() or not Vt.any() or (dsmac_runner.cancel is not None and dsmac_runner.cancel.is_set()):
-            return [], {"dsmac_peaks": 0, "dsmac_s": round(time.perf_counter() - t0, 4)}
+        img = val = None
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        t_r0 = time.perf_counter()
+        if gpu_render:
+            try:
+                img, val = dsmac_runner.maps.render_gpu(lat_sc, lon_sc, gsd_c, S_px, S_px, dev)
+                used_render_kernel = True
+            except torch.OutOfMemoryError:
+                img = val = None
+                used_render_kernel = False
+                torch.cuda.empty_cache()
+        if img is None:
+            img, val = dsmac_runner.maps.render(lat_sc, lon_sc, gsd_c, S_px, S_px)
+            used_render_kernel = False
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        t_render_s = time.perf_counter() - t_r0
+        if not bool(val.any()) or not Vt.any() or (dsmac_runner.cancel is not None and dsmac_runner.cancel.is_set()):
+            return [], {"dsmac_peaks": 0, "dsmac_render_s": round(t_render_s, 5), "dsmac_s": round(time.perf_counter() - t0, 4)}
         try:
-            dev = dsmac_runner.device
-            to_t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)  # noqa: E731
+            to_t = lambda a: (a.to(dev, torch.float32) if torch.is_tensor(a) else torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev))  # noqa: E731
+            t_f0 = time.perf_counter()
             if not erode_border and len(pairs) == 1:
                 S, vfrac = sd_dsmac.orient_scores(to_t(img), to_t(val), to_t(T), to_t(Vt))
                 best_idx = None
@@ -237,6 +289,9 @@ def run_dsmac_t12(
                 S, vfrac, best_idx = orient_scores_sweep_opt(
                     to_t(img), to_t(val), [to_t(x) for x in Ts_np], to_t(M_np), return_best_idx=(len(pairs) > 1)
                 )
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_fft_s = time.perf_counter() - t_f0
             break
         except torch.OutOfMemoryError:
             if torch.cuda.is_available():
@@ -259,10 +314,14 @@ def run_dsmac_t12(
         torch.cuda.synchronize(S.device)
     t_pk0 = time.perf_counter()
     pk = sd_dsmac.peaks(S, ok, 0.5 * tile_m / gsd_c, k)
+    if S.is_cuda:
+        torch.cuda.synchronize(S.device)
     t_peaks = time.perf_counter() - t_pk0
     if not pk:
         return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px,
-                    "dsmac_peaks_s": round(t_peaks, 5), "dsmac_s": round(time.perf_counter() - t0, 4)}
+                    "dsmac_render_s": round(t_render_s, 5), "dsmac_fft_s": round(t_fft_s, 5),
+                    "dsmac_peaks_s": round(t_peaks, 5), "dsmac_s": round(time.perf_counter() - t0, 4),
+                    "used_render_kernel": used_render_kernel}
 
     e = np.array([float(east[0, x]) for _, x in pk], dtype=np.float64)
     n = np.array([float(north[y, 0]) for y, _ in pk], dtype=np.float64)
@@ -297,8 +356,12 @@ def run_dsmac_t12(
         "dsmac_px": int(S_px),
         "dsmac_sweep_k": int(len(pairs)),
         "dsmac_ratio": round(float(ratio), 4),
+        "dsmac_render_s": round(t_render_s, 5),
+        "dsmac_fft_s": round(t_fft_s, 5),
         "dsmac_peaks_s": round(t_peaks, 5),
         "dsmac_s": round(time.perf_counter() - t0, 4),
+        "used_render_kernel": used_render_kernel,
+        "used_grad_kernel": bool(dev.type == "cuda" and sd_kernels.enabled("dsmac_grad")),
         "global_peaks_uav": global_uav[:8],
     }
 
@@ -393,13 +456,18 @@ def apply_b4_flyable_dem_agl(
     min_flyable_frac: float = 0.25,
     min_agl_m: float = 20.0,
     ratio_bounds: Tuple[float, float] = (0.25, 4.0),
+    deadband_m: float = 40.0,
 ) -> Tuple[Dict[str, Any], Optional[float], Dict[str, Any]]:
-    """B4 + GEN-3: Target-region flyable-ground median-DEM AGL correction (< 0.5 ms).
+    """B4 + GEN-3: Fallback & deadband flyable-ground median-DEM AGL datum correction (< 0.5 ms).
 
-    Uses metadata `z_uav_asl = alt_takeoff_pt_dem + alt`, samples the 5 km search disc DEM, filters strictly
-    to physically flyable ground (`z_dem < z_uav_asl - 20 m`) so adjacent tall ridges cannot bias a valley
-    flight's AGL, and sets `meta_eff['alt'] = z_uav_asl - z_fly_med`, `takeoff_dem_eff = z_fly_med`
-    (preserving the exact ASL invariant `alt_eff + takeoff_dem_eff == z_uav_asl`).
+    Two-mode behavior preventing harm on flat/rolling sites (like Pokhran) while rescuing true
+    mountain/plateau datum jumps or missing takeoff metadata:
+      1. Missing/invalid `alt_takeoff_pt_dem`: falls back to the 5 km disc DEM median as
+         `takeoff_dem_eff` (preserving `alt_raw` as AGL directly).
+      2. Valid `alt_takeoff_pt_dem`: computes `z_uav_asl = takeoff_dem + alt_raw`, filters the
+         5 km disc strictly to physically flyable ground (`z_dem < z_uav_asl - 20 m`), and ONLY
+         applies the ASL-invariant datum shift when `|z_fly_med - takeoff_dem| > deadband_m`
+         (default 40 m). Within the deadband, returns the original metadata untouched.
     """
     alt_raw = float(sd_query.fnum(meta, "alt"))
     raw_to = meta.get("alt_takeoff_pt_dem", "")
@@ -407,18 +475,16 @@ def apply_b4_flyable_dem_agl(
         takeoff_m = float(raw_to) if raw_to not in ("", None) else None
     except (TypeError, ValueError):
         takeoff_m = None
+    has_takeoff = takeoff_m is not None and math.isfinite(takeoff_m)
 
     meta_out = dict(meta)
     if (
-        takeoff_m is None
-        or not math.isfinite(takeoff_m)
-        or dem is None
+        dem is None
         or getattr(dem, "is_flat", False)
         or not dem_contains(dem, float(lat_sc), float(lon_sc))
     ):
-        return meta_out, None, {"b4_active": False, "reason": "missing_dem_or_takeoff"}
+        return meta_out, None, {"b4_active": False, "reason": "missing_dem"}
 
-    z_uav_asl = float(takeoff_m) + alt_raw
     rad = float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M)
     lin = np.linspace(-rad, rad, grid_n, dtype=np.float64)
     eg, ng = np.meshgrid(lin, lin)
@@ -430,11 +496,39 @@ def apply_b4_flyable_dem_agl(
     if zs.size < max(8, int(min_flyable_frac * n_disc_total)):
         return meta_out, None, {"b4_active": False, "reason": "no_finite_dem"}
 
+    # Mode 1: Missing/invalid alt_takeoff_pt_dem -> fallback to target disc median ground elevation
+    if not has_takeoff:
+        z_disc_med = float(np.median(zs))
+        meta_out["alt_takeoff_pt_dem"] = f"{z_disc_med:.4f}"
+        return meta_out, z_disc_med, {
+            "b4_active": True,
+            "reason": "missing_takeoff_fallback",
+            "alt_raw_m": round(alt_raw, 2),
+            "takeoff_dem_m": None,
+            "z_fly_med_m": round(z_disc_med, 2),
+            "agl_eff_m": round(alt_raw, 2),
+            "delta_alt_m": 0.0,
+        }
+
+    # Mode 2: Valid alt_takeoff_pt_dem -> apply flyable-ground datum shift ONLY outside deadband_m
+    z_uav_asl = float(takeoff_m) + alt_raw
     fly = zs[zs < (z_uav_asl - float(min_flyable_clearance_m))]
     if fly.size < max(8, int(min_flyable_frac * n_disc_total)):
         return meta_out, None, {"b4_active": False, "reason": "insufficient_flyable_ground"}
 
     z_fly_med = float(np.median(fly))
+    datum_diff = z_fly_med - float(takeoff_m)
+    if abs(datum_diff) <= float(deadband_m):
+        return meta_out, None, {
+            "b4_active": False,
+            "reason": "within_deadband",
+            "alt_raw_m": round(alt_raw, 2),
+            "takeoff_dem_m": round(float(takeoff_m), 2),
+            "z_fly_med_m": round(z_fly_med, 2),
+            "datum_diff_m": round(datum_diff, 2),
+            "deadband_m": float(deadband_m),
+        }
+
     agl_eff = z_uav_asl - z_fly_med
     ratio = agl_eff / max(alt_raw, 1.0)
     if not math.isfinite(agl_eff) or agl_eff < float(min_agl_m) or not (ratio_bounds[0] <= ratio <= ratio_bounds[1]):
@@ -444,10 +538,12 @@ def apply_b4_flyable_dem_agl(
     meta_out["alt_takeoff_pt_dem"] = f"{z_fly_med:.4f}"
     return meta_out, z_fly_med, {
         "b4_active": True,
+        "reason": "datum_jump_corrected",
         "alt_raw_m": round(alt_raw, 2),
-        "takeoff_dem_m": round(takeoff_m, 2),
+        "takeoff_dem_m": round(float(takeoff_m), 2),
         "z_uav_asl_m": round(z_uav_asl, 2),
         "z_fly_med_m": round(z_fly_med, 2),
+        "datum_diff_m": round(datum_diff, 2),
         "flyable_frac": round(float(fly.size) / float(max(1, n_disc_total)), 3),
         "agl_eff_m": round(agl_eff, 2),
         "delta_alt_m": round(agl_eff - alt_raw, 2),
@@ -964,20 +1060,29 @@ def run_b6_stage2e_orient_rc(
         return None
 
     dev = matcher.device if hasattr(matcher, "device") else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    to_t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)  # noqa: E731
+    to_t = lambda a: (a.to(dev, torch.float32) if torch.is_tensor(a) else torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev))  # noqa: E731
     pairs = SWEEP_GRIDS.get(int(local_sweep_k), SWEEP_GRIDS[1])
     Ts_np, M_np = build_sweep_templates(T_img, Vt, pairs, erode_border=True)
     Ts_t = [to_t(x) for x in Ts_np]
     M_t = to_t(M_np)
 
-    # 1. Local +/-0.75-tile alignment around top coarse candidates
+    # 1. Local +/-0.75-tile alignment around top coarse candidates (uses render_window + dsmac_grad when enabled!)
     local_props: List[Tuple[float, int, float, float, float]] = []
     win_m = 1.5 * tile_m
     cw_px = max(tw + 16, int(math.ceil(win_m / gsd_c)) + tw)
     ch_px = max(th + 16, int(math.ceil(win_m / gsd_c)) + th)
+    gpu_render_b6 = bool(dev.type == "cuda" and sd_kernels.enabled("render") and hasattr(maps, "render_gpu"))
     for idx, (la, lo) in enumerate(cands_latlon[: int(local_k)]):
-        sc_img, sc_val = maps.render(float(la), float(lo), gsd_c, cw_px, ch_px)
-        if sc_img is None or not sc_val.any():
+        sc_img = sc_val = None
+        if gpu_render_b6:
+            try:
+                sc_img, sc_val = maps.render_gpu(float(la), float(lo), gsd_c, cw_px, ch_px, dev)
+            except torch.OutOfMemoryError:
+                sc_img = sc_val = None
+                torch.cuda.empty_cache()
+        if sc_img is None:
+            sc_img, sc_val = maps.render(float(la), float(lo), gsd_c, cw_px, ch_px)
+        if sc_img is None or not bool(sc_val.any()):
             continue
         try:
             S_map, vf, bidx = orient_scores_sweep_opt(to_t(sc_img), to_t(sc_val), Ts_t, M_t, return_best_idx=(len(pairs) > 1))
@@ -1010,23 +1115,32 @@ def run_b6_stage2e_orient_rc(
                 float(gp["score"]), -1, float(gp["uav_lat"]), float(gp["uav_lon"]), float(gp.get("yaw_off_deg", 0.0))
             ))
 
-    # Interleave global & local peaks and deduplicate within 0.35 * tile_m
+    # Restrict global DSMAC peaks: evaluate ALL top local coarse proposals FIRST,
+    # then append at most `max_global_peaks=2` global DSMAC peaks strictly AFTER local proposals!
     local_props.sort(key=lambda x: -x[0])
     global_props.sort(key=lambda x: -x[0])
-    merged: List[Tuple[float, int, float, float, float]] = []
-    for i in range(max(len(local_props), len(global_props))):
-        if i < len(global_props):
-            merged.append(global_props[i])
-        if i < len(local_props):
-            merged.append(local_props[i])
-
-    dedup: List[Tuple[float, int, float, float, float]] = []
     min_sep = 0.35 * tile_m
-    for prop in merged:
+    dedup: List[Tuple[float, int, float, float, float]] = []
+    max_global_peaks = 2
+    n_local_cap = max(1, int(max_try) - max_global_peaks) if global_props else int(max_try)
+    for prop in local_props:
         if all(ttiers.geodesic_m(prop[2], prop[3], d[2], d[3]) > min_sep for d in dedup):
             dedup.append(prop)
-            if len(dedup) >= int(max_try):
+            if len(dedup) >= n_local_cap:
                 break
+    n_glob_added = 0
+    for prop in global_props:
+        if len(dedup) >= int(max_try) or n_glob_added >= max_global_peaks:
+            break
+        if all(ttiers.geodesic_m(prop[2], prop[3], d[2], d[3]) > min_sep for d in dedup):
+            dedup.append(prop)
+            n_glob_added += 1
+    # If fewer than max_global_peaks were added, fill remaining slots with extra local proposals
+    for prop in local_props:
+        if len(dedup) >= int(max_try):
+            break
+        if all(ttiers.geodesic_m(prop[2], prop[3], d[2], d[3]) > min_sep for d in dedup):
+            dedup.append(prop)
 
     if not dedup:
         return None
@@ -1068,12 +1182,17 @@ def run_b6_stage2e_orient_rc(
                 use_qfeat_cache=use_qfeat_cache,
             )
             pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= max_pol_px)
+            # Stricter 3D consensus gate on unranked global DSMAC peaks (idx == -1) to eliminate distant false accepts
+            is_global_dsmac = (idx < 0)
+            req_inl = max(min_inl_v, 200) if is_global_dsmac else min_inl_v
+            req_occ = max(float(cfg.verify_min_grid_occ), 0.4375) if is_global_dsmac else float(cfg.verify_min_grid_occ)
+            req_rpx = min(max_rpx_v, float(cfg.verify_max_reproj_px) * s_cam) if is_global_dsmac else max_rpx_v
             ok_i = bool(
                 pv_i is not None and pv_i.used_pnp
-                and pv_i.n_pnp_inliers >= min_inl_v
-                and pv_i.reproj_med_px <= max_rpx_v
+                and pv_i.n_pnp_inliers >= req_inl
+                and pv_i.reproj_med_px <= req_rpx
                 and pol_px_ok
-                and occ_i >= float(cfg.verify_min_grid_occ)
+                and occ_i >= req_occ
                 and abs(pv_i.cam_agl_m - agl_exp_i) <= alt_tol_m
                 and _rot_ok(pv_i)
             )
@@ -1139,18 +1258,18 @@ def run_b6_stage2e_orient_rc(
 # ---------------------------------------------------------------------------
 
 def set_kernel_mode(enabled: bool) -> Dict[str, Any]:
-    """Toggle sd.kernels (origin/speedup-kernels: retrieval + dsmac_peaks) cleanly and return telemetry."""
+    """Toggle all 4 sd.kernels (retrieval, dsmac_peaks, dsmac_grad, render) cleanly and return telemetry."""
     en = bool(enabled)
+    all_keys = ("retrieval", "dsmac_peaks", "dsmac_grad", "render")
     if hasattr(settings, "KERNELS") and isinstance(settings.KERNELS, dict):
-        settings.KERNELS["retrieval"] = en
-        settings.KERNELS["dsmac_peaks"] = en
+        for k_name in all_keys:
+            settings.KERNELS[k_name] = en
     else:
-        settings.KERNELS = {"retrieval": en, "dsmac_peaks": en}
+        settings.KERNELS = {k_name: en for k_name in all_keys}
     loaded = False
     arch = None
     err = None
     try:
-        from sd import kernels as sd_kernels
         arch = sd_kernels.arch_tag()
         if en:
             ops = sd_kernels.load()
@@ -1164,6 +1283,8 @@ def set_kernel_mode(enabled: bool) -> Dict[str, Any]:
         "arch": arch,
         "retrieval_active": bool(en and loaded),
         "dsmac_peaks_active": bool(en and loaded),
+        "dsmac_grad_active": bool(en and loaded),
+        "render_active": bool(en and loaded),
         "error": err,
     }
 
@@ -1179,6 +1300,7 @@ def make_config(cfg_id: str, **overrides) -> Dict[str, Any]:
         "b2_max_disc_px": None,
         "b3_flatfield": False,
         "b4_flyable_dem": False,
+        "b4_deadband_m": 40.0,
         "b6_stage2e": False,
         "b6_local_k": 12,
         "b6_max_try": 4,
@@ -1212,17 +1334,22 @@ def make_config(cfg_id: str, **overrides) -> Dict[str, Any]:
         "C5": dict(b1_erode=True, b2_sweep_k=9, b3_flatfield=True, b4_flyable_dem=True, b6_stage2e=True, opt_rc_qfeat_cache=True),
         "C6": dict(b1_erode=True, b2_sweep_k=9, b3_flatfield=True, b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True,
                    opt_rc_qfeat_cache=True, opt_share_b7_render=True),
-        "C7": dict(b1_erode=True, b2_sweep_k=9, b3_flatfield=True, b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True,
-                   b11_polish_view_carryover=True, opt_rc_qfeat_cache=True, opt_share_b7_render=True),
-        # Speedup-kernel quad comparison (T9 / T9+ / T12 / T12+)
-        "T9":   dict(base_tier="t9", use_kernels=False, opt_rc_qfeat_cache=False),
-        "T9+":  dict(base_tier="t9", use_kernels=True,  opt_rc_qfeat_cache=True),
+        "C7": dict(b1_erode=True, b2_sweep_k=9, b3_flatfield=True, b4_flyable_dem=True, b4_deadband_m=40.0,
+                   b6_stage2e=True, b6_max_try=6, b6_min_inl=170, b6_max_reproj=1.52, b7_patch_polish=False,
+                   b11_polish_view_carryover=True, opt_rc_qfeat_cache=True, opt_share_b7_render=False),
+        # Speedup-kernel comparison triad/quad (T9 / T9+ / T11 / T11+ / T12 / T12+) — B3 ON, B4 40m deadband, B7 OFF
+        "T9":   dict(base_tier="t9",  use_kernels=False, opt_rc_qfeat_cache=False),
+        "T9+":  dict(base_tier="t9",  use_kernels=True,  opt_rc_qfeat_cache=True),
+        "T11":  dict(base_tier="t11", use_kernels=False, opt_rc_qfeat_cache=False),
+        "T11+": dict(base_tier="t11", use_kernels=True,  opt_rc_qfeat_cache=True),
         "T12":  dict(base_tier="t11", use_kernels=False, b1_erode=True, b2_sweep_k=9, b3_flatfield=True,
-                     b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True, b11_polish_view_carryover=True,
+                     b4_flyable_dem=True, b4_deadband_m=40.0, b6_stage2e=True, b6_max_try=6, b6_min_inl=170,
+                     b6_max_reproj=1.52, b7_patch_polish=False, b11_polish_view_carryover=True,
                      opt_rc_qfeat_cache=False, opt_share_b7_render=False),
         "T12+": dict(base_tier="t11", use_kernels=True,  b1_erode=True, b2_sweep_k=9, b3_flatfield=True,
-                     b4_flyable_dem=True, b6_stage2e=True, b7_patch_polish=True, b11_polish_view_carryover=True,
-                     opt_rc_qfeat_cache=True, opt_share_b7_render=True),
+                     b4_flyable_dem=True, b4_deadband_m=40.0, b6_stage2e=True, b6_max_try=6, b6_min_inl=170,
+                     b6_max_reproj=1.52, b7_patch_polish=False, b11_polish_view_carryover=True,
+                     opt_rc_qfeat_cache=True, opt_share_b7_render=False),
     }
     if cfg_id in presets:
         base.update(presets[cfg_id])
@@ -1316,6 +1443,8 @@ def run_coarse_t12(
         "caevl_search_nms_s": round(t_search_nms, 5),
         "caevl_s": round(t_caevl, 4),
         "ff_s": round(t_ff, 4),
+        "dsmac_render_s": round(float(dinfo.get("dsmac_render_s", 0.0)), 5),
+        "dsmac_fft_s": round(float(dinfo.get("dsmac_fft_s", 0.0)), 5),
         "dsmac_peaks_s": round(float(dinfo.get("dsmac_peaks_s", 0.0)), 5),
         "dsmac_s": round(t_dsmac, 4),
         "rerank_s": round(t_rerank, 4),

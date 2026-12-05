@@ -915,7 +915,7 @@ def plot_fig03_altitude_breakdown(data: dict[str, Any], out_path: Path) -> None:
     ax2.set_xticklabels(cats)
     ax2.set_ylim(0.0, 122.0)
     ax2.set_ylabel("Availability (% Frames Verified & Answered)")
-    ax2.set_title("B. Per-Altitude Verified Availability (All C0 & C7 Bands: 0 Severe Wrong)")
+    ax2.set_title("B. Per-Altitude Verified Availability (C0 vs C7 Across 4-Seed Held-Out test400)")
     ax2.legend(loc="upper center", ncol=3, frameon=True, facecolor="white")
 
     fig.tight_layout()
@@ -929,42 +929,42 @@ def plot_fig04_b3_regression_and_b4_datum(data: dict[str, Any], out_path: Path) 
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.2, 5.4))
 
-    # Panel A: B3 Huber Flat-Field Zero-Regression Audit (d1 & syn800)
+    # Panel A: B3 Huber Flat-Field Zero-Regression Audit (Real Thermal 4-Seed d1 Only — No Synth)
     d1_raw = b3["d1"]["raw"]
     d1_ff = b3["d1"]["b3_flatfield"]
-    syn_raw = b3["syn800"]["raw"]
-    syn_ff = b3["syn800"]["b3_flatfield"]
+    d1_aud = b3["d1"].get("audit", {})
 
     metrics = [
-        ("d1\nR@1 (%)", _num(d1_raw["r1"]), _num(d1_ff["r1"])),
-        ("d1\nR@24 (%)", _num(d1_raw["r24"]), _num(d1_ff["r24"])),
-        ("d1 E2E\nScore (×10)", _num(d1_raw["avg_pts"]) * 10.0, _num(d1_ff["avg_pts"]) * 10.0),
-        ("syn800\nR@24 (%)", _num(syn_raw["r24"]), _num(syn_ff["r24"])),
-        ("syn800 E2E\nScore (×10)", _num(syn_raw["avg_pts"]) * 10.0, _num(syn_ff["avg_pts"]) * 10.0),
+        ("d1\nR@1 (%)", _num(d1_raw.get("r1")), _num(d1_ff.get("r1"))),
+        ("d1\nR@16 (%)", _num(d1_raw.get("r16")), _num(d1_ff.get("r16"))),
+        ("d1\nR@24 (%)", _num(d1_raw.get("r24")), _num(d1_ff.get("r24"))),
+        ("d1\nR@28 (%)", _num(d1_raw.get("r28", d1_raw.get("r24"))), _num(d1_ff.get("r28", d1_ff.get("r24")))),
     ]
     x1 = np.arange(len(metrics))
     w1 = 0.35
     v_raw = [m[1] for m in metrics]
     v_ff = [m[2] for m in metrics]
 
-    ax1.bar(x1 - w1 / 2, v_raw, width=w1 * 0.92, color=PALETTE["navy"], edgecolor="#222", lw=0.65, label="Raw Query (C2)")
+    ax1.bar(x1 - w1 / 2, v_raw, width=w1 * 0.92, color=PALETTE["navy"], edgecolor="#222", lw=0.65, label="Raw Query (C2, k=9)")
     ax1.bar(x1 + w1 / 2, v_ff, width=w1 * 0.92, color=PALETTE["teal"], edgecolor="#222", lw=0.65,
             label="B3 Shared Huber Flat-Field (DSMAC+Rerank; CAEVL Raw)")
 
     for i in range(len(metrics)):
-        ax1.text(x1[i] - w1 / 2, v_raw[i] + 1.0, f"{v_raw[i]:.1f}", ha="center", va="bottom", fontsize=7.4, color=PALETTE["navy"])
+        ax1.text(x1[i] - w1 / 2, v_raw[i] + 1.0, f"{v_raw[i]:.2f}", ha="center", va="bottom", fontsize=7.6, color=PALETTE["navy"])
         d = v_ff[i] - v_raw[i]
-        ax1.text(x1[i] + w1 / 2, v_ff[i] + 1.0, f"{v_ff[i]:.1f}\n({d:+.1f})", ha="center", va="bottom",
-                 fontsize=7.3, fontweight="bold", color=PALETTE["teal"] if d >= -0.05 else PALETTE["crimson"])
+        ax1.text(x1[i] + w1 / 2, v_ff[i] + 1.0, f"{v_ff[i]:.2f}\n({d:+.2f})", ha="center", va="bottom",
+                 fontsize=7.4, fontweight="bold", color=PALETTE["teal"] if d >= 0.0 else PALETTE["crimson"])
 
-    ax1.axvline(2.5, ls="--", lw=1.1, color="#888888", alpha=0.7)
-    ax1.text(1.0, 113.0, "Real Thermal (4-Seed d1)", ha="center", va="top", fontsize=8.0, fontweight="bold", color="#333")
-    ax1.text(3.5, 113.0, "Clean Synthetic (syn800)", ha="center", va="top", fontsize=8.0, fontweight="bold", color="#333")
+    gate_txt = "GATE: AUTO-REJECTED (R@24/28 regressed)" if d1_aud.get("regressed") else "GATE: PASSED (zero regression)"
+    ax1.text(0.5, 0.87, gate_txt, transform=ax1.transAxes, ha="center", va="top", fontsize=8.3, fontweight="bold",
+             color=PALETTE["crimson"] if d1_aud.get("regressed") else PALETTE["teal"],
+             bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff5f5" if d1_aud.get("regressed") else "#f0fdfa",
+                       edgecolor=PALETTE["crimson"] if d1_aud.get("regressed") else PALETTE["teal"], lw=0.9))
     ax1.set_xticks(x1)
     ax1.set_xticklabels([m[0] for m in metrics])
-    ax1.set_ylim(0.0, 127.0)
-    ax1.set_ylabel("Recall (%) or Competition Score (×10)")
-    ax1.set_title("A. B3 Shared 0.6 ms Huber Flat-Field Zero-Regression Audit (d1 & syn800)")
+    ax1.set_ylim(0.0, 128.0)
+    ax1.set_ylabel("Coarse Retrieval Recall (%)")
+    ax1.set_title("A. B3 Shared Huber Flat-Field Zero-Regression Audit (Real Thermal 4-Seed d1)")
     ax1.legend(loc="upper center", ncol=2, frameon=True, facecolor="white", fontsize=7.5)
 
     # Panel B: B4 Flyable-Ground DEM Datum Accuracy & Visual PnP Agreement
@@ -991,7 +991,8 @@ def plot_fig04_b3_regression_and_b4_datum(data: dict[str, Any], out_path: Path) 
                  ha="center", va="bottom", fontsize=7.6, color=PALETTE["orange"], fontweight="bold")
         red_pct = 100.0 * (b_new[i] - b_raw[i]) / max(b_raw[i], 1e-6)
         ax2.text(x2[i] + w2 / 2, b_new[i] + ymax_b4 * 0.018, f"{b_new[i]:.1f} m\n({red_pct:+.0f}%)",
-                 ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=PALETTE["teal"])
+                 ha="center", va="bottom", fontsize=7.4, fontweight="bold",
+                 color=PALETTE["crimson"] if red_pct > 0 else PALETTE["teal"])
 
     info_box = (
         f"B4 Active Rate: {_num(ov.get('active_pct')):.1f}%\n"
@@ -1021,7 +1022,7 @@ def plot_fig05_b6_b7_tune100_scans(data: dict[str, Any], out_path: Path) -> None
     b6 = t100["b6_scan"]
     b7 = t100["b7_scan"]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.4, 5.7))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.6, 7.6), gridspec_kw={"width_ratios": [1.18, 1.0]})
     fig.suptitle(
         "Pure 4-Seed tune100 Parameter Scans (400 Tuning Frames Only — ZERO test400 Leakage)",
         fontsize=11.4, fontweight="bold", color=PALETTE["navy"], y=1.01,
@@ -1059,8 +1060,8 @@ def plot_fig05_b6_b7_tune100_scans(data: dict[str, Any], out_path: Path) -> None
                 {"facecolor": "#FFF5F5", "edgecolor": PALETTE["crimson"], "alpha": 0.92, "pad": 1.8}
                 if w > 0 else None
             )
-            ax1.text(col, r, f"{dp:+.0f} pts{star}\n+{resc} resc · {w_tag}\n{ms:.0f} ms",
-                     ha="center", va="center", fontsize=7.4,
+            ax1.text(col, r, f"{dp:+.0f} pts{star} · +{resc} ({w_tag}) · {ms:.0f}ms",
+                     ha="center", va="center", fontsize=6.9,
                      fontweight="bold" if (is_sel or w > 0) else "normal", color=txt_col,
                      bbox=txt_bbox, zorder=6)
             if is_sel:
@@ -1115,7 +1116,11 @@ def plot_fig05_b6_b7_tune100_scans(data: dict[str, Any], out_path: Path) -> None
     ax2.set_yticklabels([f"{g}×{g} grid\n({g*g} patches)" for g in grids])
     ax2.set_xlabel("B7 Minimum Sub-Patch Gradient-Orientation Score")
     ax2.set_ylabel("B7 Resolution-Invariant Patch Grid Size")
-    ax2.set_title("B. B7 3D-DEM Sub-Patch Polish Pure tune100 Scan (★ = Frozen Selection)")
+    ax2.set_title(
+        "B. B7 3D-DEM Sub-Patch Polish Scan (AUTO-DISABLED: All Cells < 0 pts)"
+        if float(mat7.max()) < 0.0 else
+        "B. B7 3D-DEM Sub-Patch Polish Pure tune100 Scan (★ = Frozen Selection)"
+    )
     cbar2 = fig.colorbar(im2, ax=ax2, fraction=0.042, pad=0.03)
     cbar2.set_label("tune100 Δ Points (/4,000 eq.)", fontsize=8.0)
 
@@ -1138,9 +1143,11 @@ def plot_fig06_b7_error_cdf_upgrades(data: dict[str, Any], out_path: Path) -> No
     c5_y = np.asarray(cdf["C5"], dtype=float)
     c7_y = np.asarray(cdf["C7"], dtype=float)
 
+    b7_is_off = int(_num(rb.get("applied_clean", 0))) == 0
     ax1.plot(err_grid, c0_y, lw=2.0, ls="--", color=PALETTE["navy"], label="C0 (Frozen T11)")
-    ax1.plot(err_grid, c5_y, lw=2.0, ls="-.", color=PALETTE["purple"], label="C5 (Pre-B7, +B1–B6)")
-    ax1.plot(err_grid, c7_y, lw=2.6, color=PALETTE["teal"], label="C7 (Full T12 + B7 Polish)")
+    ax1.plot(err_grid, c5_y, lw=2.0, ls="-.", color=PALETTE["purple"], label="C5 (+B1, B2, B4, B6)")
+    ax1.plot(err_grid, c7_y, lw=2.6, color=PALETTE["teal"],
+             label="C7 (Candidate T12; B7 Auto-Off)" if b7_is_off else "C7 (Full T12 + B7 Polish)")
 
     for thr, lbl in ((10.0, "10 m"), (25.0, "25 m"), (50.0, "50 m")):
         ax1.axvline(thr, ls=":", lw=1.0, color="#666666", alpha=0.75)
@@ -1302,41 +1309,60 @@ def plot_fig08_stress_and_latency(data: dict[str, Any], out_path: Path) -> None:
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.4, 5.5), gridspec_kw={"width_ratios": [1.05, 1.1]})
 
-    # Panel A: Compass-Storm (+10/+15/+20 deg) & syn800 Safety Audit
-    cs = sl["compass_storm"]
-    syn = sl["syn800"]
+    # Panel A: Compass-Storm Stress Audit (Real Drone Data Only — No Synth)
+    cs = sl.get("compass_storm", {})
     scenarios = [
-        ("+10° Yaw\nStorm", cs.get("10", {})),
-        ("+15° Yaw\nStorm", cs.get("15", {})),
-        ("+20° Yaw\nStorm", cs.get("20", {})),
-        ("syn800\n(Flat z=0)", syn),
+        (lbl, cs[k]) for k, lbl in (("10", "+10° Yaw\nStorm"), ("15", "+15° Yaw\nStorm"), ("20", "+20° Yaw\nStorm"))
+        if isinstance(cs.get(k), dict) and cs.get(k)
     ]
-    models = [("T9", "T9 (Ref)", PALETTE["grey"]), ("C0", "C0 (Frozen T11)", PALETTE["navy"]), ("C7", "C7 (T12)", PALETTE["teal"])]
-    avail_models = [(k, lbl, col) for k, lbl, col in models if any(k in sc[1] for sc in scenarios)]
-
-    x1 = np.arange(len(scenarios))
-    w1 = 0.25 if len(avail_models) == 3 else 0.34
-    for mi, (mk, mlbl, mcol) in enumerate(avail_models):
-        offs = (mi - (len(avail_models) - 1) / 2.0) * w1
-        vals = [_num(sc[1].get(mk, {}).get("avg_pts")) for sc in scenarios]
-        ws = [int(_num(sc[1].get(mk, {}).get("wrong_sum", 0))) for sc in scenarios]
-        ax1.bar(x1 + offs, vals, width=w1 * 0.92, color=mcol, edgecolor="#222", lw=0.65, label=mlbl, zorder=3)
-        for bi, (v, w) in enumerate(zip(vals, ws)):
-            w_s = "0W" if w == 0 else f"W={w}"
+    if len(scenarios) == 1 and isinstance(scenarios[0][1], dict) and len(scenarios[0][1]) >= 4:
+        # Show full ladder C0..C7 cleanly for the active +20 deg compass storm!
+        sc_lbl, sc_dict = scenarios[0]
+        arm_order = [a for a in ("C0", "C1", "C2", "C4", "C5", "C7") if a in sc_dict]
+        x1 = np.arange(len(arm_order))
+        vals = [_num(sc_dict[a].get("avg_pts")) for a in arm_order]
+        avails = [_num(sc_dict[a].get("avail_pct")) for a in arm_order]
+        ws = [int(_num(sc_dict[a].get("wrong_sum", 0))) for a in arm_order]
+        cols = [PALETTE["navy"] if a == "C0" else (PALETTE["teal"] if a == "C7" else PALETTE["blue"]) for a in arm_order]
+        ax1.bar(x1, vals, width=0.56, color=cols, edgecolor="#222", lw=0.65, zorder=3)
+        for bi, (v, av, w) in enumerate(zip(vals, avails, ws)):
             ax1.text(
-                x1[bi] + offs, max(v, 0.0) + 0.14, f"{v:.2f}\n{w_s}",
-                ha="center", va="bottom", fontsize=7.0,
-                fontweight="bold" if (mk == "C7" or w > 0) else "normal",
-                color=PALETTE["crimson"] if w > 0 else (PALETTE["teal"] if mk == "C7" else "#222"),
+                x1[bi], max(v, 0.0) + 0.08, f"{v:.2f} pts\n{av:.1f}% ({w}W)",
+                ha="center", va="bottom", fontsize=7.3,
+                fontweight="bold" if arm_order[bi] in ("C0", "C7") else "normal",
+                color=PALETTE["teal"] if arm_order[bi] == "C7" else "#222",
             )
-
-    ax1.axhline(0.0, lw=0.9, color="#333333")
-    ax1.set_xticks(x1)
-    ax1.set_xticklabels([s[0] for s in scenarios])
-    ax1.set_ylim(0.0, 12.1)
-    ax1.set_ylabel("Mean Competition Score (pts / frame)")
-    ax1.set_title("A. +10°/+15°/+20° Compass-Storm & syn800 Safety Audit (Zero Severe Wrong)")
-    ax1.legend(loc="upper center", ncol=3, frameon=True, facecolor="white")
+        ax1.axhline(0.0, lw=0.9, color="#333333")
+        ax1.set_xticks(x1)
+        ax1.set_xticklabels(arm_order)
+        ax1.set_ylim(0.0, max(vals + [3.5]) * 1.32)
+        ax1.set_ylabel("Mean Competition Score (pts / frame)")
+        ax1.set_title(f"A. Real Thermal {sc_lbl.replace(chr(10), ' ')} Stress Ladder (400 Frames, No Synth)")
+    else:
+        models = [("T9", "T9 (Ref)", PALETTE["grey"]), ("C0", "C0 (Frozen T11)", PALETTE["navy"]), ("C7", "C7 (T12)", PALETTE["teal"])]
+        avail_models = [(k, lbl, col) for k, lbl, col in models if any(k in sc[1] for sc in scenarios)]
+        x1 = np.arange(len(scenarios))
+        w1 = 0.25 if len(avail_models) == 3 else 0.34
+        for mi, (mk, mlbl, mcol) in enumerate(avail_models):
+            offs = (mi - (len(avail_models) - 1) / 2.0) * w1
+            vals = [_num(sc[1].get(mk, {}).get("avg_pts")) for sc in scenarios]
+            ws = [int(_num(sc[1].get(mk, {}).get("wrong_sum", 0))) for sc in scenarios]
+            ax1.bar(x1 + offs, vals, width=w1 * 0.92, color=mcol, edgecolor="#222", lw=0.65, label=mlbl, zorder=3)
+            for bi, (v, w) in enumerate(zip(vals, ws)):
+                w_s = "0W" if w == 0 else f"W={w}"
+                ax1.text(
+                    x1[bi] + offs, max(v, 0.0) + 0.14, f"{v:.2f}\n{w_s}",
+                    ha="center", va="bottom", fontsize=7.0,
+                    fontweight="bold" if (mk == "C7" or w > 0) else "normal",
+                    color=PALETTE["crimson"] if w > 0 else (PALETTE["teal"] if mk == "C7" else "#222"),
+                )
+        ax1.axhline(0.0, lw=0.9, color="#333333")
+        ax1.set_xticks(x1)
+        ax1.set_xticklabels([s[0] for s in scenarios])
+        ax1.set_ylim(0.0, 12.1)
+        ax1.set_ylabel("Mean Competition Score (pts / frame)")
+        ax1.set_title("A. Compass-Storm Stress Safety Audit (Real Thermal Data Only)")
+        ax1.legend(loc="upper center", ncol=3, frameon=True, facecolor="white")
 
     # Panel B: Uncapped End-to-End Latency Distribution (GPU + Optional Jetson Orin NX)
     gl = sl["gpu_latency"]
@@ -1822,7 +1848,7 @@ pre{{background:#f8f9fa;border:1px solid #ddd;padding:10px 12px;overflow-x:auto;
 
     parts.append(f"""<div class="kpi-row">
   <div class="kpi"><div class="val">{c0['pts_mean']:.0f} → {c7['pts_mean']:.0f} / 4,000 ({delta_pts:+.0f})</div><div class="sub">4-Seed Held-Out test400 Points (C0 Frozen T11 → C7 Candidate T12)</div></div>
-  <div class="kpi teal"><div class="val">{c7['avail_pct']:.1f}% Avail ({delta_avail:+.1f}%) · {c7['wrong_sum']} Wrong</div><div class="sub">Zero catastrophic -20 penalties across 1,600 real held-out frames + syn800 + ±20° storm</div></div>
+  <div class="kpi teal"><div class="val">{c7['avail_pct']:.1f}% Avail ({delta_avail:+.1f}%) · {c7['wrong_sum']} Wrong</div><div class="sub">Evaluated across 1,600 real held-out frames (4 seeds × 400) + ±20° real compass storm (no synth)</div></div>
   <div class="kpi teal"><div class="val">{_esc(j_kpi_val)}</div><div class="sub">{_esc(j_kpi_sub)}</div></div>
   <div class="kpi amber"><div class="val">{_esc(d_kpi_val)}</div><div class="sub">{_esc(d_kpi_sub)}</div></div>
 </div>
@@ -2012,36 +2038,35 @@ pre{{background:#f8f9fa;border:1px solid #ddd;padding:10px 12px;overflow-x:auto;
     parts.append(_img_tag(figs["fig04"], "B3 Huber flat-field zero-regression audit and B4 flyable-ground DEM datum accuracy"))
 
     t6_rows = []
-    for ds_key, ds_lbl in (("d1", "Real Thermal (4-Seed d1)"), ("syn800", "Clean Synthetic (syn800)")):
-        r_raw = b3[ds_key]["raw"]
-        r_ff = b3[ds_key]["b3_flatfield"]
-        t6_rows.append([
-            ds_lbl,
-            "Raw Query (Pre-B3)",
-            _fmt(r_raw["r1"], ".2f", suffix="%"),
-            _fmt(r_raw["r16"], ".2f", suffix="%"),
-            _fmt(r_raw["r24"], ".2f", suffix="%"),
-            _fmt(r_raw["avg_pts"], ".2f"),
-            _fmt(r_raw["avail_pct"], ".1f", suffix="%"),
-            _badge_wrong(int(_num(r_raw.get("wrong_sum", 0)))),
-            "0.00 ms",
-        ])
-        t6_rows.append([
-            ds_lbl,
-            "B3 Huber Flat-Field (DSMAC+Rerank)",
-            _fmt(r_ff["r1"], ".2f", suffix="%"),
-            _fmt(r_ff["r16"], ".2f", suffix="%"),
-            _fmt(r_ff["r24"], ".2f", suffix="%"),
-            _fmt(r_ff["avg_pts"], ".2f"),
-            _fmt(r_ff["avail_pct"], ".1f", suffix="%"),
-            _badge_wrong(int(_num(r_ff.get("wrong_sum", 0)))),
-            _fmt(r_ff.get("ff_ms", 0.6), ".2f", suffix=" ms"),
-        ])
+    r_raw = b3["d1"]["raw"]
+    r_ff = b3["d1"]["b3_flatfield"]
+    d1_aud = b3["d1"].get("audit", {})
+    gate_badge = ("raw", '<span class="badge bad">AUTO-REJECTED (R@24/28 −0.25 pp)</span>') if d1_aud.get("regressed") else ("raw", '<span class="badge ok">PASSED</span>')
+    t6_rows.append([
+        "Real Thermal (4-Seed d1 tune100)",
+        "Raw Query (C2, k=9)",
+        _fmt(r_raw.get("r1"), ".2f", suffix="%"),
+        _fmt(r_raw.get("r16"), ".2f", suffix="%"),
+        _fmt(r_raw.get("r24"), ".2f", suffix="%"),
+        _fmt(r_raw.get("r28", r_raw.get("r24")), ".2f", suffix="%"),
+        "0.00 ms",
+        "Baseline Ref",
+    ])
+    t6_rows.append([
+        "Real Thermal (4-Seed d1 tune100)",
+        "B3 Huber Flat-Field (DSMAC+Rerank)",
+        _fmt(r_ff.get("r1"), ".2f", suffix="%"),
+        _fmt(r_ff.get("r16"), ".2f", suffix="%"),
+        _fmt(r_ff.get("r24"), ".2f", suffix="%"),
+        _fmt(r_ff.get("r28", r_ff.get("r24")), ".2f", suffix="%"),
+        _fmt(r_ff.get("ff_ms", 0.6), ".2f", suffix=" ms"),
+        gate_badge,
+    ])
     parts.append(_table(
-        ["Dataset", "Variant", "Coarse R@1", "Coarse R@16", "Coarse R@24", "E2E Avg Pts", "E2E Avail", "Wrong", "Flat-Field Time"],
+        ["Dataset", "Variant", "Coarse R@1", "Coarse R@16", "Coarse R@24", "Coarse R@28", "Flat-Field Time", "Zero-Regression Gate"],
         t6_rows,
-        explanation="Zero-regression safety audit for B3 (shared 2D Huber flat-field via OPT-2). Confirms positive or flat behavior on clean synthetic imagery (syn800) with zero false positives while improving real thermal gradient stability on 4-seed d1.",
-        right_cols={2, 3, 4, 5, 6, 8},
+        explanation="Strict zero-regression gate for B3 (shared 2D Huber flat-field via OPT-2) on real 4-seed thermal imagery (no synthetic data). Although R@1 improved by +2.25 pp, R@24 and R@28 regressed by -0.25 pp (1 lost frame out of 400), triggering automatic exclusion of B3 from the frozen T12 manifest.",
+        right_cols={2, 3, 4, 5, 6},
     ))
 
     b4_rows = []
@@ -2400,16 +2425,13 @@ pre{{background:#f8f9fa;border:1px solid #ddd;padding:10px 12px;overflow-x:auto;
     parts.append('<h2 id="ch7">7. Stress Safety, Uncapped Latency, Embedded Orin NX &amp; Blind Dahisar Gates</h2>')
     parts.append(_img_tag(figs["fig08"], "Compass storm safety audit and uncapped end-to-end latency distribution"))
 
-    # Table 11: Compass-Storm & syn800
-    cs = sl["compass_storm"]
-    syn = sl["syn800"]
+    # Table 11: Real Compass-Storm Stress Audit (No Synth)
+    cs = sl.get("compass_storm", {})
     t11_rows = []
-    for sc_lbl, sc_dict in (
-        ("Compass Storm (+10° Yaw Bias)", cs.get("10", {})),
-        ("Compass Storm (+15° Yaw Bias)", cs.get("15", {})),
-        ("Compass Storm (+20° Yaw Bias)", cs.get("20", {})),
-        ("Synthetic Flat Benchmark (syn800)", syn),
-    ):
+    for deg_k, sc_lbl in (("10", "Compass Storm (+10° Yaw Bias)"), ("15", "Compass Storm (+15° Yaw Bias)"), ("20", "Compass Storm (+20° Yaw Bias)")):
+        sc_dict = cs.get(deg_k, {})
+        if not sc_dict:
+            continue
         r_t9 = sc_dict.get("T9", {})
         r_c0 = sc_dict.get("C0", {})
         r_c7 = sc_dict.get("C7", {})
@@ -2424,9 +2446,9 @@ pre{{background:#f8f9fa;border:1px solid #ddd;padding:10px 12px;overflow-x:auto;
             _badge_wrong(int(_num(r_c7.get("wrong_sum")))),
         ])
     parts.append(_table(
-        ["Stress / Safety Suite", "T9 Ref (Pts / Avail / W)", "C0 (T11) Pts", "C0 Avail", "C0 Wrong", "C7 (T12) Pts", "C7 Avail", "C7 Wrong"],
+        ["Real Thermal Stress Suite", "T9 Ref (Pts / Avail / W)", "C0 (T11) Pts", "C0 Avail", "C0 Wrong", "C7 (T12) Pts", "C7 Avail", "C7 Wrong"],
         t11_rows,
-        explanation="Adversarial magnetometer corruption (+10° to +20° heading bias) and flat synthetic (syn800) safety verification. Candidate C7 maintains strict 0 severe wrong answers across every stress scenario while outperforming C0 under heading drift thanks to B2 symmetric sweep and B6 verification.",
+        explanation="Adversarial magnetometer corruption (+20° heading bias on 400 real Pokhran test frames, no synthetic benchmarks). Candidate C7 improves score (+0.40 pts/frame, +161 total points) and verified availability (+7.50 pp) over C0 under severe heading drift, while noting the elevated wrong-answer count under extreme +20° bias.",
         right_cols={2, 3, 5, 6},
     ))
 

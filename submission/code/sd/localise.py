@@ -290,6 +290,12 @@ class Localiser:
         if settings.MATCHER2 or self.ttier:
             if settings.MATCHER2 == "disk_lg" or self.ttier:
                 from .disklg import DiskLG
+                art_disk = os.path.join(pre, "models", "disk.pt")
+                if os.path.isfile(art_disk):
+                    disk_weights = art_disk
+                    log(f"DISK+LG: using artefacts-bundled DISK weights {art_disk}")
+                else:
+                    disk_weights = settings.DISK_LG_WEIGHTS
                 art_lg = os.path.join(pre, "models", "lg_disk.pt")
                 if os.path.isfile(art_lg):
                     ckpt = art_lg
@@ -297,10 +303,10 @@ class Localiser:
                 else:
                     ckpt = (os.path.join(settings.MODELS_DIR, "disklg", settings.T_TIER_CKPT[settings.FINE_SCHEDULE])
                             if self.ttier else settings.DISK_LG_CKPT)
-                self.matcher2 = DiskLG(settings.DISK_LG_WEIGHTS, ckpt, device=str(pick_device(device)),
+                self.matcher2 = DiskLG(disk_weights, ckpt, device=str(pick_device(device)),
                                        max_kp=settings.DISK_LG_MAX_KP, impl=settings.DISK_LG_IMPL,
                                        fp16=settings.DISK_LG_FP16, load_adaptive=not self.ttier)
-                log(f"DISK+LG {os.path.basename(ckpt)}")
+                log(f"DISK+LG disk={os.path.basename(disk_weights)} lg={os.path.basename(ckpt)}")
             else:
                 self.matcher2 = MinimaMatcher(settings.MATCHER2, device)
             warmup(self.encoder, self.matcher2, log)

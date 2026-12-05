@@ -399,16 +399,16 @@ def test_b3_opt2_prepare_modes_fast_parity():
 # ---------------------------------------------------------------------------
 
 def test_b4_gen3_flyable_dem_agl():
-    """Verify B4 ignores a flanking 400 m ridge, preserves ASL invariant, and falls back safely on edge cases."""
+    """Verify B4 ignores a flanking 400 m ridge, applies a 40 m deadband, falls back when takeoff_dem is missing, and guards edge cases."""
     lat_sc, lon_sc = 27.10, 71.45
     dem = _ValleyRidgeDem(lat_sc, lon_sc)
 
-    # Drone took off at 150 m ASL, baro alt = 300 m -> z_uav_asl = 450 m ASL.
-    # Valley floor is ~200 m ASL (true AGL = 250 m), flanking east ridge is 600 m ASL (unflyable: 150 m above drone!).
+    # Mode 2 (active): takeoff=150 m ASL, valley floor ~200 m ASL -> |datum_diff| ~ 50 m > 40 m deadband!
+    # Flanking east ridge is 600 m ASL (unflyable: 150 m above drone at 450 m ASL).
     meta = {"alt": "300.0", "alt_takeoff_pt_dem": "150.0", "lat_sc": str(lat_sc), "lon_sc": str(lon_sc)}
     meta_eff, to_eff, info = t12.apply_b4_flyable_dem_agl(meta, dem, lat_sc, lon_sc)
 
-    assert info["b4_active"] is True, f"Expected B4 active, got {info}"
+    assert info["b4_active"] is True and info["reason"] == "datum_jump_corrected", f"Expected B4 active, got {info}"
     assert to_eff is not None
     # Ridge is 600 m (> 450 - 20 = 430 m), so z_fly_med must be strictly on the ~200 m valley floor!
     assert abs(to_eff - 200.0) < 6.0, f"Flanking 400 m ridge leaked into z_fly_med={to_eff}"
@@ -420,20 +420,27 @@ def test_b4_gen3_flyable_dem_agl():
     assert asl_err < 1e-3, f"ASL invariant broken: alt_eff({alt_eff}) + to_eff({to_eff}) != {z_uav_asl}"
     assert meta["alt"] == "300.0", "Original meta dict must not be mutated"
 
-    # GEN-3 fallback 1: missing or non-numeric takeoff_dem
+    # Mode 2 (within deadband): flat/rolling site like Pokhran where |z_fly_med - takeoff_dem| = 12 m <= 40 m -> NO-OP!
+    meta_flat = {"alt": "300.0", "alt_takeoff_pt_dem": "188.0", "lat_sc": str(lat_sc), "lon_sc": str(lon_sc)}
+    m_db, t_db, i_db = t12.apply_b4_flyable_dem_agl(meta_flat, dem, lat_sc, lon_sc, deadband_m=40.0)
+    assert i_db["b4_active"] is False and i_db["reason"] == "within_deadband", f"Expected within_deadband no-op, got {i_db}"
+    assert t_db is None and m_db["alt"] == "300.0" and m_db["alt_takeoff_pt_dem"] == "188.0"
+
+    # Mode 1 (fallback): missing or non-numeric alt_takeoff_pt_dem -> disc median fallback, alt_raw preserved
     for bad_to in ("", None, "nan", "abc"):
         m_bad = dict(meta, alt_takeoff_pt_dem=bad_to)
         m_o, t_o, i_o = t12.apply_b4_flyable_dem_agl(m_bad, dem, lat_sc, lon_sc)
-        assert i_o["b4_active"] is False and t_o is None and m_o["alt"] == "300.0"
+        assert i_o["b4_active"] is True and i_o["reason"] == "missing_takeoff_fallback", f"Expected fallback for {bad_to!r}, got {i_o}"
+        assert t_o is not None and math.isfinite(t_o) and m_o["alt"] == "300.0"
 
     # GEN-3 fallback 2: FlatDem or None DEM
     for bad_dem in (None, FlatDem()):
         m_o, t_o, i_o = t12.apply_b4_flyable_dem_agl(meta, bad_dem, lat_sc, lon_sc)
-        assert i_o["b4_active"] is False and t_o is None
+        assert i_o["b4_active"] is False and t_o is None and i_o["reason"] == "missing_dem"
 
     # GEN-3 fallback 3: out-of-bounds (lat_sc, lon_sc) outside DEM bounds
     m_o, t_o, i_o = t12.apply_b4_flyable_dem_agl(meta, dem, lat_sc + 2.0, lon_sc + 2.0)
-    assert i_o["b4_active"] is False and t_o is None and i_o["reason"] == "missing_dem_or_takeoff"
+    assert i_o["b4_active"] is False and t_o is None and i_o["reason"] == "missing_dem"
 
     # GEN-3 fallback 4: sanity clamp [0.25, 4.0] rejection (both too low and too high)
     # Low ratio: takeoff=100, alt=1000 -> z_uav_asl=1100, ground=1050 -> agl_eff=50 -> ratio=0.05 < 0.25
@@ -452,8 +459,9 @@ def test_b4_gen3_flyable_dem_agl():
     assert i_w["b4_active"] is False and t_w is None and i_w["reason"] == "insufficient_flyable_ground"
 
     print(
-        f"[PASS] B4+GEN-3 flyable-ground DEM AGL: z_fly_med={to_eff:.2f} m (ridge 600 m ignored), "
-        f"agl_eff={alt_eff:.2f} m, asl_err={asl_err:.2e} m, all 5 safety fallbacks verified"
+        f"[PASS] B4+GEN-3 flyable-ground DEM AGL (40 m deadband + missing-takeoff fallback): "
+        f"z_fly_med={to_eff:.2f} m (ridge 600 m ignored), agl_eff={alt_eff:.2f} m, "
+        f"asl_err={asl_err:.2e} m, deadband no-op & all fallbacks verified"
     )
 
 
@@ -625,30 +633,43 @@ def test_zero_personal_names_in_t12():
 # ---------------------------------------------------------------------------
 
 def test_kernel_mode_and_quad_presets():
-    """Verify set_kernel_mode toggles settings.KERNELS cleanly and T9/T9+/T12/T12+ presets match spec."""
+    """Verify set_kernel_mode toggles all 4 settings.KERNELS cleanly and T9/T9+/T11/T11+/T12/T12+ presets match spec."""
     orig_kernels = dict(getattr(sd_settings, "KERNELS", {})) if isinstance(getattr(sd_settings, "KERNELS", None), dict) else None
+    all_k = ("retrieval", "dsmac_peaks", "dsmac_grad", "render")
     try:
         st_off = t12.set_kernel_mode(False)
-        required_keys = {"requested", "loaded", "arch", "retrieval_active", "dsmac_peaks_active", "error"}
+        required_keys = {"requested", "loaded", "arch", "retrieval_active", "dsmac_peaks_active", "dsmac_grad_active", "render_active", "error"}
         assert required_keys.issubset(st_off.keys()), f"Missing telemetry keys: {required_keys - set(st_off.keys())}"
         assert st_off["requested"] is False
-        assert st_off["retrieval_active"] is False and st_off["dsmac_peaks_active"] is False
-        assert sd_settings.KERNELS["retrieval"] is False and sd_settings.KERNELS["dsmac_peaks"] is False
+        for kn in all_k:
+            assert st_off[f"{kn}_active"] is False and sd_settings.KERNELS[kn] is False
 
         st_on = t12.set_kernel_mode(True)
         assert required_keys.issubset(st_on.keys())
         assert st_on["requested"] is True
-        assert sd_settings.KERNELS["retrieval"] is True and sd_settings.KERNELS["dsmac_peaks"] is True
-        assert st_on["retrieval_active"] == bool(st_on["loaded"])
-        assert st_on["dsmac_peaks_active"] == bool(st_on["loaded"])
+        for kn in all_k:
+            assert sd_settings.KERNELS[kn] is True
+            assert st_on[f"{kn}_active"] == bool(st_on["loaded"])
 
         # Toggle back off to verify clean round-trip
         st_off2 = t12.set_kernel_mode(False)
         assert st_off2["requested"] is False
-        assert sd_settings.KERNELS["retrieval"] is False and sd_settings.KERNELS["dsmac_peaks"] is False
+        for kn in all_k:
+            assert sd_settings.KERNELS[kn] is False
     finally:
         if orig_kernels is not None:
             sd_settings.KERNELS = orig_kernels
+
+    # Verify [0, 360) wrapped pitch/roll (as in Dahisar metadata) equals [-180, +180) in body_to_ned & north_up
+    R_wrap = sd_query.body_to_ned(84.8, 352.44, 354.10)
+    R_sgn = sd_query.body_to_ned(84.8, -7.56, -5.90)
+    assert float(np.max(np.abs(R_wrap - R_sgn))) < 1e-12, "360-deg wrapped pitch/roll mismatch in body_to_ned!"
+    K_d = np.array([[200.275, 0.0, 158.88], [0.0, 200.204, 131.69], [0.0, 0.0, 1.0]], dtype=np.float64)
+    img_d = np.linspace(0.0, 1.0, 256 * 320, dtype=np.float32).reshape(256, 320)
+    val_d = np.ones((256, 320), dtype=bool)
+    nu_w, mw, _ = sd_query.north_up(img_d, val_d, K_d, R_wrap @ sd_query.R_BODY_FROM_CAM, 150.0)
+    nu_s, ms, _ = sd_query.north_up(img_d, val_d, K_d, R_sgn @ sd_query.R_BODY_FROM_CAM, 150.0)
+    assert np.array_equal(mw, ms) and float(np.max(np.abs(nu_w - nu_s))) < 1e-6, "Wrapped pitch/roll mismatch in north_up!"
 
     expected = {
         "T9": {
@@ -663,17 +684,31 @@ def test_kernel_mode_and_quad_presets():
             "b6_stage2e": False, "b7_patch_polish": False, "b11_polish_view_carryover": False,
             "opt_rc_qfeat_cache": True, "opt_share_b7_render": False,
         },
+        "T11": {
+            "base_tier": "t11", "use_kernels": False,
+            "b1_erode": False, "b2_sweep_k": 1, "b3_flatfield": False, "b4_flyable_dem": False,
+            "b6_stage2e": False, "b7_patch_polish": False, "b11_polish_view_carryover": False,
+            "opt_rc_qfeat_cache": False, "opt_share_b7_render": False,
+        },
+        "T11+": {
+            "base_tier": "t11", "use_kernels": True,
+            "b1_erode": False, "b2_sweep_k": 1, "b3_flatfield": False, "b4_flyable_dem": False,
+            "b6_stage2e": False, "b7_patch_polish": False, "b11_polish_view_carryover": False,
+            "opt_rc_qfeat_cache": True, "opt_share_b7_render": False,
+        },
         "T12": {
             "base_tier": "t11", "use_kernels": False,
             "b1_erode": True, "b2_sweep_k": 9, "b3_flatfield": True, "b4_flyable_dem": True,
-            "b6_stage2e": True, "b7_patch_polish": True, "b11_polish_view_carryover": True,
+            "b4_deadband_m": 40.0,
+            "b6_stage2e": True, "b7_patch_polish": False, "b11_polish_view_carryover": True,
             "opt_rc_qfeat_cache": False, "opt_share_b7_render": False,
         },
         "T12+": {
             "base_tier": "t11", "use_kernels": True,
             "b1_erode": True, "b2_sweep_k": 9, "b3_flatfield": True, "b4_flyable_dem": True,
-            "b6_stage2e": True, "b7_patch_polish": True, "b11_polish_view_carryover": True,
-            "opt_rc_qfeat_cache": True, "opt_share_b7_render": True,
+            "b4_deadband_m": 40.0,
+            "b6_stage2e": True, "b7_patch_polish": False, "b11_polish_view_carryover": True,
+            "opt_rc_qfeat_cache": True, "opt_share_b7_render": False,
         },
     }
     for name, exp_flags in expected.items():

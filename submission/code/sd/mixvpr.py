@@ -88,8 +88,10 @@ class MixVPREncoder(nn.Module):
         r = torchvision.models.resnet50(weights="IMAGENET1K_V1" if pretrained else None)
         self.stem = nn.Sequential(r.conv1, r.bn1, r.relu, r.maxpool)
         self.layer1, self.layer2, self.layer3 = r.layer1, r.layer2, r.layer3
-        for m in [self.stem, self.layer1, self.layer2][:frozen + 1]:  # MixVPR: layers_to_freeze=2
+        self.frozen = int(frozen)
+        for m in (self.stem, self.layer1, self.layer2)[:max(0, self.frozen + 1)]:  # MixVPR: layers_to_freeze=2
             m.requires_grad_(False)
+            m.eval()
         self.agg = MixVPR(in_channels=1024, in_h=size // 16, in_w=size // 16, out_channels=out_channels,
                           mix_depth=4, mlp_ratio=1, out_rows=out_rows)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
@@ -97,6 +99,13 @@ class MixVPREncoder(nn.Module):
         self.size, self.latent = size, out_channels * out_rows
         self._cfg = {"arch": "mixvpr", "size": size, "out_channels": out_channels, "out_rows": out_rows,
                      "frozen": frozen}
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if mode and self.frozen >= 0:
+            for m in (self.stem, self.layer1, self.layer2)[:self.frozen + 1]:
+                m.eval()
+        return self
 
     def config(self):
         return dict(self._cfg)
