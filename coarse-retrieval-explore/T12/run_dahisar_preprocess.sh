@@ -339,8 +339,8 @@ if [[ -n "$STORE_ZEROSHOT" ]]; then
   fi
 
   log "  embedding Stage 3 tiles with baseline $BASE_CAEVL (sha256=$(sha256_of "$BASE_CAEVL"))"
-  "$PYTHON_BIN" - "$CODE_DIR" "$RAW_MAP_DIR" "$STORE_FT_ABS" "$STORE_ZS_ABS" "$BASE_CAEVL" "$BASE_QM_SRC" \
-    "$EXPECTED_MAP_FILES" "$EXPECTED_DEM_FILE" <<'PY'
+  ZS_DRIVER="$STORE_ZS_ABS/_zs_embed_driver.py"
+  cat > "$ZS_DRIVER" <<'PY'
 import json
 import os
 import sys
@@ -349,146 +349,155 @@ import cv2
 import numpy as np
 import torch
 
-cv2.setNumThreads(1)
-torch.set_num_threads(1)
 
-code_dir, raw_dir, store_ft, store_zs, base_caevl, base_qm_src, exp_maps_csv, exp_dem = sys.argv[1:9]
-exp_maps = [m.strip() for m in exp_maps_csv.split(",") if m.strip()]
+def main():
+    cv2.setNumThreads(1)
+    torch.set_num_threads(1)
 
-if code_dir not in sys.path:
-    sys.path.insert(0, code_dir)
+    code_dir, raw_dir, store_ft, store_zs, base_caevl, base_qm_src, exp_maps_csv, exp_dem = sys.argv[1:9]
+    exp_maps = [m.strip() for m in exp_maps_csv.split(",") if m.strip()]
 
-from sd import build, centring, settings
-from sd.map_proc import embed as mp_embed
-from sd.map_proc import verify as mp_verify
-from sd.models import seed_all
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
 
-build._ensure_spawn_pythonpath()
-seed_all(settings.SEED)
+    from sd import build, centring, settings
+    from sd.map_proc import embed as mp_embed
+    from sd.map_proc import verify as mp_verify
+    from sd.models import seed_all
 
-with open(os.path.join(store_ft, "index.json"), "r", encoding="utf-8") as f:
-    ft_index = json.load(f)
+    build._ensure_spawn_pythonpath()
+    seed_all(settings.SEED)
 
-# Prefer uncompressed RAW_MAP_DIR for fastest Stage 3 reading; fall back to symlinked store_zs/map
-raw_entries = []
-all_raw_ok = True
-for m in ft_index["maps"]:
-    stem = os.path.splitext(m["file"])[0]
-    found = None
-    for ext in (".tif", ".tiff", ".TIF", ".TIFF", ".jp2", ".vrt"):
-        cand = stem + ext
-        if os.path.isfile(os.path.join(raw_dir, cand)):
-            found = cand
+    with open(os.path.join(store_ft, "index.json"), "r", encoding="utf-8") as f:
+        ft_index = json.load(f)
+
+    # Prefer uncompressed RAW_MAP_DIR for fastest Stage 3 reading; fall back to symlinked store_zs/map
+    raw_entries = []
+    all_raw_ok = True
+    for m in ft_index["maps"]:
+        stem = os.path.splitext(m["file"])[0]
+        found = None
+        for ext in (".tif", ".tiff", ".TIF", ".TIFF", ".jp2", ".vrt"):
+            cand = stem + ext
+            if os.path.isfile(os.path.join(raw_dir, cand)):
+                found = cand
+                break
+        if found is None:
+            all_raw_ok = False
             break
-    if found is None:
-        all_raw_ok = False
-        break
-    raw_entries.append({"file": found, "stretch": m["stretch"], "pyramid": m["pyramid"]})
+        raw_entries.append({"file": found, "stretch": m["stretch"], "pyramid": m["pyramid"]})
 
-if all_raw_ok:
-    embed_src_dir = raw_dir
-    raw_index = {"maps": raw_entries}
-else:
-    embed_src_dir = os.path.join(store_zs, "map")
-    raw_index = {
-        "maps": [{"file": m["file"], "stretch": m["stretch"], "pyramid": m["pyramid"]} for m in ft_index["maps"]]
-    }
+    if all_raw_ok:
+        embed_src_dir = raw_dir
+        raw_index = {"maps": raw_entries}
+    else:
+        embed_src_dir = os.path.join(store_zs, "map")
+        raw_index = {
+            "maps": [{"file": m["file"], "stretch": m["stretch"], "pyramid": m["pyramid"]} for m in ft_index["maps"]]
+        }
 
-log = build.Log(os.path.join(store_zs, "preprocess.log"))
-t0 = time.time()
-try:
-    base_sha = centring.file_sha256(base_caevl)
-    cpu = os.cpu_count() or 8
-    workers = settings.PREPROCESS_WORKERS or min(16, cpu)
-    pre_centre = bool(settings.PREPROCESS_PRE_CENTRE and settings.CENTRE_DESCRIPTORS)
-    log(f"zeroshot embed (sd/map_proc): src={embed_src_dir} -> {store_zs} weights={base_caevl} sha={base_sha[:12]}")
+    log = build.Log(os.path.join(store_zs, "preprocess.log"))
+    t0 = time.time()
+    try:
+        base_sha = centring.file_sha256(base_caevl)
+        cpu = os.cpu_count() or 8
+        workers = settings.PREPROCESS_WORKERS or min(16, cpu)
+        pre_centre = bool(settings.PREPROCESS_PRE_CENTRE and settings.CENTRE_DESCRIPTORS)
+        log(f"zeroshot embed (sd/map_proc): src={embed_src_dir} -> {store_zs} weights={base_caevl} sha={base_sha[:12]}")
 
-    embed_info = mp_embed.embed_all_levels(
-        raw_index=raw_index,
-        raw_dir=embed_src_dir,
-        out_dir=store_zs,
-        encoder="caevl",
-        weights=base_caevl,
-        dinov3_dir=settings.DINOV3_DIR,
-        devices="auto",
-        workers=workers,
-        batch_size=settings.PREPROCESS_BATCH_SIZE,
-        levels=settings.TILE_GSD_LEVELS,
-        block_m=settings.PREPROCESS_BLOCK_M,
-        bbox=settings.TILE_BBOX,
-        pre_centre=pre_centre,
-        canny_thr=settings.CAEVL_CANNY_TILE,
-        tile_px=settings.TILE_PX,
-        min_valid=settings.TILE_MIN_VALID,
-        stride_fraction=settings.TILE_STRIDE_FRACTION,
-        log=log,
-    )
+        embed_info = mp_embed.embed_all_levels(
+            raw_index=raw_index,
+            raw_dir=embed_src_dir,
+            out_dir=store_zs,
+            encoder="caevl",
+            weights=base_caevl,
+            dinov3_dir=settings.DINOV3_DIR,
+            devices="auto",
+            workers=workers,
+            batch_size=settings.PREPROCESS_BATCH_SIZE,
+            levels=settings.TILE_GSD_LEVELS,
+            block_m=settings.PREPROCESS_BLOCK_M,
+            bbox=settings.TILE_BBOX,
+            pre_centre=pre_centre,
+            canny_thr=settings.CAEVL_CANNY_TILE,
+            tile_px=settings.TILE_PX,
+            min_valid=settings.TILE_MIN_VALID,
+            stride_fraction=settings.TILE_STRIDE_FRACTION,
+            log=log,
+        )
 
-    zs_index = {
-        "version": ft_index.get("version", 1),
-        "settings": ft_index["settings"],
-        "maps": ft_index["maps"],
-        "dem": ft_index.get("dem", []),
-        "levels": list(settings.TILE_GSD_LEVELS),
-        "tile_px": int(settings.TILE_PX),
-        "stride_fraction": float(settings.TILE_STRIDE_FRACTION),
-        "tokens_centred": bool(embed_info["tokens_centred"]),
-        "spatial_block_m": float(embed_info["spatial_block_m"]),
-        "level_slices": embed_info["level_slices"],
-        "builder": {
-            "tool": "run_dahisar_preprocess.sh (sd/map_proc Stage 3 symlinked)",
-            "encoder": embed_info["encoder"],
-            "encoder_arch": embed_info["encoder_arch"],
-            "weights": os.path.basename(base_caevl),
-            "weights_sha256": base_sha,
-            "copy_map": False,
-            "shared_from": store_ft,
-            "total_tiles": int(embed_info["total_tiles"]),
-            "dim": int(embed_info["dim"]),
-        },
-    }
-    idx_dst = os.path.join(store_zs, "index.json")
-    with open(idx_dst + ".part", "w", encoding="utf-8") as f:
-        json.dump(zs_index, f, indent=1)
-    os.replace(idx_dst + ".part", idx_dst)
+        zs_index = {
+            "version": ft_index.get("version", 1),
+            "settings": ft_index["settings"],
+            "maps": ft_index["maps"],
+            "dem": ft_index.get("dem", []),
+            "levels": list(settings.TILE_GSD_LEVELS),
+            "tile_px": int(settings.TILE_PX),
+            "stride_fraction": float(settings.TILE_STRIDE_FRACTION),
+            "tokens_centred": bool(embed_info["tokens_centred"]),
+            "spatial_block_m": float(embed_info["spatial_block_m"]),
+            "level_slices": embed_info["level_slices"],
+            "builder": {
+                "tool": "run_dahisar_preprocess.sh (sd/map_proc Stage 3 symlinked)",
+                "encoder": embed_info["encoder"],
+                "encoder_arch": embed_info["encoder_arch"],
+                "weights": os.path.basename(base_caevl),
+                "weights_sha256": base_sha,
+                "copy_map": False,
+                "shared_from": store_ft,
+                "total_tiles": int(embed_info["total_tiles"]),
+                "dim": int(embed_info["dim"]),
+            },
+        }
+        idx_dst = os.path.join(store_zs, "index.json")
+        with open(idx_dst + ".part", "w", encoding="utf-8") as f:
+            json.dump(zs_index, f, indent=1)
+        os.replace(idx_dst + ".part", idx_dst)
 
-    # Copy baseline Pokhran query mean into STORE_ZEROSHOT/query_mean.json (stamping weights_sha256 if absent)
-    with open(base_qm_src, "r", encoding="utf-8") as f:
-        qm_doc = json.load(f)
-    if not qm_doc.get("weights_sha256"):
-        qm_doc["weights_sha256"] = base_sha
-    qm_dst = os.path.join(store_zs, "query_mean.json")
-    with open(qm_dst + ".part", "w", encoding="utf-8") as f:
-        json.dump(qm_doc, f)
-    os.replace(qm_dst + ".part", qm_dst)
+        # Copy baseline Pokhran query mean into STORE_ZEROSHOT/query_mean.json (stamping weights_sha256 if absent)
+        with open(base_qm_src, "r", encoding="utf-8") as f:
+            qm_doc = json.load(f)
+        if not qm_doc.get("weights_sha256"):
+            qm_doc["weights_sha256"] = base_sha
+        qm_dst = os.path.join(store_zs, "query_mean.json")
+        with open(qm_dst + ".part", "w", encoding="utf-8") as f:
+            json.dump(qm_doc, f)
+        os.replace(qm_dst + ".part", qm_dst)
 
-    if settings.PREPROCESS_VERIFY:
-        log("stage 4 (verify): checking symlinked pyramids, DEMs, and baseline tokens")
-        mp_verify.verify_artefacts(None, store_zs, log=log)
+        if settings.PREPROCESS_VERIFY:
+            log("stage 4 (verify): checking symlinked pyramids, DEMs, and baseline tokens")
+            mp_verify.verify_artefacts(None, store_zs, log=log)
 
-    # Integrity checks matching STORE_FT discipline
-    assert zs_index.get("tokens_centred") is True
-    map_files = [m["file"].replace("\\", "/") for m in zs_index["maps"]]
-    assert len(map_files) == len(exp_maps) and set(map_files) == set(exp_maps)
-    assert len(zs_index["dem"]) == 1 and os.path.basename(zs_index["dem"][0]["file"]) == exp_dem
-    assert zs_index["builder"]["weights_sha256"] == base_sha
-    for sub in ("map", "pyramid", "dem"):
-        lp = os.path.join(store_zs, sub)
-        assert os.path.islink(lp) and os.path.realpath(lp) == os.path.realpath(os.path.join(store_ft, sub))
+        # Integrity checks matching STORE_FT discipline
+        assert zs_index.get("tokens_centred") is True
+        map_files = [m["file"].replace("\\", "/") for m in zs_index["maps"]]
+        assert len(map_files) == len(exp_maps) and set(map_files) == set(exp_maps)
+        assert len(zs_index["dem"]) == 1 and os.path.basename(zs_index["dem"][0]["file"]) == exp_dem
+        assert zs_index["builder"]["weights_sha256"] == base_sha
+        for sub in ("map", "pyramid", "dem"):
+            lp = os.path.join(store_zs, sub)
+            assert os.path.islink(lp) and os.path.realpath(lp) == os.path.realpath(os.path.join(store_ft, sub))
 
-    mu = centring.load_thermal_mean(
-        qm_dst, int(embed_info["dim"]), "caevl",
-        weights_path=base_caevl, require_sha_match=True,
-    )
-    assert mu.shape == (int(embed_info["dim"]),) and np.isfinite(mu).all()
-    log(
-        f"[verify:store_zeroshot] OK in {time.time() - t0:.0f} s: "
-        f"tiles={embed_info['total_tiles']:,}, dim={embed_info['dim']}, "
-        f"base_caevl_sha={base_sha[:12]}, |mu|={float(np.linalg.norm(mu)):.4f}"
-    )
-finally:
-    log.close()
+        mu = centring.load_thermal_mean(
+            qm_dst, int(embed_info["dim"]), "caevl",
+            weights_path=base_caevl, require_sha_match=True,
+        )
+        assert mu.shape == (int(embed_info["dim"]),) and np.isfinite(mu).all()
+        log(
+            f"[verify:store_zeroshot] OK in {time.time() - t0:.0f} s: "
+            f"tiles={embed_info['total_tiles']:,}, dim={embed_info['dim']}, "
+            f"base_caevl_sha={base_sha[:12]}, |mu|={float(np.linalg.norm(mu)):.4f}"
+        )
+    finally:
+        log.close()
+
+
+if __name__ == "__main__":
+    main()
 PY
+  "$PYTHON_BIN" "$ZS_DRIVER" "$CODE_DIR" "$RAW_MAP_DIR" "$STORE_FT_ABS" "$STORE_ZS_ABS" "$BASE_CAEVL" "$BASE_QM_SRC" \
+    "$EXPECTED_MAP_FILES" "$EXPECTED_DEM_FILE"
+  rm -f "$ZS_DRIVER"
 fi
 
 log "All Dahisar preprocessing and integrity checks completed cleanly."

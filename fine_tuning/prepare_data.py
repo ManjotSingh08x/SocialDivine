@@ -1460,8 +1460,16 @@ def sample_hard_distractor_anchor(
     max_dist_m: float = 5000.0,
     alt_tol_ratio: float = 0.40,
     min_fallback_dist_m: float = 250.0,
+    patch_radii_m: Optional[np.ndarray] = None,
+    query_radius_m: Optional[float] = None,
+    safety_margin_m: float = 250.0,
 ) -> Optional[int]:
-    """Return index of a guaranteed disjoint same-region, same-split nearby distractor (1-5 km preferred)."""
+    """Return index of a strictly non-overlapping same-region, same-split hard distractor.
+
+    When `patch_radii_m` and `query_radius_m` are supplied, enforces the strict physical
+    zero-overlap invariant `dist_m >= max(min_dist_m, query_radius_m + patch_radii_m[j] + safety_margin_m)`
+    across all tiers (never falling back to overlapping crops!).
+    """
     same = (region_ids == int(region_id)) & (splits == int(split))
     cand_idx = np.flatnonzero(same)
     if cand_idx.size <= 1:
@@ -1472,8 +1480,20 @@ def sample_hard_distractor_anchor(
     de = (lons[cand_idx] - float(query_lon)) * m_lon
     dist_m = np.hypot(dn, de)
 
-    # Prefer strict 1-5 km band (+ same altitude band when available)
-    in_band = (dist_m >= float(min_dist_m)) & (dist_m <= float(max_dist_m))
+    strict_non_overlap = patch_radii_m is not None and query_radius_m is not None
+    if strict_non_overlap:
+        req_min = np.maximum(
+            float(min_dist_m),
+            float(query_radius_m) + np.asarray(patch_radii_m[cand_idx], dtype=np.float64) + float(safety_margin_m),
+        )
+        band_span = max(2000.0, float(max_dist_m) - float(min_dist_m))
+        req_max = np.maximum(float(max_dist_m), req_min + band_span)
+    else:
+        req_min = np.full_like(dist_m, float(min_dist_m))
+        req_max = np.full_like(dist_m, float(max_dist_m))
+
+    # Tier 1: Prefer nearby non-overlapping band (+ same altitude band when available)
+    in_band = (dist_m >= req_min) & (dist_m <= req_max)
     if alt_hints is not None and query_alt_m is not None and query_alt_m > 0.0:
         alt_rel = np.abs(alt_hints[cand_idx] - float(query_alt_m)) / max(float(query_alt_m), 1.0)
         band_alt = in_band & (alt_rel <= float(alt_tol_ratio))
@@ -1483,17 +1503,25 @@ def sample_hard_distractor_anchor(
     if in_band.any():
         return int(cand_idx[rng.choice(np.flatnonzero(in_band))])
 
-    # Fallback 1: any disjoint anchor >= min_dist_m away (e.g. sparse maps)
-    far = dist_m >= float(min_dist_m)
+    # Tier 2: Any strictly non-overlapping anchor >= req_min away (prefer matching altitude if available)
+    far = dist_m >= req_min
     if far.any():
+        if alt_hints is not None and query_alt_m is not None and query_alt_m > 0.0:
+            alt_rel = np.abs(alt_hints[cand_idx] - float(query_alt_m)) / max(float(query_alt_m), 1.0)
+            far_alt = far & (alt_rel <= float(alt_tol_ratio))
+            if far_alt.any():
+                return int(cand_idx[rng.choice(np.flatnonzero(far_alt))])
         return int(cand_idx[rng.choice(np.flatnonzero(far))])
 
-    # Fallback 2: small dev/smoke map (< 1 km span) -> pick farthest disjoint quartile >= min_fallback_dist_m
+    # When physical patch radii are enforced, NEVER return an overlapping ground crop!
+    if strict_non_overlap:
+        return None
+
+    # Legacy fallback for radius-free anchor unit calls on tiny maps (< 1 km span)
     disjoint = dist_m >= float(min_fallback_dist_m)
     if disjoint.any():
         return int(cand_idx[rng.choice(np.flatnonzero(disjoint))])
 
-    # Last resort on ultra-tiny test map: farthest non-identical point
     order = np.argsort(dist_m)
     if float(dist_m[order[-1]]) <= 1.0:
         return None
@@ -1648,8 +1676,9 @@ class ShardPatchStore:
         min_dist_m: float = 1000.0,
         max_dist_m: float = 5000.0,
     ) -> Optional[Dict[str, Any]]:
-        """Sample a guaranteed disjoint same-altitude nearby (1-5 km) distractor raw patch."""
+        """Sample a strictly non-overlapping same-altitude nearby hard distractor raw patch."""
         i = int(idx)
+        half_diag_m = 0.5 * math.sqrt(2.0) * float(self.patch_px) * np.asarray(self.gsds, dtype=np.float64)
         d_idx = sample_hard_distractor_anchor(
             self.lats,
             self.lons,
@@ -1664,6 +1693,9 @@ class ShardPatchStore:
             query_alt_m=float(self.alt_hints[i]),
             min_dist_m=min_dist_m,
             max_dist_m=max_dist_m,
+            patch_radii_m=half_diag_m,
+            query_radius_m=float(half_diag_m[i]),
+            safety_margin_m=250.0,
         )
         if d_idx is None:
             return None
@@ -1794,6 +1826,12 @@ class StreamingMapStore:
         gsd: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         i = int(idx)
+        est_r_m = (
+            0.5 * math.sqrt(2.0) * float(self.patch_px) * float(gsd)
+            if (gsd is not None and float(gsd) > 0.0)
+            else max(500.0, 1.6 * float(alt_hint if alt_hint is not None else self.cfg.physics.alt_max_m))
+        )
+        patch_r = np.full(self.lats.shape, est_r_m, dtype=np.float64)
         d_idx = sample_hard_distractor_anchor(
             self.lats,
             self.lons,
@@ -1806,6 +1844,9 @@ class StreamingMapStore:
             rng=rng,
             min_dist_m=min_dist_m,
             max_dist_m=max_dist_m,
+            patch_radii_m=patch_r,
+            query_radius_m=est_r_m,
+            safety_margin_m=250.0,
         )
         if d_idx is None:
             return None

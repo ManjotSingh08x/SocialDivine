@@ -112,8 +112,11 @@ def match_preextracted_disk(matcher, q_feat, s_feat, filter_threshold=0.10):
 
 # ---- query views -------------------------------------------------------------------------------------------------
 
-def prepare_modes(q):
+def prepare_modes(q, use_fast=False):
     """(K, valid, und, modes) = his prepare_undistorted_modes on the frame query.prepare already undistorted."""
+    if use_fast or q.get("ff_norm") is not None:
+        from . import t12_ops
+        return t12_ops.prepare_modes_fast(q)
     K, valid, und = q["K"], q["und_valid"], q["und"]
     if not np.any(valid):
         z = np.zeros_like(und, dtype=np.float32)
@@ -188,7 +191,9 @@ def solve_northup_candidate(env, q_northup, g, lat_c, lon_c, lat_sc, lon_sc, ups
 
 def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, yaw_i, pitch_i, roll_i, alt_i,
                                   init_lat, init_lon, init_R_cam2ned, init_z_cam_asl, cfg, up_override=None,
-                                  return_both_unstrat_and_strat=False, filter_threshold=0.10):
+                                  return_both_unstrat_and_strat=False, filter_threshold=0.10,
+                                  max_shift_m=200.0, view_keys=None, qfeat_cache=None, qmask_cache=None,
+                                  return_render_bundle=False):
     """Satellite-on-DEM perspective projection + dual-view cached DISK matching + stratified MAP-PnP."""
     from . import settings
 
@@ -214,6 +219,11 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
     e_c, n_c = wgs84_latlon_to_local(init_lat, init_lon, lat_fp, lon_fp)
     C_fp = np.array([n_c, e_c, -(z_cam_asl_use - z_fp)], dtype=np.float64)
 
+    def _empty_ret():
+        if return_render_bundle:
+            return None, None, 0.0, agl_expected_m, None
+        return None, None, 0.0, agl_expected_m
+
     up = float(cfg.rc_up if up_override is None else up_override)
     max_rpx = int(
         getattr(settings, "T_PASS2_MAX_POLISH_PX", 1152) if up > 1.75
@@ -224,7 +234,7 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
     cpx = int(min(1800, max(512, round(fov_m / g_nat))))
     sat_c, sat_v = maps.render(float(lat_fp), float(lon_fp), float(g_nat), cpx, cpx)
     if sat_c is None or sat_v.mean() < 0.2:
-        return None, None, 0.0, agl_expected_m
+        return _empty_ret()
 
     I_r, M_r, P_ned = render_dem_perspective(
         sat_c, sat_v, g_nat, lat_fp, lon_fp, K_cal, w_s, h_s, init_R_cam2ned, C_fp, dem, z_fp,
@@ -235,21 +245,34 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
     sy = float(H_r) / float(max(1, h_s))
     if (W_r, H_r) != (w_s, h_s):
         interp = cv2.INTER_AREA if W_r < w_s else cv2.INTER_LINEAR
-        qm_up = cv2.resize(q_valid.astype(np.uint8), (W_r, H_r), interpolation=cv2.INTER_NEAREST) > 0
+        mk = (W_r, H_r)
+        if qmask_cache is not None and mk in qmask_cache:
+            qm_up = qmask_cache[mk]
+        else:
+            qm_up = cv2.resize(q_valid.astype(np.uint8), (W_r, H_r), interpolation=cv2.INTER_NEAREST) > 0
+            if qmask_cache is not None:
+                qmask_cache[mk] = qm_up
     else:
         interp = None
         qm_up = q_valid
 
     s_feat = extract_disk_features(matcher_obj, I_r, M_r, subpixel=True)
     if s_feat is None:
-        return None, None, 0.0, agl_expected_m
+        return _empty_ret()
 
     uv_parts = []
     obj_parts = []
     sc_parts = []
-    for q_im in q_views:
-        q_up = cv2.resize(q_im, (W_r, H_r), interpolation=interp) if interp is not None else q_im
-        q_feat = extract_disk_features(matcher_obj, q_up, qm_up, subpixel=True)
+    for vi, q_im in enumerate(q_views):
+        vk = view_keys[vi] if (view_keys is not None and vi < len(view_keys)) else None
+        ck = (vk, W_r, H_r) if (vk is not None and qfeat_cache is not None) else None
+        if ck is not None and ck in qfeat_cache:
+            q_feat = qfeat_cache[ck]
+        else:
+            q_up = cv2.resize(q_im, (W_r, H_r), interpolation=interp) if interp is not None else q_im
+            q_feat = extract_disk_features(matcher_obj, q_up, qm_up, subpixel=True)
+            if ck is not None:
+                qfeat_cache[ck] = q_feat
         if q_feat is None:
             continue
         mm = match_preextracted_disk(matcher_obj, q_feat, s_feat, filter_threshold=filter_threshold)
@@ -269,13 +292,13 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
         sc_parts.append(sc[good])
 
     if not uv_parts:
-        return None, None, 0.0, agl_expected_m
+        return _empty_ret()
 
     uv_rc = np.vstack(uv_parts)
     obj_rc = np.vstack(obj_parts)
     sc_rc = np.concatenate(sc_parts)
     if len(uv_rc) < 15:
-        return None, None, 0.0, agl_expected_m
+        return _empty_ret()
 
     ransac_px = (2.0 if sx >= 0.9 else 2.5) * s_cam
     max_yaw_deg = getattr(cfg, "verify_max_yaw_deg", None)
@@ -294,6 +317,7 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
             max_reproj_med_px=2.5 * s_cam,
             max_alt_rel_diff=cfg.rc_max_alt_rel,
             max_yaw_diff_deg=max_yaw_deg,
+            max_shift_m=float(max_shift_m),
             max_shift_rel_alt=max_shift_rel,
             init_R_cam2ned=init_R_cam2ned,
             init_C_ned=C_fp,
@@ -308,12 +332,24 @@ def run_pass2_dual_render_compare(matcher_obj, maps, dem, q_views, q_valid, K, y
         )
 
     p_strat, uv_in_strat = _fit(obj_rc, uv_rc, det_two_step=True, sc_a=sc_rc)
+    bundle = None
+    if return_render_bundle:
+        bundle = {
+            "I_r": I_r, "M_r": M_r, "P_ned": P_ned,
+            "lat_fp": lat_fp, "lon_fp": lon_fp, "z_fp": z_fp,
+            "K_cal": K_cal, "C_fp": C_fp, "R_init": init_R_cam2ned,
+            "sx": sx, "sy": sy, "W_r": W_r, "H_r": H_r,
+        }
 
     if return_both_unstrat_and_strat:
         p_unstrat, uv_in_ver = _fit(obj_rc, uv_rc, det_two_step=False)
         inlier_occ = _grid_occupancy_4x4(uv_in_ver, w_s, h_s)
+        if return_render_bundle:
+            return p_unstrat, p_strat, inlier_occ, agl_expected_m, bundle
         return p_unstrat, p_strat, inlier_occ, agl_expected_m
     inlier_occ = _grid_occupancy_4x4(uv_in_strat, w_s, h_s)
+    if return_render_bundle:
+        return p_strat, p_strat, inlier_occ, agl_expected_m, bundle
     return p_strat, p_strat, inlier_occ, agl_expected_m
 
 
@@ -389,7 +425,7 @@ def _match_kind(up):
 # ---- the cascade (CascadeV2Runner.run_on_list) ---------------------------------------------------------------------
 
 def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budget=None, mark=None, cfg_fast=None,
-                fast_left_s2=None, trace=None):
+                fast_left_s2=None, trace=None, global_peaks_uav=None):
     """His CascadeV2Runner.run_on_list for one candidate list (coarse order). env: matcher, maps, dem, evaluate.
     q: query.prepare output; g: retrieval level (tile m/px). budget: Budget (None: never late). mark(stage, start):
     timeline. cfg_fast / fast_left_s2: after stage 1 + B_INSIDE, continue with cfg_fast when budget.left() < fast_left_s2.
@@ -408,10 +444,14 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
 
     if "K" not in fcache:
         t = time.time()
-        K, q_val, _, modes = prepare_modes(q)
+        if getattr(cfg, "opt_shared_flatfield_cache", False):
+            from . import t12_ops
+            K, q_val, _, modes = t12_ops.prepare_modes_fast(q)
+        else:
+            K, q_val, _, modes = prepare_modes(q)
         R_m = body_to_ned_q(yaw_i, pitch_i, roll_i)
         fcache.update(K=K, q_val=q_val, modes=modes, R_m=R_m, nu={}, qprep={}, qfeat={}, cand_memo={}, s1_crops={},
-                      s2a_sfeat={}, quad_patches={})
+                      s2a_sfeat={}, quad_patches={}, rc_qfeat={}, rc_qmask={})
         mark("t_modes", t)
     K, q_val, modes, R_m = fcache["K"], fcache["q_val"], fcache["modes"], fcache["R_m"]
     s_cam = max(1.0, float(max(q_val.shape)) / 320.0)
@@ -610,11 +650,20 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         T.append(("match", crop_tag, mode_k, up, round(la, 7), round(lo, 7), int(res["fail"]), int(res["inliers"])))
         return res, detail, geo_d
 
-    def _pass2(kind, *a, **kw):
+    def _pass2(kind, *a, view_keys=None, want_bundle=False, **kw):
+        cfg_cur = C()
+        if getattr(cfg_cur, "opt_rc_qfeat_cache", False) and view_keys is not None:
+            kw["view_keys"] = view_keys
+            kw["qfeat_cache"] = fcache.setdefault("rc_qfeat", {})
+            kw["qmask_cache"] = fcache.setdefault("rc_qmask", {})
+        if want_bundle:
+            kw["return_render_bundle"] = True
         t = time.time()
         out = run_pass2_dual_render_compare(*a, **kw)
         budget.took(kind, time.time() - t)
-        return out
+        if want_bundle:
+            return out
+        return (*out, None)
 
     def _pass1(*a):
         t = time.time()
@@ -650,14 +699,17 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 ) @ R_BODY_FROM_CAM
             return R_fallback
 
+        want_bnd = bool(getattr(cfg, "b7_dem_patch_polish", False) and getattr(cfg, "opt_share_b7_render", False))
         if require_double_lock:
             alt_tol_m = cfg.verify_alt_abs_tol_m + cfg.verify_alt_rel_tol * float(alt_i)
             if _ops_over(ops, 23.1, cfg):
                 return None
-            q_views_15 = [modes[verify_mode], modes["ff_dde"]] if verify_mode not in ("raw", "ff_dde") else [modes["raw"], modes["ff_dde"]]
+            vkeys_15 = (verify_mode, "ff_dde") if verify_mode not in ("raw", "ff_dde") else ("raw", "ff_dde")
+            vkeys_10 = ("raw", "ff_dde")
+            q_views_15 = [modes[vkeys_15[0]], modes[vkeys_15[1]]]
             q_views_10 = [modes["raw"], modes["ff_dde"]]
-            p_ver, p_pol, ok_dl = None, None, False
-            up_used, views_used = cfg.rc_up, q_views_15
+            p_ver, p_pol, ok_dl, bundle_last = None, None, False, None
+            up_used, views_used, vkeys_used = cfg.rc_up, q_views_15, vkeys_15
             allow_up10 = stage_name in ("stage2a_ff065", "stage2a_raw065", "stage2c_quad_ff065")
             is_quad = stage_name in ("stage2c_quad_ff065", "stage2d_quad_raw15")
             min_dl_inl = int(getattr(cfg, "s2cd_verify_min_pnp_inliers", cfg.verify_min_pnp_inliers)) if is_quad else int(cfg.verify_min_pnp_inliers)
@@ -665,8 +717,8 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             max_reproj = float(cfg.verify_max_reproj_px) * s_cam
             max_pol_px = float(cfg.verify_max_pol_px) * s_cam
             rc_max_px = float(cfg.rc_max_reproj_px) * s_cam
-            trials = [(cfg.rc_up, q_views_15)] + ([(1.0, q_views_10)] if allow_up10 else [])
-            for ti, (try_up, try_views) in enumerate(trials):
+            trials = [(cfg.rc_up, q_views_15, vkeys_15)] + ([(1.0, q_views_10, vkeys_10)] if allow_up10 else [])
+            for ti, (try_up, try_views, try_vkeys) in enumerate(trials):
                 if ti > 0 and _ops_over(ops, 22.4, cfg):
                     break
                 if _ops_over(ops, 23.1, cfg):
@@ -675,12 +727,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     break
                 ops["rc_dual"] += 1
                 t = time.time()
-                pv_i, pp_i, occ_i, agl_exp_i = _pass2(
+                pv_i, pp_i, occ_i, agl_exp_i, bnd_i = _pass2(
                     "rc", matcher, maps, dem, try_views, q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
                     p1.est_lat, p1.est_lon, R_init, z_cam_asl, cfg,
                     up_override=try_up, return_both_unstrat_and_strat=True,
-                    filter_threshold=0.05,
+                    filter_threshold=0.05, view_keys=try_vkeys, want_bundle=want_bnd,
                 )
                 mark("t_rc_verify", t)
                 pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= max_pol_px)
@@ -695,17 +747,23 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 )
                 T.append(("rc_verify", try_up, ok_i, None if pv_i is None else int(pv_i.n_pnp_inliers)))
                 if ok_i:
-                    p_ver, p_pol, ok_dl = pv_i, pp_i, True
-                    up_used, views_used = try_up, try_views
+                    p_ver, p_pol, ok_dl, bundle_last = pv_i, pp_i, True, bnd_i
+                    up_used, views_used, vkeys_used = try_up, try_views, try_vkeys
                     break
             if not ok_dl:
                 return None
             p_use = p_pol if (p_pol is not None and p_pol.used_pnp and p_pol.n_pnp_inliers >= 40 and p_pol.reproj_med_px <= rc_max_px) else p_ver
             R_clean = body_to_ned(yaw_i, pitch_i + cfg.boresight_pitch_deg, roll_i + cfg.boresight_roll_deg) @ R_BODY_FROM_CAM
-            polish_passes = [(up_used, views_used, True)]
+            polish_passes = [(up_used, views_used, vkeys_used, True)]
             if cfg.rc_polish_up > 0.0:
-                polish_passes.append((cfg.rc_polish_up, [modes["raw"], modes["ff_dde"]], False))
-            for p_up, p_views, check_inl_frac in polish_passes:
+                if getattr(cfg, "b11_polish_view_carryover", False) and verify_mode not in ("raw", "ff_dde"):
+                    pol20_vk = (verify_mode, "ff_dde")
+                    pol20_v = [modes[verify_mode], modes["ff_dde"]]
+                else:
+                    pol20_vk = ("raw", "ff_dde")
+                    pol20_v = [modes["raw"], modes["ff_dde"]]
+                polish_passes.append((cfg.rc_polish_up, pol20_v, pol20_vk, False))
+            for p_up, p_views, p_vkeys, check_inl_frac in polish_passes:
                 budget_lim = 23.1 if p_up <= cfg.rc_up + 1e-3 else 23.0
                 if _ops_over(ops, budget_lim, cfg):
                     break
@@ -719,12 +777,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 z_clean = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p_use.est_lat, p_use.est_lon))) + float(alt_i)
                 R_pol_init = _yaw_only_rot(p_use, R_clean)
                 t = time.time()
-                _, p_clean, _, agl_exp_b = _pass2(
+                _, p_clean, _, agl_exp_b, bnd_b = _pass2(
                     kind, matcher, maps, dem, p_views, q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
                     p_use.est_lat, p_use.est_lon, R_pol_init, z_clean, cfg,
                     up_override=p_up, return_both_unstrat_and_strat=False,
-                    filter_threshold=0.10,
+                    filter_threshold=0.10, view_keys=p_vkeys, want_bundle=want_bnd,
                 )
                 mark("t_rc_polish" + ("15" if kind == "rc" else "20"), t)
                 took = False
@@ -741,6 +799,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                         and shift_b_m <= max_shift_b_m
                     ):
                         p_use = p_clean
+                        bundle_last = bnd_b
                         took = True
                 T.append(("polish", p_up, took))
             return {
@@ -748,6 +807,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 "est_lat": p_use.est_lat, "est_lon": p_use.est_lon,
                 "inliers": p_ver.n_pnp_inliers, "reproj_px": p_use.reproj_med_px,
                 "used_rc": True, "ops": ops, "wall_s": time.perf_counter() - t0,
+                "_p_use": p_use, "_bundle": bundle_last,
             }
         else:
             s1_alt_tol_m = cfg.s1_veto_alt_abs_tol_m + cfg.s1_veto_alt_rel_tol * float(alt_i)
@@ -761,12 +821,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             R_veto_init = _yaw_only_rot(p1, R_clean)
             z_clean = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p1.est_lat, p1.est_lon))) + float(alt_i)
             t = time.time()
-            p2_ver, p2, occ2, agl_exp2 = _pass2(
+            p2_ver, p2, occ2, agl_exp2, bundle_last = _pass2(
                 "rc", matcher, maps, dem, [modes["raw"], modes["ff_dde"]], q_val, K,
                 yaw_i, pitch_i, roll_i, alt_i,
                 p1.est_lat, p1.est_lon, R_veto_init, z_clean, cfg,
                 up_override=cfg.rc_up, return_both_unstrat_and_strat=True,
-                filter_threshold=0.10,
+                filter_threshold=0.10, view_keys=("raw", "ff_dde"), want_bundle=want_bnd,
             )
             mark("t_rc_veto", t)
             ok_s1_veto = bool(
@@ -790,12 +850,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 z_clean2 = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p_use.est_lat, p_use.est_lon))) + float(alt_i)
                 R_pol2_init = _yaw_only_rot(p_use, R_clean)
                 t = time.time()
-                _, p_pol2, _, agl_exp_p2 = _pass2(
+                _, p_pol2, _, agl_exp_p2, bnd_p2 = _pass2(
                     "rc20", matcher, maps, dem, [modes["raw"], modes["ff_dde"]], q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
                     p_use.est_lat, p_use.est_lon, R_pol2_init, z_clean2, cfg,
                     up_override=cfg.rc_polish_up, return_both_unstrat_and_strat=False,
-                    filter_threshold=0.10,
+                    filter_threshold=0.10, view_keys=("raw", "ff_dde"), want_bundle=want_bnd,
                 )
                 mark("t_rc_polish20", t)
                 took = False
@@ -810,6 +870,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                         and shift_p2_m <= max_shift_p2_m
                     ):
                         p_use = p_pol2
+                        bundle_last = bnd_p2
                         took = True
                 T.append(("polish", cfg.rc_polish_up, took))
             return {
@@ -817,9 +878,37 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 "est_lat": p_use.est_lat, "est_lon": p_use.est_lon,
                 "inliers": p2_ver.n_pnp_inliers, "reproj_px": p_use.reproj_med_px,
                 "used_rc": True, "ops": ops, "wall_s": time.perf_counter() - t0,
+                "_p_use": p_use, "_bundle": bundle_last,
             }
 
     def _fin(out):
+        p_use = out.pop("_p_use", None)
+        bundle = out.pop("_bundle", None)
+        cfg_f = C()
+        if out.get("answered") and p_use is not None and getattr(cfg_f, "b7_dem_patch_polish", False):
+            from . import t12_ops
+            b7_view = modes.get("ff_clahe", modes["raw"])
+            p_b7, b7_info = t12_ops.run_b7_dem_patch_polish(
+                maps, dem, b7_view, q_val, K,
+                yaw_i, pitch_i, roll_i, alt_i, lat_sc, lon_sc, p_use, cfg_f,
+                render_bundle=bundle if getattr(cfg_f, "opt_share_b7_render", False) else None,
+                budget=budget, mark=mark,
+                up=float(getattr(cfg_f, "b7_up", 1.5)),
+                grid_n=int(getattr(cfg_f, "b7_grid_n", 4)),
+                patch_frac=float(getattr(cfg_f, "b7_patch_frac", 0.22)),
+                search_px_base=float(getattr(cfg_f, "b7_search_px", 14.0)),
+                min_patch_score=float(getattr(cfg_f, "b7_min_score", 0.25)),
+                min_valid_patches=int(getattr(cfg_f, "b7_min_valid", 12)),
+                min_inlier_frac=float(getattr(cfg_f, "b7_min_inl_frac", 0.50)),
+                max_reproj_base_px=float(getattr(cfg_f, "b7_max_reproj", 1.8)),
+                min_occ=float(getattr(cfg_f, "b7_min_occ", 0.50)),
+            )
+            out["b7"] = b7_info
+            if b7_info.get("b7_applied"):
+                out["est_lat"] = float(p_b7.est_lat)
+                out["est_lon"] = float(p_b7.est_lon)
+                out["reproj_px"] = float(p_b7.reproj_med_px)
+            out["wall_s"] = time.perf_counter() - t0
         out.update(fast=holder["fast"], refused=list(budget.refused))
         return out
 
@@ -1041,6 +1130,24 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     out = _verify_and_refine("stage2d_quad_raw15", idx, p1, R_i, z_asl, require_double_lock=True, verify_mode="raw")
                     if out is not None:
                         return _fin(out)
+
+    # ---- STAGE 2e (T12 B6): Gradient-orientation alignment -> hardened 3D Double-Lock ----
+    cfg = C()
+    if getattr(cfg, "b6_stage2e_orient_rc", False):
+        from . import t12_ops
+        want_b7_bnd = bool(getattr(cfg, "b7_dem_patch_polish", False) and getattr(cfg, "opt_share_b7_render", False))
+        b6_ret = t12_ops.run_b6_stage2e_orient_rc(
+            env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, ops,
+            global_peaks_uav=global_peaks_uav, budget=budget, mark=mark,
+            return_render_bundle=want_b7_bnd,
+        )
+        if b6_ret is not None:
+            out_b6, p_b6, bnd_b6 = b6_ret
+            out_b6["_p_use"] = p_b6
+            out_b6["_bundle"] = bnd_b6
+            out_b6["b6_s"] = round(float(out_b6.get("wall_s", 0.0)), 4)
+            out_b6["wall_s"] = time.perf_counter() - t0
+            return _fin(out_b6)
 
     return _fin({
         "answered": False, "stage": "rejected", "cand_idx": -1,

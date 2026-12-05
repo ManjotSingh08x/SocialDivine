@@ -1238,30 +1238,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     loss=loss_val,
                 )
 
-            if rank == 0 and ckpt_mgr is not None:
-                _ms_map = {
-                    max(1, int(round(total_steps / 3.0))): "p33",
-                    max(1, int(round(2.0 * total_steps / 3.0))): "p66",
-                    total_steps: "p100",
-                }
-                if step in _ms_map:
-                    _ms_tag = _ms_map[step]
-                    _ms_path = run_dir / "exports" / f"disk_{_ms_tag}.pt"
-                    _ms_path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_torch_save(
-                        {
-                            "extractor": {k: v.detach().cpu() for k, v in disk.state_dict().items()},
-                            "meta": {
-                                "trainable_scope": str(disk_cfg.trainable_scope),
-                                "milestone": _ms_tag,
-                                "step": int(step),
-                                "seen": int(seen),
-                                "config_sha256": config_sha256(cfg),
-                            },
+            _ms_map = {
+                max(1, int(round(_pct * total_steps / 100.0))): f"p{_pct:02d}"
+                for _pct in range(5, 105, 5)
+            }
+            _is_5pct = step in _ms_map
+            if rank == 0 and ckpt_mgr is not None and _is_5pct:
+                _ms_tag = _ms_map[step]
+                _ms_path = run_dir / "exports" / f"disk_{_ms_tag}.pt"
+                _ms_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_torch_save(
+                    {
+                        "extractor": {k: v.detach().cpu() for k, v in disk.state_dict().items()},
+                        "meta": {
+                            "trainable_scope": str(disk_cfg.trainable_scope),
+                            "milestone": _ms_tag,
+                            "step": int(step),
+                            "seen": int(seen),
+                            "config_sha256": config_sha256(cfg),
                         },
+                    },
+                    _ms_path,
+                )
+                if ckpt_mgr.drive_enabled:
+                    ckpt_mgr.upload_file_now(
                         _ms_path,
+                        f"exports/{_ms_path.name}",
+                        priority=DriveCheckpointManager.PRIORITY_MILESTONE,
+                        upload_sha_sidecar=True,
+                        coalesce=False,
                     )
-                    print(f"[train_disk] exported milestone {_ms_tag} -> {_ms_path}", flush=True)
+                print(f"[train_disk] exported 5%-milestone {_ms_tag} -> {_ms_path}", flush=True)
 
             # Validation
             if step % val_every == 0 or step == total_steps:
@@ -1304,7 +1311,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             step=step,
                             seen=seen,
                             is_best=is_best,
-                            is_milestone=(step % milestone_every == 0),
+                            is_milestone=(_is_5pct or (step % milestone_every == 0)),
                             export_payload=export_payload,
                             export_name="exports/disk.pt" if is_best else None,
                             metrics=val_m,
@@ -1314,7 +1321,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         if hb is not None:
                             hb.update_metrics(last_ckpt=info["ckpt_file"])
 
-            elif rank == 0 and ckpt_mgr is not None and (step % save_every == 0 or step % milestone_every == 0):
+            elif rank == 0 and ckpt_mgr is not None and (_is_5pct or step % save_every == 0 or step % milestone_every == 0):
                 info = ckpt_mgr.save_checkpoint(
                     _build_ckpt_payload({"loss": loss_val}),
                     step=step,

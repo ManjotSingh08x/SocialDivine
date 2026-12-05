@@ -280,6 +280,21 @@ def raymarch_dem_perspective(
             fb = (-zb) - (D_c + t_b * dD)
             bad = front & ((~hit_found) | (fa <= np.float32(0.0)) | (fb > np.float32(0.0)))
             if bad.any():
+                def _remap_1d(src32: np.ndarray, x1d: np.ndarray, y1d: np.ndarray) -> np.ndarray:
+                    n = x1d.shape[0]
+                    if n <= 16384:
+                        return cv2.remap(
+                            src32, x1d[:, None], y1d[:, None], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+                        )[:, 0]
+                    out = np.empty(n, dtype=np.float32)
+                    for i0 in range(0, n, 16384):
+                        i1 = min(n, i0 + 16384)
+                        out[i0:i1] = cv2.remap(
+                            src32, x1d[i0:i1, None], y1d[i0:i1, None],
+                            cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+                        )[:, 0]
+                    return out
+
                 by, bx = np.nonzero(bad)
                 dNb, dEb, dDb = dN[by, bx], dE[by, bx], dD[by, bx]
                 tlob, thib = t_lo[by, bx], t_hi[by, bx]
@@ -290,9 +305,7 @@ def raymarch_dem_perspective(
                 hfb = np.zeros(by.shape[0], dtype=bool)
                 for k in range(1, n_c + 1):
                     tcb = tlob + np.float32(float(k) / float(n_c)) * dtb
-                    mxb = ((E_c + tcb * dEb) * inv_g + half_w)[:, None]
-                    myb = (half_h - (N_c + tcb * dNb) * inv_g)[:, None]
-                    zgb = cv2.remap(dem32, mxb, myb, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[:, 0]
+                    zgb = _remap_1d(dem32, (E_c + tcb * dEb) * inv_g + half_w, half_h - (N_c + tcb * dNb) * inv_g)
                     nwb = (~hfb) & (((-zgb) - (D_c + tcb * dDb)) <= np.float32(0.0))
                     if nwb.any():
                         tab[nwb] = tpb[nwb]
@@ -305,16 +318,8 @@ def raymarch_dem_perspective(
                 t_b[by, bx] = tbb
                 hit_found[by, bx] = hfb
                 # Recompute endpoint residuals on repaired pixels for final secant step
-                za_b = cv2.remap(
-                    dem32, ((E_c + tab * dEb) * inv_g + half_w)[:, None],
-                    (half_h - (N_c + tab * dNb) * inv_g)[:, None],
-                    cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
-                )[:, 0]
-                zb_b = cv2.remap(
-                    dem32, ((E_c + tbb * dEb) * inv_g + half_w)[:, None],
-                    (half_h - (N_c + tbb * dNb) * inv_g)[:, None],
-                    cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
-                )[:, 0]
+                za_b = _remap_1d(dem32, (E_c + tab * dEb) * inv_g + half_w, half_h - (N_c + tab * dNb) * inv_g)
+                zb_b = _remap_1d(dem32, (E_c + tbb * dEb) * inv_g + half_w, half_h - (N_c + tbb * dNb) * inv_g)
                 fa[by, bx] = (-za_b) - (D_c + tab * dDb)
                 fb[by, bx] = (-zb_b) - (D_c + tbb * dDb)
 
@@ -474,8 +479,8 @@ def _make_cloud_and_strut_fields(
         cloud_rad = np.zeros((h, w), dtype=np.float32)
 
     if force_full_cloud:
-        fbm = _fbm_field(h, w, rng, octaves=(4, 8, 16, 32))
-        alpha_map = np.clip(0.76 + 0.24 * fbm, 0.75, 1.0).astype(np.float32)
+        # 100% opaque overcast: strictly zero underlying ground radiance can bleed through flat-field/CLAHE!
+        alpha_map = np.ones((h, w), dtype=np.float32)
         return alpha_map, cloud_rad, strut_mask
 
     if do_haze:
@@ -494,6 +499,9 @@ def _make_cloud_and_strut_fields(
         z_c = (raw_c - np.float32(thr)) / np.float32(max(soft_w, 1e-3))
         c_alpha = (np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(z_c, -12.0, 12.0)))).astype(np.float32)
         c_alpha = np.where(c_alpha < np.float32(0.04), np.float32(0.0), c_alpha)
+        # Snap dense cloud core (>= 0.80) to 100% opaque (alpha = 1.0) so zero ground bleeds into vis_occ!
+        # Translucent edges (0.15 < alpha < 0.95) stay strictly in vis_ignore (-2).
+        c_alpha = np.where(c_alpha >= np.float32(0.80), np.float32(1.0), c_alpha)
         alpha_map = np.maximum(alpha_map, c_alpha)
 
     if do_strut:
@@ -1596,10 +1604,26 @@ def generate_negative_fine_pair(
     if n_type == "cloud_negative":
         if use_pass2:
             base = _generate_fine_regime_b(sample, phys_cfg, g, v_mode, bucket, margin_px, force_full_cloud=True)
+            p1_ref = (
+                _generate_fine_regime_b(distractor_sample, phys_cfg, g, v_mode, bucket, margin_px, force_full_cloud=False)
+                if distractor_sample is not None
+                else None
+            )
         else:
             base = _generate_fine_regime_a(sample, phys_cfg, g, v_mode, bucket, margin_px, force_full_cloud=True)
-        corr_01 = np.full_like(base.corr_0to1, np.nan)
-        corr_10 = np.full_like(base.corr_1to0, np.nan)
+            p1_ref = (
+                _generate_fine_regime_a(distractor_sample, phys_cfg, g, v_mode, bucket, margin_px, force_full_cloud=False)
+                if distractor_sample is not None
+                else None
+            )
+        if p1_ref is not None:
+            ref_img1, ref_mask1 = p1_ref.img1, p1_ref.mask1
+        else:
+            # Defense-in-depth when no distractor is passed: rotate/flip reference so border geometry also differs
+            ref_img1 = np.ascontiguousarray(np.rot90(base.img1, k=2))
+            ref_mask1 = np.ascontiguousarray(np.rot90(base.mask1, k=2))
+        corr_01 = np.full((base.img0.shape[0], base.img0.shape[1], 2), np.nan, dtype=np.float32)
+        corr_10 = np.full((ref_img1.shape[0], ref_img1.shape[1], 2), np.nan, dtype=np.float32)
         vis_pos0 = np.zeros_like(base.vis_pos0, dtype=bool)
         vis_occ0 = base.mask0.copy()
         meta = dict(base.meta)
@@ -1609,8 +1633,8 @@ def generate_negative_fine_pair(
         return FinePair(
             img0=base.img0,
             mask0=base.mask0,
-            img1=base.img1,
-            mask1=base.mask1,
+            img1=ref_img1,
+            mask1=ref_mask1,
             corr_0to1=corr_01,
             corr_1to0=corr_10,
             vis_pos0=vis_pos0,

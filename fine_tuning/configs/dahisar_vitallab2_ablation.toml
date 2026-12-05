@@ -1,21 +1,21 @@
 # Dahisar unseen-region end-to-end transferability config (10,000 km^2-translatable schedule).
 # Strict drone corridor holdout + Copernicus GLO-30 DEM (791 m relief) + enriched procedural LWIR physics.
-# Exports p33 / p66 / p100 production milestones for GPU tune100 checkpoint sweep!
+# Exports 5%-increment (p05..p100) production weights continuously backed up to Google Drive!
 
 [run]
 run_name = "dahisar_transfer_final_v1"
 preset = "vitallab2_4gpu"
 seed = 42
-map_dir = "/tmp/sd_eval_vineet/data/dahiser/sat_imagery"
-dem_dir = "/tmp/sd_eval_vineet/dahisar_final_test/dem_merged_only"
-work_dir = "/tmp/sd_eval_vineet/dahisar_final_test/finetune_work"
-models_dir = "/tmp/sd_eval_vineet/data/models"
+map_dir = "/var/tmp/sd_dahisar/data/sat_imagery"
+dem_dir = "/var/tmp/sd_dahisar/dem_merged_only"
+work_dir = "/var/tmp/sd_dahisar/finetune_work"
+models_dir = "/var/tmp/sd_dahisar/models"
 
 [geo]
 val_block_km = 8.0
 val_fraction = 0.15
 val_seed = 42
-exclude_frames_csv = ["/tmp/sd_eval_vineet/data/dahiser/d1/images/metadata.csv"]
+exclude_frames_csv = ["/var/tmp/sd_dahisar/data/d1/images/metadata.csv"]
 exclude_frame_base_radius_m = 4000.0
 exclude_frame_tan_fov_deg = 45.0
 exclude_frame_margin_m = 500.0
@@ -61,8 +61,9 @@ cos4_vignette_prob = 0.75
 motion_blur_prob = 0.15
 psf_sigma_range_px = [0.3, 1.1]
 noise_std_range = [0.003, 0.016]
-lg_neg_pair_prob = 0.08
-lg_hard_distractor_frac = 0.70
+cloud_occ_min_alpha = 0.95
+lg_neg_pair_prob = 0.05
+lg_hard_distractor_frac = 1.0
 lg_neg_loss_weight = 0.40
 
 [caevl]
@@ -74,22 +75,22 @@ lr_ae = 0.001
 lr_vicregl = 0.0003
 warmup_epochs = 3
 val_every_epochs = 3
-num_workers = 8
+num_workers = 12
 
 [disk]
-init_weights = "/tmp/sd_eval_vineet/data/models/disklg/epipolar-save.pth"
+init_weights = "/var/tmp/sd_dahisar/models/disklg/epipolar-save.pth"
 trainable_scope = "path_up"
-batch_size = 16
+batch_size = 6
 lr_decoder = 0.0001
 warmup_steps = 400
 steps = 6000
 val_every_steps = 1000
 pass2_frac = 0.40
-num_workers = 8
+num_workers = 7
 
 [lightglue]
-init_weights = "/tmp/sd_eval_vineet/data/models/disklg/disk_lightglue_v0-1_arxiv.pth"
-batch_size = 32
+init_weights = "/var/tmp/sd_dahisar/models/disklg/disk_lightglue_v0-1_arxiv.pth"
+batch_size = 11
 lr = 0.0001
 warmup_steps = 600
 steps = 12000
@@ -97,14 +98,15 @@ val_every_steps = 1500
 val_max_hard_neg_fa = 0.02
 val_max_cloud_neg_fa = 0.02
 pass2_frac = 0.40
-num_workers = 8
+num_workers = 7
 
 [checkpoint]
-save_every_steps = 1000
-milestone_every_steps = 2000
-keep_last_n = 3
-drive_enabled = false
-upload_immediately = false
+save_every_steps = 600
+milestone_every_steps = 1200
+keep_last_n = 0
+drive_enabled = true
+drive_remote = "gdrive:socialdivine/dahiser/weights/dahisar_v1"
+upload_immediately = true
 
 [monitor]
 heartbeat_interval_s = 20.0
