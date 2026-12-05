@@ -31,7 +31,7 @@ from sd import ttiers  # noqa: E402
 def test_default_remains_t11_plus_and_t12_presets_valid():
     assert settings.FINE_SCHEDULE == "t11"
     assert not hasattr(settings, "T_FAST_TIER")
-    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12"}
+    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12", "t13"}
     for k_on in ("retrieval", "dsmac_peaks", "dsmac_grad", "render", "phasecong"):
         assert settings.KERNELS[k_on] is True
     assert settings.KERNELS["rerank_render"] is False
