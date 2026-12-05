@@ -452,8 +452,11 @@ DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvM
 #   render       DSMAC's map render on the GPU (OpenCV 4.10 remap reproduced bit for bit, 10.4x); with all four on,
 #                inside team4389:mid2-scipy: 10/10 real400 + 30/30 rand42_test400 frames give identical candidates;
 #                real400 10 frames: DSMAC 15.1 -> 3.1 s, candidates 15.5 -> 3.3 s
+#   phasecong    rerank phase congruency after the inverse FFTs, fused (bit-identical M / m / A on 2759 real tiles, 2.0x);
+#                30/30 real400 frames give the identical rerank (order, CFOG peaks, RIFT inliers, cosine), rerank
+#                time -9 % (the CPU threads' CFOG / RIFT now bound it; RERANK_CFOG_GPU_SHARE 0.5-0.75 equal, 1.0 worse)
 # Other GPUs (x86 twin: no sm build shipped) load nothing and keep the Python path.
-KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True, "render": True}
+KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True, "render": True, "phasecong": True}
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                            # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
