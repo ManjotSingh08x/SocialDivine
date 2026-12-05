@@ -33,7 +33,7 @@ code/run serve (online per frame, Jetson Orin NX 15W or x86 GPU, <= 30 s/frame)
 
 | File / Package | Role |
 | :--- | :--- |
-| `code/sd/settings.py` | Frozen defaults (`FINE_SCHEDULE = "t11"`, `T_FAST_TIER = "t11_fast"`), modular `T8`–`T12` / `T11_fast` / `T12_fast` presets, `T_BLOCK_OVERRIDES`, per-kernel `KERNELS` flags, and `SD_OVERRIDES` JSON loader. |
+| `code/sd/settings.py` | Frozen defaults (`FINE_SCHEDULE = "t11"`), modular `T8`–`T12` presets, `T_BLOCK_OVERRIDES`, per-kernel `KERNELS` flags, and `SD_OVERRIDES` JSON loader. |
 | `code/sd/map_proc/` | Standalone parallel map preprocessor: lossless DEFLATE copy, 2-step uint8 pyramid builder, DEM auto-discovery, pre-centred CAEVL tile embedding (`code/preprocess`). |
 | `code/sd/mapsrc.py` | Metric north-up satellite renderer with bounded GeoTIFF (`_DatasetLRU`) and memmap pyramid (`_PyramidLRU`) caches plus bit-identical GPU `render_window` path. |
 | `code/sd/query.py` | In-memory thermal frame reader, undistortion, NaN-safe normalization, and NED north-up projection. |
@@ -48,8 +48,8 @@ code/run serve (online per frame, Jetson Orin NX 15W or x86 GPU, <= 30 s/frame)
 ## Runtime Configuration & Toggles
 
 Production defaults ship directly in `code/sd/settings.py` with **zero `overrides.json` required**:
-- **Default fine tier:** `FINE_SCHEDULE = "t11"` with automatic fast fallback `T_FAST_TIER = "t11_fast"` (zero dev-drone camera calibration).
-- **Optional `T12` / modular overrides:** Pass a JSON path in `SD_OVERRIDES` (or `code/overrides.json`) to switch tiers (`"FINE_SCHEDULE": "t12"` auto-pairs `"t12_fast"`), toggle individual `T_BLOCK_OVERRIDES.*` blocks on any `T8`–`T12` tier, or toggle individual CUDA kernels (`"KERNELS.retrieval"`, `"KERNELS.dsmac_peaks"`, `"KERNELS.dsmac_grad"`, `"KERNELS.render"`, `"KERNELS.phasecong"`, `"KERNELS.rerank_render"`).
+- **Default fine tier:** `FINE_SCHEDULE = "t11"` (zero dev-drone camera calibration; per-step wall-clock admission via `Budget.late()` up to `DEADLINE_S = 29.0 s`).
+- **Optional `T12` / modular overrides:** Pass a JSON path in `SD_OVERRIDES` (or `code/overrides.json`) to switch tiers (`"FINE_SCHEDULE": "t12"`), toggle individual `T_BLOCK_OVERRIDES.*` blocks on any `T8`–`T12` tier, or toggle individual CUDA kernels (`"KERNELS.retrieval"`, `"KERNELS.dsmac_peaks"`, `"KERNELS.dsmac_grad"`, `"KERNELS.render"`, `"KERNELS.phasecong"`, `"KERNELS.rerank_render"`).
 - **Default verified kernels (`sm_87`):** `retrieval`, `dsmac_peaks`, `dsmac_grad`, `render`, and `phasecong` are `True` (all bit-identical); `rerank_render` is `False` by default (toggleable).
 
 ## Answering Rule

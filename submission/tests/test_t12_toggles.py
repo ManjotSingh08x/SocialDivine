@@ -30,19 +30,14 @@ from sd import ttiers  # noqa: E402
 
 def test_default_remains_t11_plus_and_t12_presets_valid():
     assert settings.FINE_SCHEDULE == "t11"
-    assert settings.T_FAST_TIER == "t11_fast"
+    assert not hasattr(settings, "T_FAST_TIER")
+    assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12"}
     for k_on in ("retrieval", "dsmac_peaks", "dsmac_grad", "render", "phasecong"):
         assert settings.KERNELS[k_on] is True
     assert settings.KERNELS["rerank_render"] is False
 
-    assert settings.resolve_fast_tier("t11") == "t11_fast"
-    assert settings.resolve_fast_tier("t11_fast") == "t11_fast"
-    assert settings.resolve_fast_tier("t12") == "t12_fast"
-    assert settings.resolve_fast_tier("t12_fast") == "t12_fast"
-    assert settings.resolve_fast_tier("t9") is None
-
     # T8..T11 have all T12 pipeline blocks OFF by default
-    for t in ("t8", "t9", "t10", "t11", "t11_fast"):
+    for t in ("t8", "t9", "t10", "t11"):
         cfg = settings.resolve_tier_config(t)
         assert cfg["b1_dsmac_border_erode"] is False
         assert cfg["b2_dsmac_sweep_k"] == 1
@@ -73,16 +68,6 @@ def test_default_remains_t11_plus_and_t12_presets_valid():
     assert c12["opt_rc_qfeat_cache"] is True
     assert c12["s1_k"] == 24
     assert c12["s2b_k_tail_max"] == 28
-
-    # T12_FAST trims sweep_k=5, drops quads, trims s1/s2b, caps b6_max_try=2
-    c12f = settings.resolve_tier_config("t12_fast")
-    assert c12f["b1_dsmac_border_erode"] is True
-    assert c12f["b2_dsmac_sweep_k"] == 5
-    assert c12f["b3_coarse_flatfield"] is True
-    assert c12f["b4_flyable_dem_agl"] is True
-    assert c12f["s2c_enabled"] is False and c12f["s2d_enabled"] is False
-    assert c12f["s1_k"] == 16 and c12f["s2b_k_tail_max"] == 20
-    assert c12f["b6_max_try"] == 2
 
 
 def test_sd_overrides_composes_arbitrary_t8_to_t12_hybrids(tmp_path, monkeypatch):
@@ -124,7 +109,6 @@ def test_sd_overrides_composes_arbitrary_t8_to_t12_hybrids(tmp_path, monkeypatch
         assert cfg3["b3_coarse_flatfield"] is False
         assert cfg3["b6_stage2e_orient_rc"] is False
         assert cfg3["b2_dsmac_sweep_k"] == 1
-        assert s3.resolve_fast_tier() == "t12_fast"
 
         # Unknown key inside T_BLOCK_OVERRIDES fails loudly
         ov.write_text(json.dumps({"T_BLOCK_OVERRIDES.no_such_block": True}))
