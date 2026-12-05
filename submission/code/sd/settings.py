@@ -516,6 +516,8 @@ HH_RIFT_WORKERS = 3                  # processes for RIFT keypoints / descriptor
 HH_MMAP = True                       # stores memory-mapped (False: loaded into RAM, 2 x 1.46 GB on the full map)
 HH_CHECK_WEIGHTS = True              # refuse a store built with another checkpoint (sha256 in hh_manifest.json)
 
+RERANK_PROCS = 0                     # > 0: RIFT and the CPU CFOG share in this many worker processes (sd/rerank_procs.py,
+                                     # shared memory) instead of the RERANK_WORKERS threads, which held the GIL
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
@@ -646,8 +648,11 @@ DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvM
 #   render       DSMAC's map render on the GPU (OpenCV 4.10 remap reproduced bit for bit, 10.4x); with all four on,
 #                inside team4389:mid2-scipy: 10/10 real400 + 30/30 rand42_test400 frames give identical candidates;
 #                real400 10 frames: DSMAC 15.1 -> 3.1 s, candidates 15.5 -> 3.3 s
+#   phasecong    rerank phase congruency after the inverse FFTs, fused (bit-identical M / m / A on 2759 real tiles, 2.0x);
+#                30/30 real400 frames give the identical rerank (order, CFOG peaks, RIFT inliers, cosine), rerank
+#                time -9 % (the CPU threads' CFOG / RIFT now bound it; RERANK_CFOG_GPU_SHARE 0.5-0.75 equal, 1.0 worse)
 # Other GPUs (x86 twin: no sm build shipped) load nothing and keep the Python path.
-KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True, "render": True}
+KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True, "render": True, "phasecong": True}
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                            # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness
