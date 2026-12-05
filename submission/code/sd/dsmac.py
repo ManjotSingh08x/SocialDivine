@@ -150,20 +150,37 @@ class DSMAC:
         self.device = pick_device(device) if isinstance(device, str) else device
         self.cancel = cancel          # threading.Event from Localiser (code/run's hard deadline)
 
-    def __call__(self, q, g, lat_sc, lon_sc, k):
-        """Top k DSMAC peaks over the search disc at level g: ([(lat, lon, score)] best first, info)."""
+    def __call__(self, q, g, lat_sc, lon_sc, k, *, erode_border=False, sweep_k=1, max_disc_px=None,
+                 export_global_peaks=False):
+        """Top k DSMAC peaks over the search disc at level g: ([(lat, lon, score)] best first, info).
+
+        When `erode_border=False` and `sweep_k == 1` (default for T8..T11), runs verbatim `orient_scores`.
+        When `erode_border=True` or `sweep_k > 1` (T12 B1/B2), runs scale-adaptive erosion and OPT-4
+        single-buffer FFT sweep while preserving all CUDA kernels (`render`, `dsmac_grad`, `dsmac_peaks`).
+        """
+        from . import t12_ops
+        pairs = t12_ops.SWEEP_GRIDS.get(int(sweep_k), t12_ops.SWEEP_GRIDS[1])
+        use_t12 = bool(erode_border or len(pairs) > 1)
         gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD))
         tile_m = settings.TILE_PX * float(g)
         ce, cn = q["centre_offset_m"]
         R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
+        if max_disc_px is not None and max_disc_px > 0 and len(pairs) > 1:
+            gsd_c = max(gsd_c, (2.0 * R) / float(max_disc_px))
 
         def run(dev, im, vl, tpl, vt):
             t = lambda a: (a.to(dev, torch.float32) if torch.is_tensor(a)  # noqa: E731
                            else torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev))
-            return orient_scores(t(im), t(vl), t(tpl), t(vt))
+            if not use_t12:
+                s_map, vf = orient_scores(t(im), t(vl), t(tpl), t(vt))
+                return s_map, vf, None
+            ts_np, m_np = t12_ops.build_sweep_templates(tpl, vt, pairs, erode_border=bool(erode_border))
+            return t12_ops.orient_scores_sweep_opt(
+                t(im), t(vl), [t(x) for x in ts_np], t(m_np), return_best_idx=(len(pairs) > 1)
+            )
 
         gpu_render = self.device.type == "cuda" and kernels.enabled("render")
-        S = vfrac = None
+        S = vfrac = best_idx = None
         th = tw = S_px = 0
         for attempt in range(2):
             T, Vt = template(q, gsd_c)
@@ -181,7 +198,7 @@ class DSMAC:
             if not bool(val.any()) or not Vt.any() or (self.cancel is not None and self.cancel.is_set()):
                 return [], {"dsmac_peaks": 0}
             try:
-                S, vfrac = run(self.device, img, val, T, Vt)
+                S, vfrac, best_idx = run(self.device, img, val, T, Vt)
                 break
             except torch.OutOfMemoryError:
                 # Never fall back to a 15-60 s CPU FFT on Jetson: retry once on GPU at 1.5x coarser GSD, else skip.
@@ -200,11 +217,37 @@ class DSMAC:
         north = (S_px / 2 - (yy + th / 2)) * gsd_c
         ok = (vfrac >= MIN_VALID) & (east * east + north * north <= R * R)
         pk = peaks(S, ok, 0.5 * tile_m / gsd_c, k)
+        if not pk:
+            return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
         e = np.array([float(east[0, x]) for _, x in pk])
         n = np.array([float(north[y, 0]) for y, _ in pk])
         lat, lon = geo.local_to_latlon(e, n, lat_sc, lon_sc)
-        out = [(float(a), float(b), float(S[y, x])) for (y, x), a, b in zip(pk, np.atleast_1d(lat), np.atleast_1d(lon))]
-        return out, {"dsmac_peaks": len(out), "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
+        lat_1d, lon_1d = np.atleast_1d(lat), np.atleast_1d(lon)
+        out = [(float(a), float(b), float(S[y, x])) for (y, x), a, b in zip(pk, lat_1d, lon_1d)]
+        dinfo = {"dsmac_peaks": len(out), "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
+        if use_t12:
+            dinfo["dsmac_sweep_k"] = int(len(pairs))
+        if export_global_peaks:
+            from .render_compare_pnp import wgs84_local_to_latlon
+            from .ttiers import geodesic_m
+            global_uav = []
+            max_r = float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M)
+            for (y, x), la_f, lo_f in zip(pk, lat_1d, lon_1d):
+                u_la, u_lo = wgs84_local_to_latlon(-ce, -cn, float(la_f), float(lo_f))
+                if geodesic_m(u_la, u_lo, lat_sc, lon_sc) <= max_r:
+                    ti = int(best_idx[y, x].item()) if best_idx is not None else 0
+                    y_best, s_best = pairs[ti]
+                    global_uav.append({
+                        "score": float(S[y, x]),
+                        "fp_lat": float(la_f),
+                        "fp_lon": float(lo_f),
+                        "uav_lat": float(u_la),
+                        "uav_lon": float(u_lo),
+                        "yaw_off_deg": float(y_best),
+                        "scale_off": float(s_best),
+                    })
+            dinfo["global_peaks_uav"] = global_uav[:8]
+        return out, dinfo
 
 
 def interleave(base, extra, k, tile_m, lat0, lon0):
