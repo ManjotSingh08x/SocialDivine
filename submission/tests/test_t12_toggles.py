@@ -28,8 +28,8 @@ from sd import ttiers  # noqa: E402
 
 # ---- 1. Tier Presets & T_BLOCK_OVERRIDES Resolution ------------------------------------------------
 
-def test_default_remains_t11_plus_and_t12_presets_valid():
-    assert settings.FINE_SCHEDULE == "t11"
+def test_default_is_t13_and_t12_presets_valid():
+    assert settings.FINE_SCHEDULE == "t13"
     assert not hasattr(settings, "T_FAST_TIER")
     assert set(settings.T_TIERS) == {"t8", "t9", "t10", "t11", "t12", "t13"}
     for k_on in ("retrieval", "dsmac_peaks", "dsmac_grad", "render", "phasecong"):
