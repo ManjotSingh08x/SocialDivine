@@ -97,9 +97,11 @@ python3 harness/evaluate.py --submission <team_dir> --preprocess pre/ --map <map
 - **Measured** (`team4389:x86`, RTX 5070 Ti 16 GB, 32-core host, dev map of 7 Cartosat-3 PAN scenes, kit form,
   harness wall clock): 625 s with the GPU to itself; 955 s while the GPU was shared with other jobs. Output
   4,776,297,812 bytes (4.78 GB) in both runs. Stages: overview pyramids, then CAEVL tile embedding over 13 GSD levels.
+- **Expected on the GPU evaluation server** (Blackwell 16 GB, 12 CPU cores; SPEC v3 section 4): about 10–15 min and
+  about 5 GB of output for a map like the dev map. This is an estimate, not a measurement on the server: the 625 s
+  above, scaled for 12 instead of 16 CPU workers. Time and size grow with map area (not measured beyond the dev map).
 - **Resources:** one CUDA GPU; CPU embedding workers are capped at `os.cpu_count()` (16 used on the test host,
-  12 on the 12-core GPU server, so expect a somewhat longer run there). Disk: about 4.8 GB of output for the dev
-  map; time and size grow with map area (not measured beyond the dev map).
+  12 on the GPU server). No network. The log is written to `<artefacts>/preprocess.log`.
 
 Without Docker (local / GPU verification), set `SD_MAP`, `SD_MODELS`, `SD_PREPROCESS`, `SD_IMAGES` (and optionally `SD_OVERRIDES`), and run unit/regression tests:
 
