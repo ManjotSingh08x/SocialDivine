@@ -1258,14 +1258,16 @@ def run_b6_stage2e_orient_rc(
 # ---------------------------------------------------------------------------
 
 def set_kernel_mode(enabled: bool) -> Dict[str, Any]:
-    """Toggle all 4 sd.kernels (retrieval, dsmac_peaks, dsmac_grad, render) cleanly and return telemetry."""
+    """Toggle all proven faster sd.kernels (retrieval, dsmac_peaks, dsmac_grad, render, phasecong) cleanly."""
     en = bool(enabled)
-    all_keys = ("retrieval", "dsmac_peaks", "dsmac_grad", "render")
+    proven_keys = ("retrieval", "dsmac_peaks", "dsmac_grad", "render", "phasecong")
     if hasattr(settings, "KERNELS") and isinstance(settings.KERNELS, dict):
-        for k_name in all_keys:
+        for k_name in list(settings.KERNELS.keys()):
+            settings.KERNELS[k_name] = False
+        for k_name in proven_keys:
             settings.KERNELS[k_name] = en
     else:
-        settings.KERNELS = {k_name: en for k_name in all_keys}
+        settings.KERNELS = {k_name: en for k_name in proven_keys}
     loaded = False
     arch = None
     err = None
@@ -1285,6 +1287,7 @@ def set_kernel_mode(enabled: bool) -> Dict[str, Any]:
         "dsmac_peaks_active": bool(en and loaded),
         "dsmac_grad_active": bool(en and loaded),
         "render_active": bool(en and loaded),
+        "phasecong_active": bool(en and loaded),
         "error": err,
     }
 
