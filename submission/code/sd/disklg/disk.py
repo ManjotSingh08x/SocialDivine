@@ -206,7 +206,7 @@ class DISK(nn.Module):
             The pretrained model.
 
         """
-        # vendored (SocialDivine): offline, checkpoint is a local path to depth-save.pth / epipolar-save.pth
+        # vendored: offline, checkpoint is a local path to depth-save.pth / epipolar-save.pth
         if device is None:
             device = torch.device("cpu")
         pretrained_dict = torch.load(checkpoint, map_location=device, weights_only=False)

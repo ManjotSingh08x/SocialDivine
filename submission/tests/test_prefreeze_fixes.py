@@ -241,11 +241,11 @@ def test_m1_query_fnum_nan_and_float_tiff_nan(tmp_path):
     assert not vm.flags.writeable
 
     # Float TIFF with NaN pixel should not zero out the entire normalized frame
-    import tifffile
+    import cv2  # in the team image; tifffile is not
     img = np.linspace(100.0, 200.0, 64 * 64, dtype=np.float32).reshape(64, 64)
     img[32, 32] = float("nan")
     p = tmp_path / "f32_nan.tif"
-    tifffile.imwrite(str(p), img)
+    assert cv2.imwrite(str(p), img)
     meta = {
         "cam_fx": "200", "cam_fy": "200", "cam_cx": "32", "cam_cy": "32",
         "cam_k1": "0", "cam_k2": "0", "cam_p1": "0", "cam_p2": "0", "cam_k3": "0",
