@@ -127,7 +127,8 @@ def _init_distributed() -> Tuple[int, int, int, torch.device]:
         else:
             device = torch.device("cpu")
         if not dist.is_initialized():
-            dist.init_process_group(backend=backend)
+            from datetime import timedelta
+            dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
         return rank, local_rank, world_size, device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return 0, 0, 1, device

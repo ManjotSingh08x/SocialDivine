@@ -424,6 +424,22 @@ class HandcraftedReranker:
                                n_feat=n_tiles, n_orient=P["cfog_orients"])
             atexit.register(self.procs.close)
 
+    def close(self):
+        if self.procs is not None:
+            try:
+                self.procs.close()
+            finally:
+                self.procs = None
+        if self.rpool is not None:
+            try:
+                self.rpool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        try:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
     def _pc(self, grays, valids):
         return phase_congruency_torch(grays, valids, self.device, P["rift_scales"], P["rift_orients"],
                                       fast=bool(settings.RERANK_PC_FAST))
@@ -443,10 +459,12 @@ class HandcraftedReranker:
             maps = self._local.maps = self.maps.clone()
         return self._tile(lat, lon, g, maps)
 
-    def __call__(self, q, g, cands):
+    def __call__(self, q, g, cands, deadline=None):
         """(cands reordered, info). cands: [(lat, lon, cosine)] in cosine order, as Localiser.candidates."""
         t0 = time.time()
         t_end = t0 + settings.RERANK_BUDGET_S
+        if deadline is not None:
+            t_end = min(t_end, float(deadline))
         n = len(cands)
         if n < 2:
             return cands, {"rerank_n": n}
@@ -510,12 +528,23 @@ class HandcraftedReranker:
         def drain(batches):
             t = time.time()
             for idx, ng, Tf, tin in batches:
+                if self.cancel is not None and self.cancel.is_set():
+                    for i in idx[ng:]:
+                        f = cfut.pop(i, None)
+                        if f is not None and not f.cancel():
+                            try:
+                                f.result()
+                            except Exception:
+                                pass
+                    continue
                 for i in idx[ng:]:
                     r = cfut.pop(i).result()
                     if use_procs:
                         s_ = slot_of[i]
                         r = (a["feat"][s_].copy(), a["inner"][s_].copy()) if r[1] else None
                     feats[i] = r
+                if self.cancel is not None and self.cancel.is_set():
+                    continue
                 cpu = [i for i in idx[ng:] if feats[i] is not None]
                 Ts, Ms = ([Tf], [tin]) if ng else ([], [])
                 if cpu:
@@ -532,71 +561,99 @@ class HandcraftedReranker:
                 if i not in rfut:
                     rfut[i] = self.rpool.submit(self._tile_thread, cands[i][0], cands[i][1], g)
 
-        prefetch(0)
-        for b in range(0, n, B):   # phase congruency of a batch on the GPU while the CPU threads work on the last
-            if stop():
-                break
-            idx = list(range(b, min(b + B, n)))
-            t = time.time()
-            prefetch(b + B)
-            for i in idx:
-                tiles[i] = rfut.pop(i).result() if i in rfut else self._tile(cands[i][0], cands[i][1], g)
-            grays, valids = np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])
-            if use_procs:                       # the batch's tiles into their shared-memory slots (b .. b + len)
-                a["gray"][b:b + len(idx)] = grays
-                a["valid"][b:b + len(idx)] = valids
-            tm["render"] += time.time() - t
-            if use_cfog and ncc is None:
-                ncc = TorchNCC(Qf, qin, *grays.shape[1:], self.device, P["min_overlap"])
-            ng = int(round(share * len(idx)))
-            if pipe:
-                if use_procs:
-                    for i in idx[ng:]:
-                        slot_of[i] = len(slot_of)
-                        cfut[i] = pr.pool.submit(_rp_cfog, i, slot_of[i], P["cfog_orients"], P["cfog_sigma"], t_end)
-                else:
-                    cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
-            t = time.time()
-            pcs = self._pc(grays, valids) if use_rift else [None] * len(idx)
-            tm["pc"] += time.time() - t
-            if use_procs and not cpu_split:
-                for i, pc in zip(idx, pcs):
-                    a["M"][i], a["m"][i], a["mim"][i] = pc
-                    futs.append(pr.pool.submit(_rp_rift, i, nq, P["rift_tol"], P["rift_orients"], P["rift_patch"],
-                                               t_end))
-            else:
-                futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
-            Tf = tin = None
-            if ng:                 # CFOG features (+ NCC if all on the GPU) while the threads do the batch's RIFT
+        try:
+            prefetch(0)
+            for b in range(0, n, B):   # phase congruency of a batch on the GPU while the CPU threads work on the last
+                if stop():
+                    break
+                idx = list(range(b, min(b + B, n)))
                 t = time.time()
-                Tf, tin = cfog_features_torch(grays[:ng], valids[:ng], self.device, P["cfog_orients"],
-                                              P["cfog_sigma"], dtype=dt_feat)
-                if not pipe:
-                    cfog[idx] = ncc.peak(Tf, tin)
-                tm["cfog"] += time.time() - t
-            if pipe:
-                drain(pending)
-                pending = [(idx, ng, Tf, tin)]
-        for f in rfut.values():
-            f.cancel()
-        drain(pending)
-        for i in list(cfut):        # tasks of batches never drained (the loop stopped early): none may outlive the frame
-            f = cfut.pop(i)
-            if not f.cancel():
-                f.result()
-        t = time.time()
-        if use_procs and self.cancel is not None and self.cancel.is_set():
+                prefetch(b + B)
+                for i in idx:
+                    tiles[i] = rfut.pop(i).result() if i in rfut else self._tile(cands[i][0], cands[i][1], g)
+                grays, valids = np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])
+                if use_procs:                       # the batch's tiles into their shared-memory slots (b .. b + len)
+                    a["gray"][b:b + len(idx)] = grays
+                    a["valid"][b:b + len(idx)] = valids
+                tm["render"] += time.time() - t
+                if use_cfog and ncc is None:
+                    ncc = TorchNCC(Qf, qin, *grays.shape[1:], self.device, P["min_overlap"])
+                ng = int(round(share * len(idx)))
+                if pipe:
+                    if use_procs:
+                        for i in idx[ng:]:
+                            slot_of[i] = len(slot_of)
+                            cfut[i] = pr.pool.submit(_rp_cfog, i, slot_of[i], P["cfog_orients"], P["cfog_sigma"], t_end)
+                    else:
+                        cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
+                t = time.time()
+                pcs = self._pc(grays, valids) if use_rift else [None] * len(idx)
+                tm["pc"] += time.time() - t
+                if use_procs and not cpu_split:
+                    for i, pc in zip(idx, pcs):
+                        a["M"][i], a["m"][i], a["mim"][i] = pc
+                        futs.append(pr.pool.submit(_rp_rift, i, nq, P["rift_tol"], P["rift_orients"], P["rift_patch"],
+                                                   t_end))
+                else:
+                    futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
+                Tf = tin = None
+                if ng:                 # CFOG features (+ NCC if all on the GPU) while the threads do the batch's RIFT
+                    t = time.time()
+                    Tf, tin = cfog_features_torch(grays[:ng], valids[:ng], self.device, P["cfog_orients"],
+                                                  P["cfog_sigma"], dtype=dt_feat)
+                    if not pipe:
+                        cfog[idx] = ncc.peak(Tf, tin)
+                    tm["cfog"] += time.time() - t
+                if pipe:
+                    drain(pending)
+                    pending = [(idx, ng, Tf, tin)]
+            for i in list(rfut):
+                f = rfut.pop(i)
+                if not f.cancel():
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+            drain(pending)
+            for i in list(cfut):        # tasks of batches never drained (the loop stopped early): none may outlive the frame
+                f = cfut.pop(i)
+                if not f.cancel():
+                    f.result()
+            t = time.time()
+            if use_procs and self.cancel is not None and self.cancel.is_set():
+                for f in futs:
+                    f.cancel()
             for f in futs:
-                f.cancel()
-        for f in futs:
-            if f.cancelled():
-                continue
-            r = f.result()
-            i, feat, inl = r if len(r) == 3 else (r[0], None, r[1])
-            rift[i] = inl
-            if cpu_split:
-                feats[i] = feat
-        tm["wait"] += time.time() - t
+                if f.cancelled():
+                    continue
+                r = f.result()
+                i, feat, inl = r if len(r) == 3 else (r[0], None, r[1])
+                rift[i] = inl
+                if cpu_split:
+                    feats[i] = feat
+            tm["wait"] += time.time() - t
+        finally:
+            # Guarantee no render/CFOG/RIFT future outlives this frame on exception or early cancel.
+            for i in list(rfut):
+                f = rfut.pop(i)
+                if not f.cancel():
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+            for i in list(cfut):
+                f = cfut.pop(i)
+                if not f.cancel():
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+            for f in futs:
+                if not f.done() and not f.cancel():
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
         if cpu_split:
             t = time.time()
             done = [i for i in range(n) if feats[i] is not None]

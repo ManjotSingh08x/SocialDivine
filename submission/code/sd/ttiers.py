@@ -114,7 +114,7 @@ def match_preextracted_disk(matcher, q_feat, s_feat, filter_threshold=0.10):
 
 def prepare_modes(q, use_fast=False):
     """(K, valid, und, modes) = his prepare_undistorted_modes on the frame query.prepare already undistorted."""
-    if use_fast or q.get("ff_norm") is not None:
+    if use_fast:
         from . import t12_ops
         return t12_ops.prepare_modes_fast(q)
     K, valid, und = q["K"], q["und_valid"], q["und"]
@@ -442,6 +442,15 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
     lat_sc, lon_sc = float(lat_sc), float(lon_sc)
     holder = {"cfg": cfg, "fast": False}
 
+    if budget.cancel is not None and budget.cancel.is_set():
+        return {
+            "answered": False, "stage": "cancelled", "cand_idx": -1, "inliers": 0,
+            "reproj_px": float("nan"), "used_rc": False,
+            "ops": {k: 0 for k in ("qprep", "render_std", "feat_065", "feat_10", "feat_15",
+                                   "lg_065", "lg_10", "lg_15", "rc_dual", "rc_dual_up20")},
+            "wall_s": 0.0, "fast": False, "refused": list(budget.refused),
+        }
+
     if "K" not in fcache:
         t = time.time()
         if getattr(cfg, "opt_shared_flatfield_cache", False):
@@ -588,7 +597,15 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         for ci, cm in enumerate(corner_masks):
             if cm.mean() < MIN_CROP_VALID:
                 s_feats[ci] = None
-        m_outs = matcher.match_feats_batch(q_feat, s_feats, filter_threshold=ft, amp=_sd_settings.T_DISK_AMP)
+        try:
+            m_outs = matcher.match_feats_batch(q_feat, s_feats, filter_threshold=ft, amp=_sd_settings.T_DISK_AMP)
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                return None  # clean OOM fallback to B=1 per-corner loop
+            raise
         dt = time.time() - t
         if up <= 0.75:
             ops["feat_065"] += 1
@@ -599,7 +616,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         else:
             ops["feat_15"] += 1
             ops["lg_15"] += 4
-        budget.took(_match_kind(up), dt / 4.0)
+        budget.took("match_quad", dt)
         mark("t_" + crop_tag, t)
 
         results = []
@@ -918,28 +935,30 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
 
     cfg = C()
     # ---- STAGE 1: 1.0x raw north-up, k = 1..s1_k ----
-    qp_s1, _ = _ensure_qprep("raw", 1.0)
-    gd_s1 = qp_s1["geo_d"]
     s1_cands = cands_latlon[: cfg.s1_k]
     s1_outs = []
-    for idx, (la, lo) in enumerate(s1_cands):
-        if not _start("stage1", 1.0):
-            break
-        ck1 = (round(la, 7), round(lo, 7))
-        if ck1 not in fcache["s1_crops"]:
-            t = time.time()
-            fcache["s1_crops"][ck1] = maps.render(float(la), float(lo), gd_s1["g_m"], gd_s1["wc"], gd_s1["hc"])
-            mark("t_render", t)
-        res, detail, geo_d = _match_nu(
-            "s1", "raw", 1.0, la, lo, ft=0.10,
-            crop_override=fcache["s1_crops"][ck1], is_fresh_render=True,
-        )
-        s1_outs.append((idx, la, lo, res, detail, geo_d))
-        if int(res["fail"]) == 0 and int(res["inliers"]) >= cfg.s1_thr and math.isfinite(res["est_lat"]):
-            p1, R_i, z_asl = _pass1(res, detail, geo_d, _get_nu("raw")["info"], K, la, lo, yaw_i, pitch_i, roll_i, alt_i, dem, cfg)
-            out = _verify_and_refine("stage1", idx, p1, R_i, z_asl, require_double_lock=False)
-            if out is not None:
-                return _fin(out)
+    gd_s1 = None
+    if s1_cands and _start("stage1", 1.0):
+        qp_s1, _ = _ensure_qprep("raw", 1.0)
+        gd_s1 = qp_s1["geo_d"]
+        for idx, (la, lo) in enumerate(s1_cands):
+            if idx > 0 and not _start("stage1", 1.0):
+                break
+            ck1 = (round(la, 7), round(lo, 7))
+            if ck1 not in fcache["s1_crops"]:
+                t = time.time()
+                fcache["s1_crops"][ck1] = maps.render(float(la), float(lo), gd_s1["g_m"], gd_s1["wc"], gd_s1["hc"])
+                mark("t_render", t)
+            res, detail, geo_d = _match_nu(
+                "s1", "raw", 1.0, la, lo, ft=0.10,
+                crop_override=fcache["s1_crops"][ck1], is_fresh_render=True,
+            )
+            s1_outs.append((idx, la, lo, res, detail, geo_d))
+            if int(res["fail"]) == 0 and int(res["inliers"]) >= cfg.s1_thr and math.isfinite(res["est_lat"]):
+                p1, R_i, z_asl = _pass1(res, detail, geo_d, _get_nu("raw")["info"], K, la, lo, yaw_i, pitch_i, roll_i, alt_i, dem, cfg)
+                out = _verify_and_refine("stage1", idx, p1, R_i, z_asl, require_double_lock=False)
+                if out is not None:
+                    return _fin(out)
 
     # Stage 1 zero-cost post-check: B_INSIDE (ratio guard OFF when min_ratio <= 0, relies on Block 8 veto!)
     inls_s1 = [int(x[3]["inliers"]) if int(x[3]["fail"]) >= 0 else 0 for x in s1_outs]
@@ -983,7 +1002,9 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     return _fin(out)
 
     # ---- BLOCK 2 (Stage 2a): 0.65x zoom-out reusing S1 crops & cached crop DISK (T9, T10) ----
-    if cfg.s2a_enabled:
+    if cfg.s2a_enabled and cands_latlon and _start("stage2a_ff065", cfg.s2a_scale):
+        if gd_s1 is None:
+            gd_s1 = _get_geo(1.0)
         qp_2a, _ = _ensure_qprep("ff_clahe", cfg.s2a_scale)
         gd_065 = qp_2a["geo_d"]
         wc6, hc6 = gd_065["wc"], gd_065["hc"]
@@ -1048,17 +1069,18 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
     w_fp_m = float(alt_i) * float(q_val.shape[1]) / max(float(K[0, 0]), 1.0)
     s2cd_gate_ok = (w_fp_m >= s2cd_min_fp) if s2cd_min_fp > 0.0 else (alt_i >= s2cd_min_alt)
 
-    def _start_quad(where, up, la, lo, sh_frac):
-        ck_q, _ = _quad_cache_key(la, lo, up, sh_frac)
-        if ck_q not in fcache["quad_patches"]:
-            return not budget.late(where + ":render", "render_quad", _match_kind(up), "rc")
-        return _start(where, up)
-
     use_bigpatch_batch = bool(
         getattr(cfg, "quad_bigpatch_batch", False)
         and hasattr(matcher, "extract_bigpatch_corners")
         and hasattr(matcher, "match_feats_batch")
     )
+
+    def _start_quad(where, up, la, lo, sh_frac):
+        ck_q, _ = _quad_cache_key(la, lo, up, sh_frac)
+        m_cost = "match_quad" if use_bigpatch_batch else _match_kind(up)
+        if ck_q not in fcache["quad_patches"]:
+            return not budget.late(where + ":render", "render_quad", m_cost, "rc")
+        return not budget.late(where, m_cost, "rc")
 
     if cfg.s2c_enabled and s2cd_gate_ok:
         stop_c = False

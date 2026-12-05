@@ -284,7 +284,7 @@ class DiskLG:
         """Config I single-pass Big-Patch 1x DISK: run the U-Net ONCE on the big quad patch, gather descriptors at
         integer keypoints, and slice top-max_kp features per corner (x0, y0, cw, ch) in corner-local coordinates.
         Returns None if oversized/OOM so caller falls back cleanly to per-corner extraction."""
-        if img is None or mask is None or not np.any(mask):
+        if img is None or mask is None or int((mask & np.isfinite(img)).sum()) < 64:
             return [None] * len(corners_xywh)
         H, W = img.shape
         if max(H, W) > int(max_big_side):
@@ -308,6 +308,8 @@ class DiskLG:
                 all_xy, all_sc, all_d = all_xy[vmask], all_sc[vmask], all_d[vmask]
             else:
                 all_d = torch.zeros((0, 128), device=x.device, dtype=torch.float32)
+        except ValueError:
+            return [None] * len(corners_xywh)
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
                 if self.device.type == "cuda":
@@ -363,7 +365,7 @@ class DiskLG:
         lg = self.lg_full
         old_ft, old_mp = float(lg.conf.filter_threshold), lg.conf.mp
         lg.conf.filter_threshold = float(filter_threshold)
-        lg.conf.mp = bool(amp)
+        lg.conf.mp = bool(amp and self.device.type == "cuda")
         try:
             for _n, idxs in groups.items():
                 B = len(idxs)
@@ -408,7 +410,7 @@ class DiskLG:
         lg = self.lg_full
         old_ft, old_mp = float(lg.conf.filter_threshold), lg.conf.mp
         lg.conf.filter_threshold = float(filter_threshold)
-        lg.conf.mp = bool(amp)
+        lg.conf.mp = bool(amp and self.device.type == "cuda")
         try:
             with torch.inference_mode(), self._amp(amp):
                 r = lg({"image0": q, "image1": s})

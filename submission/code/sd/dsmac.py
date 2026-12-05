@@ -159,13 +159,16 @@ class DSMAC:
         single-buffer FFT sweep while preserving all CUDA kernels (`render`, `dsmac_grad`, `dsmac_peaks`).
         """
         from . import t12_ops
-        pairs = t12_ops.SWEEP_GRIDS.get(int(sweep_k), t12_ops.SWEEP_GRIDS[1])
+        sk = int(sweep_k)
+        if sk not in t12_ops.SWEEP_GRIDS:
+            raise ValueError(f"unsupported DSMAC sweep_k={sweep_k!r}; expected one of {sorted(t12_ops.SWEEP_GRIDS)}")
+        pairs = t12_ops.SWEEP_GRIDS[sk]
         use_t12 = bool(erode_border or len(pairs) > 1)
         gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD))
         tile_m = settings.TILE_PX * float(g)
         ce, cn = q["centre_offset_m"]
         R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
-        if max_disc_px is not None and max_disc_px > 0 and len(pairs) > 1:
+        if max_disc_px is not None and max_disc_px > 0:
             gsd_c = max(gsd_c, (2.0 * R) / float(max_disc_px))
 
         def run(dev, im, vl, tpl, vt):
@@ -176,17 +179,17 @@ class DSMAC:
                 return s_map, vf, None
             ts_np, m_np = t12_ops.build_sweep_templates(tpl, vt, pairs, erode_border=bool(erode_border))
             return t12_ops.orient_scores_sweep_opt(
-                t(im), t(vl), [t(x) for x in ts_np], t(m_np), return_best_idx=(len(pairs) > 1)
+                t(im), t(vl), [t(x) for x in ts_np], t(m_np), return_best_idx=(len(pairs) > 1), cancel=self.cancel
             )
 
         gpu_render = self.device.type == "cuda" and kernels.enabled("render")
-        S = vfrac = best_idx = None
+        S = best_idx = east = north = pk = None
         th = tw = S_px = 0
         for attempt in range(2):
             T, Vt = template(q, gsd_c)
             th, tw = T.shape
             S_px = int(math.ceil(2 * R / gsd_c)) + max(th, tw)
-            img = val = None
+            img = val = vfrac = ok = None
             if gpu_render:   # KERNELS["render"]: bit-identical to maps.render (tests/test_kernels_render.py)
                 try:
                     img, val = self.maps.render_gpu(lat_sc, lon_sc, gsd_c, S_px, S_px, self.device)
@@ -199,24 +202,32 @@ class DSMAC:
                 return [], {"dsmac_peaks": 0}
             try:
                 S, vfrac, best_idx = run(self.device, img, val, T, Vt)
+                img = val = None
+                if S is None or vfrac is None:
+                    return [], {"dsmac_peaks": 0, "dsmac_cancelled": True}
+                hh, ww = vfrac.shape
+                yy = torch.arange(hh, device=S.device, dtype=torch.float32)[:, None]
+                xx = torch.arange(ww, device=S.device, dtype=torch.float32)[None, :]
+                east = (xx + tw / 2 - S_px / 2) * gsd_c          # footprint-centre offset from the prior, m
+                north = (S_px / 2 - (yy + th / 2)) * gsd_c
+                ok = (vfrac >= MIN_VALID) & (east * east + north * north <= R * R)
+                del vfrac
+                vfrac = None
+                pk = peaks(S, ok, 0.5 * tile_m / gsd_c, k)
+                del ok
+                ok = None
                 break
             except torch.OutOfMemoryError:
                 # Never fall back to a 15-60 s CPU FFT on Jetson: retry once on GPU at 1.5x coarser GSD, else skip.
+                img = val = S = vfrac = best_idx = ok = east = north = pk = None
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 if attempt == 0 and self.device.type == "cuda":
                     gsd_c *= 1.5
                     continue
                 return [], {"dsmac_peaks": 0, "dsmac_oom": True, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
-        if S is None or vfrac is None:
+        if S is None or pk is None:
             return [], {"dsmac_peaks": 0, "dsmac_oom": True}
-        hh, ww = vfrac.shape
-        yy = torch.arange(hh, device=S.device, dtype=torch.float32)[:, None]
-        xx = torch.arange(ww, device=S.device, dtype=torch.float32)[None, :]
-        east = (xx + tw / 2 - S_px / 2) * gsd_c          # footprint-centre offset from the prior, m
-        north = (S_px / 2 - (yy + th / 2)) * gsd_c
-        ok = (vfrac >= MIN_VALID) & (east * east + north * north <= R * R)
-        pk = peaks(S, ok, 0.5 * tile_m / gsd_c, k)
         if not pk:
             return [], {"dsmac_peaks": 0, "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
         e = np.array([float(east[0, x]) for _, x in pk])

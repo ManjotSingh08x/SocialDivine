@@ -36,8 +36,10 @@ def test_default_remains_t11_plus_and_t12_presets_valid():
     assert settings.KERNELS["rerank_render"] is False
 
     assert settings.resolve_fast_tier("t11") == "t11_fast"
+    assert settings.resolve_fast_tier("t11_fast") == "t11_fast"
     assert settings.resolve_fast_tier("t12") == "t12_fast"
-    assert settings.resolve_fast_tier("t9") == "t11_fast"
+    assert settings.resolve_fast_tier("t12_fast") == "t12_fast"
+    assert settings.resolve_fast_tier("t9") is None
 
     # T8..T11 have all T12 pipeline blocks OFF by default
     for t in ("t8", "t9", "t10", "t11", "t11_fast"):
@@ -242,11 +244,11 @@ def test_b4_flyable_dem_agl_modes_and_parity():
     assert float(me2["alt"]) == pytest.approx(float(me2_sb["alt"]))
     assert to2 == pytest.approx(to2_sb)
 
-    # 3. Missing alt_takeoff_pt_dem -> fallback fills disc median elevation, keeps alt_raw
+    # 3. Missing alt_takeoff_pt_dem -> stay datum-free (None) to avoid hilly-terrain altitude bias
     m3 = {"alt": "450.0", "lat_sc": "27.5", "lon_sc": "71.5"}
     me3, to3, i3 = t12_ops.apply_b4_flyable_dem_agl(m3, _ConstDem(310.0), 27.5, 71.5, deadband_m=40.0)
-    assert i3["b4_active"] is True and i3["reason"] == "missing_takeoff_fallback"
-    assert float(me3["alt"]) == pytest.approx(450.0) and to3 == pytest.approx(310.0)
+    assert i3["b4_active"] is False and i3["reason"] == "missing_takeoff_datum_free"
+    assert float(me3["alt"]) == pytest.approx(450.0) and to3 is None
 
 
 def test_opt5_qfeat_cache_avoids_duplicate_disk_extracts(monkeypatch):

@@ -18,6 +18,7 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
@@ -164,12 +165,75 @@ class _DatasetLRU:
         self._handles.clear()
 
 
+class _PyramidLRU:
+    """Bounded LRU of memmapped uint8 pyramid .npy arrays to prevent EMFILE on >= 115-scene maps."""
+
+    def __init__(self, max_open=128):
+        self.max_open = max(1, int(max_open))
+        self._lock = threading.Lock()
+        self._maps = OrderedDict()
+
+    def get(self, path):
+        with self._lock:
+            arr = self._maps.get(path)
+            if arr is not None:
+                self._maps.move_to_end(path)
+                return arr
+            arr = np.load(path, mmap_mode="r")
+            self._maps[path] = arr
+            self._maps.move_to_end(path)
+            while len(self._maps) > self.max_open:
+                _, old = self._maps.popitem(last=False)
+                mm = getattr(old, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            return arr
+
+    def close_all(self):
+        with self._lock:
+            for arr in self._maps.values():
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            self._maps.clear()
+
+
+class _LazyPyramid(Mapping):
+    """Dict-like factor -> np.memmap view backed by _PyramidLRU (0 open FDs until accessed)."""
+
+    def __init__(self, factor_paths, lru):
+        self._paths = {int(f): p for f, p in factor_paths.items()}
+        self._lru = lru
+
+    def __getitem__(self, factor):
+        return self._lru.get(self._paths[int(factor)])
+
+    def __iter__(self):
+        return iter(self._paths)
+
+    def __len__(self):
+        return len(self._paths)
+
+    def __contains__(self, factor):
+        try:
+            return int(factor) in self._paths
+        except (TypeError, ValueError):
+            return False
+
+
 class MapSource:
     """One GeoTIFF plus its global stretch and optional uint8 pyramid memmaps (lazy LRU handle)."""
 
-    def __init__(self, path, stretch, pyramid=None, _lru=None):
+    def __init__(self, path, stretch, pyramid=None, _lru=None, _pyr_lru=None):
         self.path = path
         self._lru = _lru
+        self._pyr_lru = _pyr_lru
         self._own_ds = None
         with rasterio.open(path) as ds:
             self.width = int(ds.width)
@@ -181,10 +245,10 @@ class MapSource:
             self.inv = ~ds.transform
             self.bounds_wgs84 = tuple(transform_bounds(self.crs, WGS84, *ds.bounds, densify_pts=21))
         self.stretch = tuple(stretch)
-        self.pyramid = {}
-        for f, p in (pyramid or {}).items():
-            if os.path.isfile(p):
-                self.pyramid[int(f)] = np.load(p, mmap_mode="r")
+        valid_pyr = {int(f): p for f, p in (pyramid or {}).items() if os.path.isfile(p)}
+        if self._pyr_lru is None:
+            self._pyr_lru = _PyramidLRU()
+        self.pyramid = _LazyPyramid(valid_pyr, self._pyr_lru)
 
     @property
     def ds(self):
@@ -283,21 +347,31 @@ class MapSource:
 class MapSet:
     """Collection of MapSource rasters with north-up metric rendering across scene seams."""
 
-    def __init__(self, sources, max_open_files=32):
+    def __init__(self, sources, max_open_files=32, _lru=None, _pyr_lru=None):
         self.sources = sources
-        self._lru = _DatasetLRU(max_open=max_open_files)
+        if _lru is None:
+            existing = next((s._lru for s in self.sources if s._lru is not None), None)
+            _lru = existing if existing is not None else _DatasetLRU(max_open=max_open_files)
+        self._lru = _lru
+        if _pyr_lru is None:
+            existing_p = next((s._pyr_lru for s in self.sources if s._pyr_lru is not None), None)
+            _pyr_lru = existing_p if existing_p is not None else _PyramidLRU()
+        self._pyr_lru = _pyr_lru
         for s in self.sources:
             if s._lru is None:
                 s._lru = self._lru
+            if s._pyr_lru is None:
+                s._pyr_lru = self._pyr_lru
 
     @classmethod
-    def from_index(cls, index, map_dir, preprocess_dir, max_open_files=32):
+    def from_index(cls, index, map_dir, preprocess_dir, max_open_files=32, max_pyr_open=128):
         lru = _DatasetLRU(max_open=max_open_files)
+        pyr_lru = _PyramidLRU(max_open=max_pyr_open)
         out = []
         for m in index["maps"]:
             pyr = {f: os.path.join(preprocess_dir, p) for f, p in m.get("pyramid", {}).items()}
-            out.append(MapSource(os.path.join(map_dir, m["file"]), m["stretch"], pyr, _lru=lru))
-        return cls(out, max_open_files=max_open_files)
+            out.append(MapSource(os.path.join(map_dir, m["file"]), m["stretch"], pyr, _lru=lru, _pyr_lru=pyr_lru))
+        return cls(out, max_open_files=max_open_files, _lru=lru, _pyr_lru=pyr_lru)
 
     def render(self, lat0, lon0, gsd, w, h):
         img = np.zeros((h, w), np.float32)
@@ -580,9 +654,12 @@ def _build_one_pyramid(job):
         try:
             with open(done_path) as f:
                 meta = json.load(f)
-            expected = meta.get("pyramid", {})
-            if meta.get("raw_path") == raw_path and meta.get("requested_factors") == list(factors) and all(
-                os.path.isfile(os.path.join(pyr_dir, os.path.basename(p))) for p in expected.values()
+            expected = meta.get("entry", {}).get("pyramid", {})
+            if (
+                meta.get("raw_path") == raw_path
+                and meta.get("requested_factors") == list(factors)
+                and expected
+                and all(os.path.isfile(os.path.join(pyr_dir, os.path.basename(p))) for p in expected.values())
             ):
                 return idx, meta["entry"], 0.0, True
         except Exception:

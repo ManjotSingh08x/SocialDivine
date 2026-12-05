@@ -1,6 +1,6 @@
 # Installed on top of the starter (torch 2.8.0, torchvision 0.23.0, numpy 1.26.4 and
 # opencv-contrib-python-headless 4.10.0.84 are pinned by the Dockerfile / PIP_CONSTRAINT).
-# Versions match /home/box/uav_env on the Jetson, where the pipeline was verified.
+# Pinned versions verified on the Jetson arm64 and x86 GPU containers.
 transformers==4.57.1
 safetensors==0.8.0
 rasterio==1.4.4

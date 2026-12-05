@@ -13,9 +13,12 @@ code/preprocess writes, because a decimated read of a 0.3 m GeoTIFF
 without overviews touches every source pixel.
 """
 from collections import OrderedDict
+from collections.abc import Mapping
 import json
 import math
+import mmap
 import os
+import threading
 
 import cv2
 import numpy as np
@@ -83,6 +86,81 @@ class _DatasetLRU:
         self._handles.clear()
 
 
+class _PyramidLRU:
+    """Bounded LRU of memmapped uint8 pyramid .npy arrays to prevent EMFILE on >= 115-scene (10,000 km2) maps."""
+
+    def __init__(self, max_open=128):
+        self.max_open = max(1, int(max_open))
+        self._lock = threading.Lock()
+        self._maps = OrderedDict()
+
+    def get(self, path):
+        with self._lock:
+            arr = self._maps.get(path)
+            if arr is not None:
+                self._maps.move_to_end(path)
+                return arr
+            arr = np.load(path, mmap_mode="r")
+            self._maps[path] = arr
+            self._maps.move_to_end(path)
+            while len(self._maps) > self.max_open:
+                _, old = self._maps.popitem(last=False)
+                mm = getattr(old, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            return arr
+
+    def madvise_dontneed(self):
+        dropped = 0
+        with self._lock:
+            for arr in self._maps.values():
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.madvise(mmap.MADV_DONTNEED)
+                        dropped += 1
+                    except (OSError, AttributeError, ValueError):
+                        pass
+        return dropped
+
+    def close_all(self):
+        with self._lock:
+            for arr in self._maps.values():
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            self._maps.clear()
+
+
+class _LazyPyramid(Mapping):
+    """Dict-like factor -> np.memmap view backed by a bounded _PyramidLRU (0 open FDs until accessed)."""
+
+    def __init__(self, factor_paths, lru):
+        self._paths = {int(f): p for f, p in factor_paths.items()}
+        self._lru = lru
+
+    def __getitem__(self, factor):
+        return self._lru.get(self._paths[int(factor)])
+
+    def __iter__(self):
+        return iter(self._paths)
+
+    def __len__(self):
+        return len(self._paths)
+
+    def __contains__(self, factor):
+        try:
+            return int(factor) in self._paths
+        except (TypeError, ValueError):
+            return False
+
+
 def _interp_weights(n, lo=0, hi=None):
     """(hi-lo, CTRL) linear-interpolation weights of output samples lo..hi-1 of linspace(0, CTRL-1, n)."""
     hi = n if hi is None else hi
@@ -113,10 +191,11 @@ class MapSource:
     never exhaust Linux's default `ulimit -n = 1024` across concurrent render threads.
     """
 
-    def __init__(self, path, stretch=None, pyramid=None, pyramid_in_ram=None, _lru=None, _meta=None):
+    def __init__(self, path, stretch=None, pyramid=None, pyramid_in_ram=None, _lru=None, _meta=None, _pyr_lru=None):
         self.path = path
         self.pyramid_paths = dict(pyramid or {})
         self._lru = _lru
+        self._pyr_lru = _pyr_lru
         self._own_ds = None
         if _meta is not None:
             (self.width, self.height, self.bands, self.alpha_idx, self.nodata,
@@ -135,17 +214,20 @@ class MapSource:
                 self.stretch = stretch or compute_stretch(ds, self.bands, self.nodata, alpha_idx=self.alpha_idx)
         use_ram = settings.PYRAMID_IN_RAM if pyramid_in_ram is None else bool(pyramid_in_ram)
         self.pyramid_in_ram = use_ram
-        self.pyramid = {}  # factor -> (H/f, W/f) uint8 (np.memmap, or in RAM); 0 = no data, 1..255 = 0..1
-        for f, p in (pyramid or {}).items():
-            if os.path.isfile(p):
-                if use_ram:
-                    # the same bytes, read once at start-up: a render never waits on a page fault into the file
-                    # (Orin: single NVMe reads stalled 20-24 s inside the pyramid memmap, sd/hostmem.py)
-                    self.pyramid[int(f)] = np.load(p)
-                    from .hostmem import drop_file_cache
-                    drop_file_cache([p])                 # the copy in RAM replaces the page-cache copy
-                else:
-                    self.pyramid[int(f)] = np.load(p, mmap_mode="r")
+        valid_pyr = {int(f): p for f, p in (pyramid or {}).items() if os.path.isfile(p)}
+        self._valid_pyramid_paths = valid_pyr
+        if use_ram:
+            self.pyramid = {}  # factor -> (H/f, W/f) uint8 in RAM; 0 = no data, 1..255 = 0..1
+            for f, p in valid_pyr.items():
+                # the same bytes, read once at start-up: a render never waits on a page fault into the file
+                # (Orin: single NVMe reads stalled 20-24 s inside the pyramid memmap, sd/hostmem.py)
+                self.pyramid[f] = np.load(p)
+                from .hostmem import drop_file_cache
+                drop_file_cache([p])                 # the copy in RAM replaces the page-cache copy
+        else:
+            if self._pyr_lru is None:
+                self._pyr_lru = _PyramidLRU()
+            self.pyramid = _LazyPyramid(valid_pyr, self._pyr_lru)
 
     @property
     def ds(self):
@@ -264,17 +346,30 @@ class MapSource:
 class MapSet:
     """All map files. Crops that cross files are filled from the next file where the first has no data."""
 
-    def __init__(self, sources, max_open_files=32):
+    def __init__(self, sources, max_open_files=32, _lru=None, _pyr_lru=None):
         self.sources = sources
-        self._lru = _DatasetLRU(max_open=max_open_files)
+        if _lru is None:
+            existing = next((s._lru for s in self.sources if s._lru is not None), None)
+            _lru = existing if existing is not None else _DatasetLRU(max_open=max_open_files)
+        self._lru = _lru
+        if _pyr_lru is None:
+            existing_p = next((s._pyr_lru for s in self.sources if s._pyr_lru is not None), None)
+            _pyr_lru = existing_p if existing_p is not None else _PyramidLRU()
+        self._pyr_lru = _pyr_lru
         for s in self.sources:
             if s._lru is None:
                 s._lru = self._lru
+            if not getattr(s, "pyramid_in_ram", False) and s._pyr_lru is None:
+                s._pyr_lru = self._pyr_lru
 
     def drop_page_cache(self):
         """Drop the map files' pages from the kernel's page cache (sd/hostmem.py, MAP_PAGECACHE_DROP)."""
         from .hostmem import drop_file_cache
         drop_file_cache([s.path for s in self.sources])
+
+    def madvise_drop_pyramids(self):
+        """Unmap clean PTEs of any open pyramid memmaps before posix_fadvise so Linux actually reclaims pages."""
+        return self._pyr_lru.madvise_dontneed() if self._pyr_lru is not None else 0
 
     def mmap_pyramid_paths(self):
         """Paths of all memmapped (not RAM-loaded) pyramid .npy files across all sources."""
@@ -287,15 +382,22 @@ class MapSet:
         return out
 
     def clone(self):
-        """The same maps through a fresh thread-private dataset LRU (a rasterio handle must not be shared between
-        threads); read-only pyramid memmaps and cached scene metadata are shared with zero extra open FDs at clone."""
+        """The same maps through a fresh thread-private dataset + pyramid LRU (rasterio handles and evictable
+        memmap LRUs must not be mutated across threads); RAM-loaded pyramids and cached scene metadata are shared."""
         lru = _DatasetLRU(max_open=self._lru.max_open)
+        pyr_lru = _PyramidLRU(max_open=min(64, self._pyr_lru.max_open if self._pyr_lru else 64))
         out = []
         for s in self.sources:
-            c = MapSource(s.path, s.stretch, _lru=lru, _meta=s._meta_tuple())
-            c.pyramid, c.pyramid_paths, c.pyramid_in_ram = s.pyramid, s.pyramid_paths, s.pyramid_in_ram
+            c = MapSource(s.path, s.stretch, pyramid_in_ram=s.pyramid_in_ram, _lru=lru, _meta=s._meta_tuple(),
+                          _pyr_lru=pyr_lru)
+            c.pyramid_paths = s.pyramid_paths
+            c._valid_pyramid_paths = getattr(s, "_valid_pyramid_paths", {})
+            if s.pyramid_in_ram:
+                c.pyramid = s.pyramid
+            else:
+                c.pyramid = _LazyPyramid(c._valid_pyramid_paths, pyr_lru)
             out.append(c)
-        return MapSet(out, max_open_files=self._lru.max_open)
+        return MapSet(out, max_open_files=self._lru.max_open, _lru=lru, _pyr_lru=pyr_lru)
 
     @classmethod
     def from_index(cls, index, map_dir=None, preprocess_dir=None):
@@ -312,12 +414,14 @@ class MapSet:
                 print(f"WARNING: map pyramid total {total_bytes / (1024 * 1024):.0f} MiB exceeds "
                       f"PYRAMID_IN_RAM_MAX_MB ({cap_mb} MiB); using mmap_mode='r'", file=sys.stderr, flush=True)
         max_open = int(getattr(settings, "MAP_MAX_OPEN_FILES", 32))
+        max_pyr_open = int(getattr(settings, "PYRAMID_MAX_OPEN_FILES", 128))
         lru = _DatasetLRU(max_open=max_open)
+        pyr_lru = _PyramidLRU(max_open=max_pyr_open)
         out = []
         for m, pyr in zip(index["maps"], pyrs):
             out.append(MapSource(os.path.join(map_dir, m["file"]), tuple(m["stretch"]), pyr,
-                                 pyramid_in_ram=use_ram, _lru=lru))
-        return cls(out, max_open_files=max_open)
+                                 pyramid_in_ram=use_ram, _lru=lru, _pyr_lru=pyr_lru))
+        return cls(out, max_open_files=max_open, _lru=lru, _pyr_lru=pyr_lru)
 
     def render(self, lat0, lon0, gsd, w, h):
         with diag.Read("render", (round(float(gsd), 3), w, h)):
@@ -401,6 +505,7 @@ def _interp_cols(n, lo=0, hi=None):
 
 
 _GPU_TABLES = {}
+_GPU_TABLES_LOCK = threading.Lock()
 
 
 def _gpu_tables(device):
@@ -408,12 +513,18 @@ def _gpu_tables(device):
     initInterTab2D(INTER_LINEAR) for float: (1 - fy, fy) x (1 - fx, fx), f = i / 32 (all exact in float32)."""
     import torch
     key = str(device)
-    if key not in _GPU_TABLES:
-        f = np.arange(32, dtype=np.float32) * np.float32(1 / 32)
-        c = np.stack([np.float32(1) - f, f], 1)                                   # (32, 2)
-        tab = (c[:, None, :, None] * c[None, :, None, :]).astype(np.float32)      # (fy, fx, ky, kx)
-        _GPU_TABLES[key] = (torch.from_numpy(_U8_LUT.copy()).to(device), torch.from_numpy(tab.reshape(-1)).to(device))
-    return _GPU_TABLES[key]
+    tbl = _GPU_TABLES.get(key)
+    if tbl is not None:
+        return tbl
+    with _GPU_TABLES_LOCK:
+        tbl = _GPU_TABLES.get(key)
+        if tbl is None:
+            f = np.arange(32, dtype=np.float32) * np.float32(1 / 32)
+            c = np.stack([np.float32(1) - f, f], 1)                                   # (32, 2)
+            tab = (c[:, None, :, None] * c[None, :, None, :]).astype(np.float32)      # (fy, fx, ky, kx)
+            tbl = (torch.from_numpy(_U8_LUT.copy()).to(device), torch.from_numpy(tab.reshape(-1)).to(device))
+            _GPU_TABLES[key] = tbl
+    return tbl
 
 
 def compute_stretch(ds, bands, nodata, percentiles=None, alpha_idx=None):
