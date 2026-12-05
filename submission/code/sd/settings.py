@@ -35,7 +35,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 # FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
 # DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
 # candidate before the next one), kept for comparison only.
-FINE_SCHEDULE = "t11"          # | "t8" | "t9" | "t10" | "t11" | "t12" (T_TIERS + T_BLOCK_OVERRIDES below; DISK+LG only) | "two_pass" | "interleave"
+FINE_SCHEDULE = "t13"          # | "t8" | "t9" | "t10" | "t11" | "t12" (T_TIERS + T_BLOCK_OVERRIDES below; DISK+LG only) | "two_pass" | "interleave"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
 # Pass 2 decision = the team's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
