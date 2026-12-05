@@ -41,7 +41,9 @@ import torch
 import torch.nn.functional as F
 
 from . import handcrafted as hc
+from . import kernels as _kernels
 from . import settings
+from .rerank_procs import cfog_task as _rp_cfog, rift_task as _rp_rift
 
 P = dict(cfog_orients=9, cfog_sigma=1.5, rift_scales=4, rift_orients=6, rift_patch=48, rift_tol=3.0, min_overlap=0.5)
 
@@ -266,11 +268,52 @@ def phase_congruency_torch(grays, valids, device, nscale=4, norient=6, k=2.0, cu
     """_phase_congruency_torch in chunks: its largest tensor, the (B, O, S, H, W) complex64 filter responses, stays
     within RERANK_GPU_CHUNK_MB (16 tiles of 256 px: 192 MiB in one piece)."""
     c = _chunk(norient * nscale * grays.shape[1] * grays.shape[2] * 8, device)
+    f = _phase_congruency_torch
+    if (fast and nscale == 4 and norient == 6 and torch.device(device).type == "cuda"
+            and _kernels.enabled("phasecong")):
+        f = _phase_congruency_kernel
     out = []
     for a in range(0, len(grays), c):
-        out += _phase_congruency_torch(grays[a:a + c], valids[a:a + c], device, nscale, norient, k, cutoff, g, mult,
-                                       fast)
+        out += f(grays[a:a + c], valids[a:a + c], device, nscale, norient, k, cutoff, g, mult, fast)
     return out
+
+
+# sd/kernels/csrc/phasecong.cu (amode, smode, omode), measured by tests/test_kernels_phasecong.py inside
+# team4389:mid2-scipy on real tiles: |z| = hypotf and sequential sums over the 4 scales reproduce torch's abs / sum(2)
+# on 100 % (sqrt(re^2+im^2) 89 %, pairwise 58-76 %); over the 6 orientations only torch's 4-accumulator split
+# (a0+a4, a1+a5, a2, a3, combined in order) reproduces M on 100 % (sequential 95-99 %).
+PC_MODES = (0, 0, 1)
+
+
+@torch.inference_mode()
+def _phase_congruency_kernel(grays, valids, device, nscale=4, norient=6, k=2.0, cutoff=0.5, g=10.0, mult=1.6,
+                             fast=True):
+    """_phase_congruency_torch(fast=True) with the per-pixel maths after the inverse FFTs in two sd/kernels kernels
+    (pc_scales, pc_moments): the same values (tests/test_kernels_phasecong.py). FFTs, filters, the noise median and
+    the noise level are the same torch code."""
+    ops = _kernels.load()
+    amode, smode, omode = PC_MODES
+    eps = 1e-4
+    B, rows, cols = grays.shape
+    filt = _log_gabor_filters(rows, cols, nscale, norient, mult, device)
+    x = torch.from_numpy(np.ascontiguousarray(grays, np.float32)).to(device)
+    v = torch.from_numpy(np.ascontiguousarray(valids, bool)).to(device)
+    nv = v.flatten(1).sum(1)
+    fill = torch.where(nv > 0, (x * v).flatten(1).sum(1) / nv.clamp(min=1), torch.zeros_like(nv, dtype=x.dtype))
+    img = torch.where(v, x, fill[:, None, None])
+    eo = torch.fft.ifft2(torch.fft.fft2(img)[:, None, None] * filt[None])                 # (B, O, S, H, W)
+    sumAn, maxAn, energy, an0 = ops.pc_scales(eo.contiguous(), eps, amode, smode)
+    del eo
+    vm = v.flatten(1)
+    vm = torch.where(vm.any(1, keepdim=True), vm, torch.ones_like(vm))
+    tau = _median_like_quantile(an0.flatten(2), vm[:, None]).float() / math.sqrt(math.log(4))
+    total_tau = (tau * (1 - (1 / mult) ** nscale) / (1 - 1 / mult))[:, :, None, None]
+    noise = total_tau * math.sqrt(math.pi / 2) + k * total_tau * math.sqrt((4 - math.pi) / 2)
+    ang = torch.arange(norient, device=device, dtype=torch.float32) * math.pi / norient
+    M, m, A = ops.pc_moments(sumAn, maxAn, energy, noise.reshape(B, norient).contiguous(),
+                             torch.cos(ang).contiguous(), torch.sin(ang).contiguous(), eps, cutoff, g, omode)
+    M, m, A = M.cpu().numpy(), m.cpu().numpy(), A.cpu().numpy()
+    return [(M[b], m[b], A[b]) for b in range(B)]
 
 
 @torch.inference_mode()
@@ -369,6 +412,17 @@ class HandcraftedReranker:
         nr = int(settings.RERANK_RENDER_THREADS) if hasattr(maps, "clone") else 0
         self.rpool = ThreadPoolExecutor(nr) if nr > 0 else None
         self._local = threading.local()
+        # RERANK_PROCS > 0: RIFT and the CPU share of CFOG in worker processes (sd/rerank_procs.py), same functions on
+        # the same arrays through shared memory; the threads above held the GIL (1.47 of 4 cores busy on the Orin)
+        self.procs = None
+        if int(settings.RERANK_PROCS) > 0:
+            import atexit
+            from .rerank_procs import Procs
+            B = max(1, int(settings.RERANK_BATCH))
+            n_tiles = max(int(settings.RERANK_N), int(settings.TOP_K), 64)
+            self.procs = Procs(int(settings.RERANK_PROCS), n_tiles, int(settings.TILE_PX),
+                               n_feat=n_tiles, n_orient=P["cfog_orients"])
+            atexit.register(self.procs.close)
 
     def _pc(self, grays, valids):
         return phase_congruency_torch(grays, valids, self.device, P["rift_scales"], P["rift_orients"],
@@ -376,7 +430,11 @@ class HandcraftedReranker:
 
     def _tile(self, lat, lon, g, maps=None):
         T = settings.TILE_PX
-        im, m = (maps or self.maps).render(lat, lon, g, T, T)
+        if self.device.type == "cuda" and _kernels.enabled("rerank_render"):   # bit-identical (equiv_rerank.py)
+            im, m = (maps or self.maps).render_gpu(lat, lon, g, T, T, self.device)
+            im, m = im.cpu().numpy(), m.cpu().numpy()
+        else:
+            im, m = (maps or self.maps).render(lat, lon, g, T, T)
         return (np.rint(im * 255) / 255).astype(np.float32), hc.clean_mask(m.astype(bool), 7, 3)
 
     def _tile_thread(self, lat, lon, g):
@@ -399,6 +457,12 @@ class HandcraftedReranker:
         pq = dq = None
         if use_rift:
             pq, dq = hc.rift_from_pc(qimg, qv, *self._pc(qimg[None], qv[None])[0], P["rift_orients"], P["rift_patch"])
+        pr = self.procs
+        use_procs = (pr is not None and use_rift and bool(settings.RERANK_PC_FAST)
+                     and pr.fits(n, n, pq, dq))
+        nq = pr.set_query(pq, dq) if use_procs else 0
+        a = pr.a if use_procs else None
+        slot_of = {}
         # rendered batch by batch, just before the batch is scored (render threads: one batch ahead), so tiles the
         # budget never reaches cost nothing; rasterio dataset handles are not thread-safe: one set per render thread
         tiles = [None] * n
@@ -447,7 +511,11 @@ class HandcraftedReranker:
             t = time.time()
             for idx, ng, Tf, tin in batches:
                 for i in idx[ng:]:
-                    feats[i] = cfut.pop(i).result()
+                    r = cfut.pop(i).result()
+                    if use_procs:
+                        s_ = slot_of[i]
+                        r = (a["feat"][s_].copy(), a["inner"][s_].copy()) if r[1] else None
+                    feats[i] = r
                 cpu = [i for i in idx[ng:] if feats[i] is not None]
                 Ts, Ms = ([Tf], [tin]) if ng else ([], [])
                 if cpu:
@@ -474,16 +542,30 @@ class HandcraftedReranker:
             for i in idx:
                 tiles[i] = rfut.pop(i).result() if i in rfut else self._tile(cands[i][0], cands[i][1], g)
             grays, valids = np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])
+            if use_procs:                       # the batch's tiles into their shared-memory slots (b .. b + len)
+                a["gray"][b:b + len(idx)] = grays
+                a["valid"][b:b + len(idx)] = valids
             tm["render"] += time.time() - t
             if use_cfog and ncc is None:
                 ncc = TorchNCC(Qf, qin, *grays.shape[1:], self.device, P["min_overlap"])
             ng = int(round(share * len(idx)))
             if pipe:
-                cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
+                if use_procs:
+                    for i in idx[ng:]:
+                        slot_of[i] = len(slot_of)
+                        cfut[i] = pr.pool.submit(_rp_cfog, i, slot_of[i], P["cfog_orients"], P["cfog_sigma"], t_end)
+                else:
+                    cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
             t = time.time()
             pcs = self._pc(grays, valids) if use_rift else [None] * len(idx)
             tm["pc"] += time.time() - t
-            futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
+            if use_procs and not cpu_split:
+                for i, pc in zip(idx, pcs):
+                    a["M"][i], a["m"][i], a["mim"][i] = pc
+                    futs.append(pr.pool.submit(_rp_rift, i, nq, P["rift_tol"], P["rift_orients"], P["rift_patch"],
+                                               t_end))
+            else:
+                futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
             Tf = tin = None
             if ng:                 # CFOG features (+ NCC if all on the GPU) while the threads do the batch's RIFT
                 t = time.time()
@@ -498,9 +580,19 @@ class HandcraftedReranker:
         for f in rfut.values():
             f.cancel()
         drain(pending)
+        for i in list(cfut):        # tasks of batches never drained (the loop stopped early): none may outlive the frame
+            f = cfut.pop(i)
+            if not f.cancel():
+                f.result()
         t = time.time()
+        if use_procs and self.cancel is not None and self.cancel.is_set():
+            for f in futs:
+                f.cancel()
         for f in futs:
-            i, feat, inl = f.result()
+            if f.cancelled():
+                continue
+            r = f.result()
+            i, feat, inl = r if len(r) == 3 else (r[0], None, r[1])
             rift[i] = inl
             if cpu_split:
                 feats[i] = feat
