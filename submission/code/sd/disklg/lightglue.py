@@ -419,7 +419,7 @@ class LightGlue(nn.Module):
         state_dict = None
         if features is not None:
             fname = f"{conf.weights}_{self.version.replace('.', '-')}.pth"
-            # vendored (SocialDivine): never download; conf.weights is a local .pth path
+            # vendored: never download; conf.weights is a local .pth path
             state_dict = torch.load(conf.weights, map_location="cpu", weights_only=False)
             self.load_state_dict(state_dict, strict=False)
         elif conf.weights is not None:

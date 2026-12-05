@@ -42,5 +42,9 @@ print('solution imports + model load OK on', e.device, '| encoder', settings.RET
       '| rasterio', rasterio.__version__, '| scipy', scipy.__version__)"
 echo "--- labels / history (check for names before freezing) ---"
 docker image inspect --format '{{json .Config.Labels}}' "$tag"
-docker history --no-trunc --format '{{.CreatedBy}}' "$tag" | grep -iE 'iit|institute' && { echo "NAME FOUND IN HISTORY" >&2; exit 1; } || true
+# Check only the layers this Dockerfile adds: the organisers' base carries "Inter IIT" in its own LABEL, so grepping
+# the whole history always failed (and stopped the build before the next platform).
+nbase=$(docker history -q "$base" | wc -l)
+docker history --no-trunc --format '{{.CreatedBy}}' "$tag" | head -n -"$nbase" \
+  | grep -iE '\biit\b|institute|roorkee|socialdivine' && { echo "NAME FOUND IN TEAM LAYERS" >&2; exit 1; } || true
 echo "built $tag"

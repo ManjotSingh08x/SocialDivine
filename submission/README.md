@@ -73,6 +73,36 @@ python3 <kit>/harness/evaluate.py --image team4389:x86 --code code --models mode
 PUBLIC_DATASETS="Copernicus DEM GLO-30" ./freeze.sh <kit> <team_dir> team4389:dev team4389:x86
 ```
 
+`freeze.sh` also copies `README.md` and `DECLARATIONS.md` (and `report/`, `presentation/` when present) next to
+`frozen/`; `freeze.py` freezes only `code/` and `models/`, so these do not change the freeze value.
+
+### Running the frozen submission (organisers)
+
+Load the published bases first (`docker load -i uav-geoloc-base_*.tar.gz`), then, from the kit root:
+
+```bash
+# GPU server: preprocess the released map, then serve (team4389:x86)
+python3 harness/evaluate.py --submission <team_dir> --run-preprocess --preprocess pre/ \
+    --map <map_dir> --dataset <dataset_dir>
+# Jetson Orin NX (15 W): serve with the same pre/ (team4389:dev)
+python3 harness/evaluate.py --submission <team_dir> --preprocess pre/ --map <map_dir> --dataset <dataset_dir>
+```
+
+### Preprocessing: single command, runtime and resources
+
+- **Kit form (SPEC v3 section 4):** `code/preprocess` with no arguments. It reads `/data/map` (read-only) and the DEM
+  tiles shipped in `/data/models/dem`, and writes `/data/preprocess` plus `/data/preprocess/preprocess.log`. Offline.
+- **Guideline form:** `code/preprocess <raw_reference_dir> <artefacts_dir> [--dem-dir <dir>]` writes the same
+  artefacts plus a lossless tiled copy of the map. Without `--dem-dir` it uses `models/dem`, exactly as the kit form.
+- **Measured** (`team4389:x86`, RTX 5070 Ti 16 GB, 32-core host, dev map of 7 Cartosat-3 PAN scenes, kit form,
+  harness wall clock): 625 s with the GPU to itself; 955 s while the GPU was shared with other jobs. Output
+  4,776,297,812 bytes (4.78 GB) in both runs. Stages: overview pyramids, then CAEVL tile embedding over 13 GSD levels.
+- **Expected on the GPU evaluation server** (Blackwell 16 GB, 12 CPU cores; SPEC v3 section 4): about 10–15 min and
+  about 5 GB of output for a map like the dev map. This is an estimate, not a measurement on the server: the 625 s
+  above, scaled for 12 instead of 16 CPU workers. Time and size grow with map area (not measured beyond the dev map).
+- **Resources:** one CUDA GPU; CPU embedding workers are capped at `os.cpu_count()` (16 used on the test host,
+  12 on the GPU server). No network. The log is written to `<artefacts>/preprocess.log`.
+
 Without Docker (local / GPU verification), set `SD_MAP`, `SD_MODELS`, `SD_PREPROCESS`, `SD_IMAGES` (and optionally `SD_OVERRIDES`), and run unit/regression tests:
 
 ```bash
