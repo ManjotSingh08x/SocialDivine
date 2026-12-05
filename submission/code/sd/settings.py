@@ -322,6 +322,8 @@ HH_RIFT_WORKERS = 3                  # processes for RIFT keypoints / descriptor
 HH_MMAP = True                       # stores memory-mapped (False: loaded into RAM, 2 x 1.46 GB on the full map)
 HH_CHECK_WEIGHTS = True              # refuse a store built with another checkpoint (sha256 in hh_manifest.json)
 
+RERANK_PROCS = 0                     # > 0: RIFT and the CPU CFOG share in this many worker processes (sd/rerank_procs.py,
+                                     # shared memory) instead of the RERANK_WORKERS threads, which held the GIL
 RERANK_WORKERS = 6                   # threads for the CFOG features and RIFT (Orin NX: 8 cores)
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC (torch, GPU when available)
 RERANK_BUDGET_S = 6.0                # candidates not reached by then keep only their cosine
