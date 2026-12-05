@@ -15,6 +15,7 @@ exits with RESTART_EXIT, so the supervisor starts a fresh process for the next r
 it. The worker exits right after writing that answer, without reading another line.
 """
 import csv
+import math
 import os
 import sys
 import time
@@ -44,12 +45,23 @@ def split_elapsed(line):
     return 0.0, line
 
 
+def _close_reranker(loc):
+    rr = getattr(loc, "reranker", None)
+    if rr is not None and hasattr(rr, "close"):
+        try:
+            rr.close()
+        except Exception:
+            pass
+
+
 def serve(loc, stdin, stdout, log, exit_fn=None):
     from . import diag, settings
     exit_fn = exit_fn or os._exit             # tests pass a stand-in
     worker = ThreadPoolExecutor(1)
     prev = None
-    header = next(csv.reader([stdin.readline()]))
+    prev_fatal = []
+    hdr_line = stdin.readline().lstrip("\ufeff")
+    header = [h.strip() for h in next(csv.reader([hdr_line]))] if hdr_line.strip() else []
     for line in iter(stdin.readline, ""):
         t_in = time.time()
         if not line.strip():
@@ -67,13 +79,21 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
                 stdout.flush()                                  # and exit for a fresh worker (supervisor restarts it)
                 log(f"{name}: no_match {time.time() - t0:.2f}s {{'hard_deadline': True, 'blocked_by_previous': True}}")
                 log(f"{name}: the previous row's job is still running: exiting for a fresh worker")
+                _close_reranker(loc)
                 return exit_fn(RESTART_EXIT)
             except Exception:
                 pass
+        if prev_fatal:
+            # A cancelled row raised a fatal CUDA error after HARD_DEADLINE_S: exit cleanly before touching this row
+            # so the supervisor restarts the worker and resends this row on a fresh CUDA context.
+            log(f"{name}: previous cancelled row poisoned CUDA ({prev_fatal[0]!r}): exiting for a fresh worker")
+            stdout.flush()
+            _close_reranker(loc)
+            return exit_fn(RESTART_EXIT)
         loc.cancel.clear()
         fatal = []
 
-        def job(path=os.path.join(settings.IMAGES_DIR, name), meta=meta, t0=t0, name=name):
+        def job(path=os.path.join(settings.IMAGES_DIR, name), meta=meta, t0=t0, name=name, fatal=fatal):
             try:
                 return loc.localise(path, meta, t0)
             except Exception as e:  # one bad image must not end the run
@@ -84,6 +104,7 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
 
         diag.frame_start()
         prev = worker.submit(job)
+        prev_fatal = fatal
         try:
             status, lat, lon, conf, info = prev.result(timeout=left())
         except FutureTimeout:
@@ -93,15 +114,22 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
             tl = getattr(loc, "_tl", None)           # the stages that ended before the deadline (logging only)
             if tl is not None:
                 info["tl"] = list(tl)
+        # Write and flush RESULT BEFORE diag.frame_end() so a CUDA allocator lock inside diagnostics
+        # can never push an already-ready answer past supervisor BACKSTOP_S.
+        is_valid_match = (
+            status == "match"
+            and lat is not None and lon is not None and conf is not None
+            and math.isfinite(float(lat)) and math.isfinite(float(lon)) and math.isfinite(float(conf))
+        )
+        if not is_valid_match:
+            stdout.write(f"RESULT,{name},no_match,,,\n")
+        else:
+            stdout.write(f"RESULT,{name},match,{float(lat):.8f},{float(lon):.8f},{float(conf):.3f}\n")
+        stdout.flush()
         try:
             diag.frame_end(info, loc)
         except Exception as e:                       # diagnostics must never cost an answer
             info["diag_err"] = repr(e)[:100]
-        if lat is None:
-            stdout.write(f"RESULT,{name},no_match,,,\n")
-        else:
-            stdout.write(f"RESULT,{name},{status},{lat:.8f},{lon:.8f},{conf:.3f}\n")
-        stdout.flush()
         log(f"{name}: {status} {time.time() - t0:.2f}s {info}")
         diag.frame_idle()
         if prev.done():                            # after the answer (the next row is not waiting on this), and
@@ -112,6 +140,7 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
         if fatal:
             log(f"{name}: CUDA state is not trustworthy after {fatal[0]!r}: exiting for a fresh worker")
             stdout.flush()
+            _close_reranker(loc)
             return exit_fn(RESTART_EXIT)
 
 

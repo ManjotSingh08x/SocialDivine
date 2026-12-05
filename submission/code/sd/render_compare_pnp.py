@@ -322,7 +322,7 @@ def solve_dem_map_pnp(
             _residuals, np.array([0.0, 0.0, 0.0, C0[0], C0[1], C0[2]], dtype=np.float64),
             loss="huber", f_scale=float(loss_f_scale), max_nfev=80,
         )
-    except (ValueError, RuntimeError):
+    except (ValueError, RuntimeError, np.linalg.LinAlgError):
         return _fallback("lsq1_failed")
     dR, _ = cv2.Rodrigues(sol.x[:3])
     R_cw_opt = dR @ R_cw0
@@ -346,7 +346,7 @@ def solve_dem_map_pnp(
                     _residuals, np.array([0.0, 0.0, 0.0, C0[0], C0[1], C0[2]], dtype=np.float64),
                     loss="huber", f_scale=float(loss_f_scale), max_nfev=80,
                 )
-            except (ValueError, RuntimeError):
+            except (ValueError, RuntimeError, np.linalg.LinAlgError):
                 return _fallback("lsq2_failed")
             dR2, _ = cv2.Rodrigues(sol2.x[:3])
             R_cw_opt = dR2 @ R_cw0
@@ -377,17 +377,17 @@ def solve_dem_map_pnp(
     eff_max_shift = max(float(max_shift_m), float(max_shift_rel_alt) * agl_loc)
 
     reason, used = "ok", True
-    if not (math.isfinite(lat_pnp) and math.isfinite(lon_pnp) and cam_agl > 10.0):
+    if not (math.isfinite(lat_pnp) and math.isfinite(lon_pnp) and math.isfinite(cam_agl) and cam_agl > 10.0):
         used, reason = False, "nonfinite_or_below_ground"
-    elif med_px > max_reproj_med_px:
+    elif not (med_px <= max_reproj_med_px):
         used, reason = False, f"reproj_med={med_px:.2f}>{max_reproj_med_px}"
-    elif alt_rel > max_alt_rel_diff:
+    elif not (alt_rel <= max_alt_rel_diff):
         used, reason = False, f"alt_rel={alt_rel:.2f}>{max_alt_rel_diff}"
-    elif max_yaw_diff_deg is not None and (tilt_diff > max_rot_diff_deg or yaw_diff > max_yaw_diff_deg):
+    elif max_yaw_diff_deg is not None and not (tilt_diff <= max_rot_diff_deg and yaw_diff <= max_yaw_diff_deg):
         used, reason = False, f"tilt={tilt_diff:.1f}>{max_rot_diff_deg}|yaw={yaw_diff:.1f}>{max_yaw_diff_deg}"
-    elif max_yaw_diff_deg is None and rot_diff > max_rot_diff_deg:
+    elif max_yaw_diff_deg is None and not (rot_diff <= max_rot_diff_deg):
         used, reason = False, f"rot_diff={rot_diff:.1f}>{max_rot_diff_deg}"
-    elif shift_m > eff_max_shift:
+    elif not (shift_m <= eff_max_shift):
         used, reason = False, f"shift_m={shift_m:.1f}>{eff_max_shift:.1f}"
 
     res_out = PnPResult(

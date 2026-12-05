@@ -18,5 +18,6 @@ rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude overrides.json --exc
 for f in $MODEL_FILES; do mkdir -p "$out/models/$(dirname "$f")"; cp -p "$here/models/$f" "$out/models/$f"; done
 for l in "$here"/models/{caevl,disklg}/LICENSE*; do [ -f "$l" ] && cp -p "$l" "$out/models/$(basename "$(dirname "$l")")/"; done
 [ -d "$here/models/dem" ] && rsync -aL "$here/models/dem/" "$out/models/dem/"
+PUBLIC_DATASETS="${PUBLIC_DATASETS:-Copernicus DEM GLO-30}"
 python3 "$kit/tools/freeze.py" "$out" --image "$3" --image-x86 "$4" --team 4389 \
-  --public-datasets "Copernicus DEM GLO-30 (tile N27 E071)"
+  --public-datasets "$PUBLIC_DATASETS"

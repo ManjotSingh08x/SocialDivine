@@ -20,8 +20,9 @@ PREVIEW_PX = settings.TILE_PX
 def fnum(meta, key, default=0.0):
     v = meta.get(key, "")
     try:
-        return float(v) if v not in ("", None) else default
-    except ValueError:
+        x = float(v) if v not in ("", None) else default
+        return x if math.isfinite(x) else default
+    except (TypeError, ValueError):
         return default
 
 
@@ -40,7 +41,9 @@ def _undistort_maps(K_t, dist_t, w, h):
     map_x, map_y = cv2.initUndistortRectifyMap(K, dist, np.eye(3), K, (w, h), cv2.CV_32FC1)
     cover = cv2.remap(np.ones((h, w), np.float32), map_x, map_y, cv2.INTER_LINEAR,
                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    return map_x, map_y, cover >= 1 - 1e-6
+    mask = cover >= 1 - 1e-6
+    mask.flags.writeable = False
+    return map_x, map_y, mask
 
 
 def read_frame(path):
@@ -107,13 +110,16 @@ def prepare(meta, image_path):
     dist = np.array([fnum(meta, k) for k in ("cam_k1", "cam_k2", "cam_p1", "cam_p2", "cam_k3")])
     map_x, map_y, valid = _undistort_maps(tuple(K.ravel()), tuple(dist), w, h)
     und = cv2.remap(raw, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    valid = valid & np.isfinite(und)
+    if not valid.any():
+        raise ValueError("no valid finite pixels")
     lo, hi = np.percentile(und[valid], settings.QUERY_PERCENTILES)
     norm = np.zeros_like(und)
     if hi > lo:
         norm[valid] = np.clip((und[valid] - lo) / (hi - lo), 0, 1)
     R = body_to_ned(fnum(meta, "yaw"), fnum(meta, "pitch"), fnum(meta, "roll")) @ R_BODY_FROM_CAM
     agl = fnum(meta, "alt")
-    if agl <= 1:
+    if not math.isfinite(agl) or agl <= 1:
         raise ValueError(f"unusable altitude {agl}")
     img, mask, info = north_up(norm, valid, K, R, agl)
 

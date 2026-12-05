@@ -1457,9 +1457,46 @@ def _run_stage(
                     loss=loss_val,
                 )
 
-            # Periodic checkpointing
-            if rank == 0 and ckpt_mgr is not None and (global_step % save_every == 0 or global_step % milestone_every == 0):
-                is_ms = (global_step % milestone_every == 0)
+            # Periodic checkpointing & 5%-increment production milestone exports (p05..p100)
+            _ms_step_map = {
+                max(1, int(round(_pct * total_steps / 100.0))): f"p{_pct:02d}"
+                for _pct in range(5, 105, 5)
+            }
+            _is_5pct = step in _ms_step_map
+            if rank == 0 and ckpt_mgr is not None and _is_5pct and stage_name == "vicregl":
+                _ms_tag = _ms_step_map[step]
+                _ms_path = run_dir / "exports" / f"{enc_tag}_{_ms_tag}.pt"
+                _ms_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_torch_save(
+                    {
+                        "config": raw_model.enc.config(),
+                        "encoder": {k: v.detach().cpu() for k, v in raw_model.enc.state_dict().items()},
+                        "meta": {
+                            "arch": args.arch,
+                            "stage": stage_name,
+                            "milestone": _ms_tag,
+                            "epoch": ep + 1,
+                            "step": global_step,
+                            "seen": global_seen,
+                            "config_sha256": config_sha256(cfg),
+                        },
+                    },
+                    _ms_path,
+                )
+                if ckpt_mgr.drive_enabled:
+                    ckpt_mgr.upload_file_now(
+                        _ms_path,
+                        f"exports/{_ms_path.name}",
+                        priority=DriveCheckpointManager.PRIORITY_MILESTONE,
+                        upload_sha_sidecar=True,
+                        coalesce=False,
+                    )
+                print(f"[train_coarse] exported 5%-milestone {_ms_tag} -> {_ms_path}", flush=True)
+
+            if rank == 0 and ckpt_mgr is not None and (
+                _is_5pct or global_step % save_every == 0 or global_step % milestone_every == 0
+            ):
+                is_ms = (_is_5pct or (global_step % milestone_every == 0))
                 info = ckpt_mgr.save_checkpoint(
                     _build_ckpt_payload(ep, b_idx + 1),
                     step=global_step,
@@ -1566,35 +1603,7 @@ def _run_stage(
                     if hb is not None:
                         hb.update_metrics(last_ckpt=info["ckpt_file"])
 
-            # Export 33% / 66% / 100% production milestone checkpoints for VICRegL checkpoint sweep
-            if rank == 0 and stage_name == "vicregl":
-                _ep_num = ep + 1
-                _ms_ep_map = {
-                    max(1, int(round(epochs / 3.0))): "p33",
-                    max(1, int(round(2.0 * epochs / 3.0))): "p66",
-                    epochs: "p100",
-                }
-                if _ep_num in _ms_ep_map:
-                    _ms_tag = _ms_ep_map[_ep_num]
-                    _ms_path = run_dir / "exports" / f"{enc_tag}_{_ms_tag}.pt"
-                    _ms_path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_torch_save(
-                        {
-                            "config": raw_model.enc.config(),
-                            "encoder": {k: v.detach().cpu() for k, v in raw_model.enc.state_dict().items()},
-                            "meta": {
-                                "arch": args.arch,
-                                "stage": stage_name,
-                                "milestone": _ms_tag,
-                                "epoch": _ep_num,
-                                "step": global_step,
-                                "seen": global_seen,
-                                "config_sha256": config_sha256(cfg),
-                            },
-                        },
-                        _ms_path,
-                    )
-                    print(f"[train_coarse] exported milestone {_ms_tag} -> {_ms_path}", flush=True)
+            # (5%-increment p05..p100 production milestones are exported & uploaded inside the step loop above.)
 
     # Restore best weights from this stage for handoff to next stage or final export
     if best_enc_sd is not None and not drained:
