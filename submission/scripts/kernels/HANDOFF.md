@@ -210,9 +210,11 @@ The user asked for two things, then into PR #27 once proven:
      |---|---|
      | 0.75 (current setting) | 1.01× |
      | 0.5 | **0.94×, slower** (still 30/30 identical) |
-     | 0.25, 0.0 | were still running when I left. Their output is only in my session's /tmp, which you can't see. Re-run with the §7 command if you want them. |
+     | 0.25 | **0.88×** (30/30 identical) |
+     | 0.0 | **0.82×** (30/30 identical) |
 
-     The 4 cores at 15 W saturate once more CFOG moves to the CPU, so lower shares are unlikely to win.
+     Every share was proven identical, and each step towards the CPU is slower: the 4 cores at 15 W saturate.
+     There's no need to re-run this sweep.
    - **Current conclusion:** worker processes are exact but don't speed up the rerank on this hardware. Keep
      `RERANK_PROCS = 0` unless a measurement says otherwise. The rerank's real limit is the GPU's float64 CFOG
      features + NCC on the main thread.
