@@ -291,8 +291,8 @@ def _read_exclude_frames_csv(paths: Sequence[str]) -> Tuple[np.ndarray, np.ndarr
     lons: List[float] = []
     alts: List[float] = []
 
-    lat_keys = ("gt_lat", "lat", "latitude", "lat_gt", "lat_deg")
-    lon_keys = ("gt_lon", "lon", "longitude", "lon_gt", "lon_deg")
+    lat_keys = ("lat_gtruth", "gt_lat", "lat_gt", "lat", "latitude", "lat_deg", "lat_sc")
+    lon_keys = ("lon_gtruth", "gt_lon", "lon_gt", "lon", "longitude", "lon_deg", "lon_sc")
     alt_keys = ("alt", "alt_m", "agl", "agl_m", "altitude", "altitude_m")
 
     for raw_p in paths:

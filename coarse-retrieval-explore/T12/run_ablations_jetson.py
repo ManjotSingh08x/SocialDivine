@@ -1061,12 +1061,14 @@ def _run_dsmac_dispatch(
             sd_dsmac.peaks = orig_sd_peaks
 
     tot_s = time.perf_counter() - t_all_0
-    pk_s = float(peak_meta["peaks_s"])
-    fft_s = max(0.0, tot_s - pk_s)
+    pk_s = float(dinfo.get("dsmac_peaks_s") or peak_meta["peaks_s"])
+    rend_s = float(dinfo.get("dsmac_render_s", 0.0))
+    fft_s = float(dinfo.get("dsmac_fft_s") or max(0.0, tot_s - pk_s - rend_s))
     dinfo = dict(dinfo)
+    dinfo["dsmac_render_s"] = round(rend_s, 5)
     dinfo["dsmac_peaks_s"] = round(pk_s, 5)
     dinfo["dsmac_fft_s"] = round(fft_s, 5)
-    dinfo["dsmac_peaks_kernel_used"] = bool(peak_meta["kernel_used"])
+    dinfo["dsmac_peaks_kernel_used"] = bool(peak_meta["kernel_used"] or (use_kernels and _sdk_kernel_enabled("dsmac_peaks")))
     return out, dinfo
 
 
@@ -1124,7 +1126,10 @@ def run_frame_uncapped(
     takeoff_dem_eff: Optional[float] = None
     b4_info: Dict[str, Any] = {"b4_active": False}
     if cfg_t12.get("b4_flyable_dem"):
-        meta_eff, takeoff_dem_eff, b4_info = tb.apply_b4_flyable_dem_agl(meta_eff, dem, lat_sc, lon_sc)
+        meta_eff, takeoff_dem_eff, b4_info = tb.apply_b4_flyable_dem_agl(
+            meta_eff, dem, lat_sc, lon_sc,
+            deadband_m=float(cfg_t12.get("b4_deadband_m", 40.0)),
+        )
 
     # Stage 1: prepare
     t0 = time.perf_counter()
@@ -1169,6 +1174,7 @@ def run_frame_uncapped(
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
         stage_11_s["caevl_search_nms"] = time.perf_counter() - t_srch0
     stage_s["caevl"] = time.perf_counter() - t_caevl_0
+    caevl_rank_hit = _compute_rank_hit(cands, ce, cn, gt_lat, gt_lon, tile_m)
 
     # Stage 3: flatfield (B3 + OPT-2)
     t0 = time.perf_counter()
@@ -1176,7 +1182,7 @@ def run_frame_uncapped(
     stage_s["flatfield"] = time.perf_counter() - t0
     stage_11_s["flatfield"] = stage_s["flatfield"]
 
-    # Stage 4: dsmac (B1 + B2 + OPT-4/OPT-7 + sd.kernels.dsmac_peaks, split into dsmac_fft + dsmac_peaks)
+    # Stage 4: dsmac (B1 + B2 + OPT-4/OPT-7 + render_window + dsmac_grad + dsmac_peaks)
     t0 = time.perf_counter()
     dinfo: Dict[str, Any] = {}
     dsmac_peaks: List[Tuple[float, float, float]] = []
@@ -1199,6 +1205,7 @@ def run_frame_uncapped(
     stage_s["dsmac"] = time.perf_counter() - t0
     stage_11_s["dsmac_peaks"] = float(dinfo.get("dsmac_peaks_s", 0.0))
     stage_11_s["dsmac_fft"] = max(0.0, stage_s["dsmac"] - stage_11_s["dsmac_peaks"])
+    dsmac_pool_rank_hit = _compute_rank_hit(cands, ce, cn, gt_lat, gt_lon, tile_m)
 
     # Stage 5: rerank (CFOG + RIFT, uncapped!)
     t0 = time.perf_counter()
@@ -1487,19 +1494,30 @@ def run_frame_uncapped(
         "points": int(pts),
         "inliers": int(out.get("inliers", 0)),
         "reproj_px": round(float(out["reproj_px"]), 3) if math.isfinite(float(out.get("reproj_px", float("nan")))) else None,
+        "caevl_rank_hit": caevl_rank_hit,
         "dsmac_rank_hit": dsmac_rank_hit,
+        "dsmac_pool_rank_hit": dsmac_pool_rank_hit,
         "coarse_rank_hit": coarse_rank_hit,
         "oom_events": int(oom_events),
         "stage_s": {k: round(float(stage_s[k]), 5) for k in STAGE_KEYS},
         "stage_11_s": {k: round(float(stage_11_s[k]), 5) for k in STAGE_KEYS_11},
+        "dsmac_breakdown_s": {
+            "render": round(float(dinfo.get("dsmac_render_s", 0.0)), 5),
+            "grad_fft": round(float(dinfo.get("dsmac_fft_s", 0.0)), 5),
+            "peaks": round(float(dinfo.get("dsmac_peaks_s", 0.0)), 5),
+        },
         "kernel_info": {
             **kstat,
             "retrieval_used": bool(used_ret_kernel),
             "dsmac_peaks_used": bool(dinfo.get("dsmac_peaks_kernel_used", False)),
+            "dsmac_grad_used": bool(dinfo.get("used_grad_kernel", False)),
+            "render_used": bool(dinfo.get("used_render_kernel", False)),
         },
         "memory_mb": mem_end,
         "opt_info": {
             "b4_active": bool(b4_info.get("b4_active", False)),
+            "b4_reason": b4_info.get("reason"),
+            "b4_datum_diff_m": b4_info.get("datum_diff_m"),
             "b7_applied": bool(b7_info.get("b7_applied", False)),
             "opt6_backend": b7_info.get("opt6_backend"),
             "opt7_skipped_zero": int((dinfo.get("opt7_stats") or {}).get("skipped_zero_templates", 0)),
@@ -2118,9 +2136,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--mode",
-        choices=("dsmac_sweep", "full_ladder", "opt_ablation", "kernel_quad"),
+        choices=("dsmac_sweep", "full_ladder", "opt_ablation", "kernel_quad", "transfer_triad"),
         required=True,
         help="Benchmark mode to execute.",
+    )
+    ap.add_argument(
+        "--arms",
+        default="T9+,T11+,T12+",
+        help="Comma-separated arms for transfer_triad (e.g. 'T9+,T11+,T12+' or 'T9,T9+,T11,T11+,T12,T12+').",
     )
     ap.add_argument("--metadata", type=Path, default=None, help="Path to dataset metadata.csv.")
     ap.add_argument("--images-dir", type=Path, default=None, help="Path to thermal images directory.")
@@ -2219,8 +2242,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"ERROR: Jetson power mode is {hw.get('nvpmodel_mode')!r}, expected '15W'.", file=sys.stderr)
             return 2
 
-    # Resolve mode-aware default frame count (400 for kernel_quad, 100 for dsmac_sweep / full_ladder)
-    n_frames_cfg = args.n_frames if args.n_frames is not None else (400 if args.mode == "kernel_quad" else 100)
+    # Resolve mode-aware default frame count (400 for kernel_quad/transfer_triad, 100 for dsmac_sweep/full_ladder)
+    n_frames_cfg = args.n_frames if args.n_frames is not None else (400 if args.mode in ("kernel_quad", "transfer_triad") else 100)
 
     # Optional frozen_t12_manifest.json loading & SHA-256 verification
     manifest_info: Optional[Dict[str, Any]] = None
@@ -2296,6 +2319,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         configs = build_kernel_quad_configs(
             c2_best_k=args.c2_best_k, max_disc_px=args.max_disc_px, manifest_info=manifest_info,
         )
+    elif args.mode == "transfer_triad":
+        n_req = min(16, n_frames_cfg) if args.dry_run else (len(all_rows) if n_frames_cfg <= 0 else n_frames_cfg)
+        selected_rows = list(all_rows[:n_req]) if n_req >= len(all_rows) else select_stratified_frames(all_rows, n_req, seed=args.seed)
+        split_source = "all_rows" if n_req >= len(all_rows) else "stratified_4band"
+        frame_items = [(r, None) for r in selected_rows]
+        arm_names = [a.strip() for a in args.arms.split(",") if a.strip()]
+        configs = []
+        for an in arm_names:
+            cfg = tb.make_config(an)
+            is_plus = an.endswith("+")
+            is_t12 = an.startswith("T12")
+            cfg["opt_use_opt2"] = bool(is_t12 or is_plus)
+            cfg["opt_use_opt3"] = bool(is_t12)
+            cfg["opt_use_opt4_or_7"] = "opt7" if (is_t12 and is_plus) else ("opt4" if is_t12 else "none")
+            cfg["opt_use_opt6"] = False
+            cfg["opt_use_opt8"] = bool(is_t12 and is_plus)
+            configs.append(cfg)
         split_source = "test400_full" if (n_req == 0 or n_req >= len(all_rows)) else "stratified_4band"
     else:  # opt_ablation
         nh = min(6, args.n_hard) if args.dry_run else args.n_hard
@@ -2348,15 +2388,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if isinstance(kstat_arm.get("error"), str):
             kstat_arm["error"] = _redact_home_paths(kstat_arm["error"])
         arm_kernel_status[cid] = dict(kstat_arm)
-        if args.mode == "kernel_quad":
+        if args.mode in ("kernel_quad", "transfer_triad"):
             print(
                 f"[jetson-prof] arm {cid:<5} kernel_mode: requested={kstat_arm['requested']} "
-                f"loaded={kstat_arm['loaded']} arch={kstat_arm['arch']} err={kstat_arm['error']}",
+                f"loaded={kstat_arm['loaded']} arch={kstat_arm['arch']} "
+                f"ret={kstat_arm.get('retrieval_active')} pk={kstat_arm.get('dsmac_peaks_active')} "
+                f"grad={kstat_arm.get('dsmac_grad_active')} rend={kstat_arm.get('render_active')} err={kstat_arm['error']}",
                 flush=True,
             )
-            if args.require_kernels and not args.dry_run and req_kernels and not kstat_arm["loaded"]:
+            if args.require_kernels and not args.dry_run and req_kernels and not (
+                kstat_arm["loaded"]
+                and kstat_arm.get("retrieval_active")
+                and kstat_arm.get("dsmac_peaks_active")
+                and kstat_arm.get("dsmac_grad_active")
+                and kstat_arm.get("render_active")
+            ):
                 print(
-                    f"ERROR: --require-kernels set, but sd.kernels failed to load for {cid}: {kstat_arm['error']}",
+                    f"ERROR: --require-kernels set, but all 4 sd.kernels failed to activate for {cid}: {kstat_arm}",
                     file=sys.stderr,
                 )
                 return 3
@@ -2416,24 +2464,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     regression_parity: Dict[str, Any] = {}
     speedup_ratios: Dict[str, Any] = {}
-    if args.mode == "kernel_quad":
-        if "T9" in per_cfg_records and "T9+" in per_cfg_records:
-            regression_parity["T9+_vs_T9"] = compute_kernel_regression_parity(
-                per_cfg_records["T9"], per_cfg_records["T9+"], "T9", "T9+",
-            )
-            speedup_ratios["T9_to_T9+"] = compute_kernel_speedup_ratios(
-                per_cfg_records["T9"], per_cfg_records["T9+"], "T9", "T9+",
-            )
-        if "T12" in per_cfg_records and "T12+" in per_cfg_records:
-            regression_parity["T12+_vs_T12"] = compute_kernel_regression_parity(
-                per_cfg_records["T12"], per_cfg_records["T12+"], "T12", "T12+",
-            )
-            speedup_ratios["T12_to_T12+"] = compute_kernel_speedup_ratios(
-                per_cfg_records["T12"], per_cfg_records["T12+"], "T12", "T12+",
-            )
+    if args.mode in ("kernel_quad", "transfer_triad"):
+        for base_a, plus_a in (("T9", "T9+"), ("T11", "T11+"), ("T12", "T12+")):
+            if base_a in per_cfg_records and plus_a in per_cfg_records:
+                regression_parity[f"{plus_a}_vs_{base_a}"] = compute_kernel_regression_parity(
+                    per_cfg_records[base_a], per_cfg_records[plus_a], base_a, plus_a,
+                )
+                speedup_ratios[f"{base_a}_to_{plus_a}"] = compute_kernel_speedup_ratios(
+                    per_cfg_records[base_a], per_cfg_records[plus_a], base_a, plus_a,
+                )
         if "T9" in per_cfg_records and "T12+" in per_cfg_records:
             speedup_ratios["T9_to_T12+"] = compute_kernel_speedup_ratios(
                 per_cfg_records["T9"], per_cfg_records["T12+"], "T9", "T12+",
+            )
+        if "T9+" in per_cfg_records and "T12+" in per_cfg_records:
+            speedup_ratios["T9+_to_T12+"] = compute_kernel_speedup_ratios(
+                per_cfg_records["T9+"], per_cfg_records["T12+"], "T9+", "T12+",
             )
 
     summary = {

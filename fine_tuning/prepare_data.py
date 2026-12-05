@@ -1576,11 +1576,32 @@ class ShardPatchStore:
         self.alt_hints = idx_data["alt_hint"][sel]
 
         self._cache: OrderedDict[int, Dict[str, np.ndarray]] = OrderedDict()
+        # Optional zero-CRC32 memory-mapped shard directories (<shards_dir>/mmap/<shard_stem>/*.npy).
+        # Avoids 1.5s/sample ZIP CRC32 thrashing under shuffled multi-worker DataLoader reads.
+        mmap_root = os.path.join(self.shards_dir, "mmap")
+        self._mmap_dirs: List[Optional[str]] = []
+        for sf in self.shard_files:
+            stem = os.path.splitext(os.path.basename(sf))[0]
+            cand = os.path.join(mmap_root, stem)
+            if os.path.isfile(os.path.join(cand, "sat_u8.npy")):
+                self._mmap_dirs.append(cand)
+            else:
+                self._mmap_dirs.append(None)
+        self._mmap_handles: Dict[int, Dict[str, np.ndarray]] = {}
 
     def __len__(self) -> int:
         return int(self.lats.size)
 
     def _load_shard(self, slot: int) -> Dict[str, np.ndarray]:
+        mdir = self._mmap_dirs[slot]
+        if mdir is not None:
+            mh = self._mmap_handles.get(slot)
+            if mh is not None:
+                return mh
+            keys = ("sat_u8", "valid_u8", "dem_rel_i16", "meta_f32", "latlon_f64")
+            mh = {k: np.load(os.path.join(mdir, f"{k}.npy"), mmap_mode="r") for k in keys}
+            self._mmap_handles[slot] = mh
+            return mh
         hit = self._cache.get(slot)
         if hit is not None:
             self._cache.move_to_end(slot)

@@ -426,7 +426,11 @@ def _to_rgb3_tensor(img: np.ndarray, mask: np.ndarray, device: torch.device) -> 
     return t.unsqueeze(0).expand(3, -1, -1).contiguous()
 
 
-def _group_spatial_buckets(tensors: Sequence[torch.Tensor], max_pad_ratio: float = 1.10) -> List[List[int]]:
+def _group_spatial_buckets(
+    tensors: Sequence[torch.Tensor],
+    max_pad_ratio: float = 1.10,
+    max_batch: int = 8,
+) -> List[List[int]]:
     n = len(tensors)
     if n == 0:
         return []
@@ -437,6 +441,8 @@ def _group_spatial_buckets(tensors: Sequence[torch.Tensor], max_pad_ratio: float
         h, w = dims[idx]
         placed = False
         for grp in groups:
+            if max_batch > 0 and len(grp) >= max_batch:
+                continue
             gh = max(h, max(dims[j][0] for j in grp))
             gw = max(w, max(dims[j][1] for j in grp))
             gh16 = ((gh + 15) // 16) * 16
@@ -1694,22 +1700,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if int(f0s[i]["keypoints"].shape[1]) >= 4 and int(f1s[i]["keypoints"].shape[1]) >= 4
                 ]
                 if keep:
-                    kf0 = [f0s[i] for i in keep]
-                    kf1 = [f1s[i] for i in keep]
-                    kpairs = [valid_pairs[i] for i in keep]
-                    loss, step_stats = compute_lightglue_batch_loss(
-                        wrapper=wrapper,
-                        f0s=kf0,
-                        f1s=kf1,
-                        pairs=kpairs,
-                        lg_cfg=lg_cfg,
-                        neg_loss_weight=float(cfg.physics.lg_neg_loss_weight),
-                        device=device,
-                        amp_enabled=amp_enabled,
-                        amp_dtype=amp_dtype,
-                    )
-                    if torch.isfinite(loss):
-                        scaler.scale(loss).backward()
+                    # Micro-batch gradient accumulation (LightGlue uses LayerNorm + strictly per-pair NLL/BCE,
+                    # so chunking keep into lg_micro_bs=8 gives identical gradients at ~4x lower peak VRAM).
+                    lg_micro_bs = min(8, len(keep))
+                    chunks = [keep[c0 : c0 + lg_micro_bs] for c0 in range(0, len(keep), lg_micro_bs)]
+                    total_keep = float(len(keep))
+                    weighted_loss_sum = 0.0
+                    any_finite = False
+                    step_stats = []
+                    for ci, ck_idx in enumerate(chunks):
+                        is_last = ci == (len(chunks) - 1)
+                        sync_ctx = (
+                            wrapper.no_sync()
+                            if (world_size > 1 and not is_last and hasattr(wrapper, "no_sync"))
+                            else contextlib.nullcontext()
+                        )
+                        kf0 = [f0s[i] for i in ck_idx]
+                        kf1 = [f1s[i] for i in ck_idx]
+                        kpairs = [valid_pairs[i] for i in ck_idx]
+                        with sync_ctx:
+                            c_loss, c_stats = compute_lightglue_batch_loss(
+                                wrapper=wrapper,
+                                f0s=kf0,
+                                f1s=kf1,
+                                pairs=kpairs,
+                                lg_cfg=lg_cfg,
+                                neg_loss_weight=float(cfg.physics.lg_neg_loss_weight),
+                                device=device,
+                                amp_enabled=amp_enabled,
+                                amp_dtype=amp_dtype,
+                            )
+                            step_stats.extend(c_stats)
+                            if torch.isfinite(c_loss):
+                                weight = float(len(ck_idx)) / total_keep
+                                scaler.scale(c_loss * weight).backward()
+                                weighted_loss_sum += float(c_loss.detach().item()) * weight
+                                any_finite = True
+                    if any_finite:
                         if float(lg_cfg.grad_clip) > 0.0:
                             scaler.unscale_(opt)
                             torch.nn.utils.clip_grad_norm_(
@@ -1718,7 +1745,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             )
                         scaler.step(opt)
                         scaler.update()
-                        loss_val = float(loss.detach().item())
+                        loss_val = float(weighted_loss_sum)
                 elif world_size > 1:
                     # Keep DDP gradient reduction synchronized if a rank had zero valid pairs
                     dummy = sum(p.sum() for p in lg.parameters() if p.requires_grad) * 0.0
@@ -1762,6 +1789,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     samples_per_s=round(sps, 2),
                     loss=loss_val,
                 )
+
+            if rank == 0 and ckpt_mgr is not None:
+                _ms_map = {
+                    max(1, int(round(total_steps / 3.0))): "p33",
+                    max(1, int(round(2.0 * total_steps / 3.0))): "p66",
+                    total_steps: "p100",
+                }
+                if step in _ms_map:
+                    _ms_tag = _ms_map[step]
+                    _ms_path = run_dir / "exports" / f"lg_disk_{_ms_tag}.pt"
+                    _ms_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_torch_save(
+                        {
+                            "lg": {k: v.detach().cpu() for k, v in lg.state_dict().items()},
+                            "disk_weights_sha256": disk_sha,
+                            "meta": {
+                                "disk_weights": disk_path or "random",
+                                "milestone": _ms_tag,
+                                "step": int(step),
+                                "seen": int(seen),
+                                "config_sha256": config_sha256(cfg),
+                            },
+                        },
+                        _ms_path,
+                    )
+                    print(f"[train_lightglue] exported milestone {_ms_tag} -> {_ms_path}", flush=True)
 
             # Safety-constrained validation
             if step % val_every == 0 or step == total_steps:

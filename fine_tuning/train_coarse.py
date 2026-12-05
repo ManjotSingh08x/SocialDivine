@@ -1560,6 +1560,36 @@ def _run_stage(
                     if hb is not None:
                         hb.update_metrics(last_ckpt=info["ckpt_file"])
 
+            # Export 33% / 66% / 100% production milestone checkpoints for VICRegL checkpoint sweep
+            if rank == 0 and stage_name == "vicregl":
+                _ep_num = ep + 1
+                _ms_ep_map = {
+                    max(1, int(round(epochs / 3.0))): "p33",
+                    max(1, int(round(2.0 * epochs / 3.0))): "p66",
+                    epochs: "p100",
+                }
+                if _ep_num in _ms_ep_map:
+                    _ms_tag = _ms_ep_map[_ep_num]
+                    _ms_path = run_dir / "exports" / f"{enc_tag}_{_ms_tag}.pt"
+                    _ms_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_torch_save(
+                        {
+                            "config": raw_model.enc.config(),
+                            "encoder": {k: v.detach().cpu() for k, v in raw_model.enc.state_dict().items()},
+                            "meta": {
+                                "arch": args.arch,
+                                "stage": stage_name,
+                                "milestone": _ms_tag,
+                                "epoch": _ep_num,
+                                "step": global_step,
+                                "seen": global_seen,
+                                "config_sha256": config_sha256(cfg),
+                            },
+                        },
+                        _ms_path,
+                    )
+                    print(f"[train_coarse] exported milestone {_ms_tag} -> {_ms_path}", flush=True)
+
     # Restore best weights from this stage for handoff to next stage or final export
     if best_enc_sd is not None and not drained:
         raw_model.enc.load_state_dict(best_enc_sd, strict=True)
