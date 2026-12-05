@@ -164,73 +164,9 @@ T_TIERS = {
             "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
             "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
             "p1_inv_st": 600.0},
-    # Fast-fallback counterpart of T11: skips 4-corner quads (Rung 4/5) and trims S1/S2b to 16/20 under tight
-    # wall-clock budgets while keeping every A1-A6c unseen-drone/compass/distractor safety guard intact.
-    "t11_fast": {"name": "T11_FAST", "crop_margin": 0.1, "match_long_side": 1440,
-                 "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 1.5,
-                 "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
-                 "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
-                 "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
-                 "s2c_enabled": False, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
-                 "s2d_enabled": False, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
-                 "s2cd_min_alt_m": 0.0, "s2cd_min_footprint_m": 1250.0, "s2c_render_at_own_scale": True,
-                 "quad_bigpatch_batch": True, "ops_budget_enabled": False,
-                 "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
-                 "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
-                 "rc_min_inliers_refine": 40,
-                 "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
-                 "s1_veto_alt_rel_tol": 0.2, "s1_veto_min_grid_occ": 0.25, "s1_veto_use_p1_rot": True,
-                 "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
-                 "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
-                 "verify_max_rot_deg": 7.0, "verify_max_yaw_deg": 25.0, "pnp_max_shift_rel_alt": 0.25,
-                 "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
-                 "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
-                 "p1_inv_st": 600.0},
-    # T12: T11 unified single-engine cascade + modular T12 blocks in T_PIPELINE_BLOCKS["t12"] (B1 border erosion,
-    # B2 k=9 symmetric DSMAC sweep, B3 shared Huber flat-field, B4 40 m flyable-ground DEM AGL, B6 Stage 2e
-    # gradient-orientation alignment -> hardened 3D Double-Lock, B11c 2.0x polish view carry-over, OPT-2/3/4/5).
-    "t12": {"name": "T12", "crop_margin": 0.1, "match_long_side": 1440,
-            "s1_k": 24, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 1.5,
-            "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
-            "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
-            "s2b_enabled": True, "s2b_k_tail_max": 28, "s2b_thr": 55,
-            "s2c_enabled": True, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
-            "s2d_enabled": True, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
-            "s2cd_min_alt_m": 0.0, "s2cd_min_footprint_m": 1250.0, "s2c_render_at_own_scale": True,
-            "quad_bigpatch_batch": True, "ops_budget_enabled": False,
-            "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
-            "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
-            "rc_min_inliers_refine": 40,
-            "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
-            "s1_veto_alt_rel_tol": 0.2, "s1_veto_min_grid_occ": 0.25, "s1_veto_use_p1_rot": True,
-            "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
-            "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
-            "verify_max_rot_deg": 7.0, "verify_max_yaw_deg": 25.0, "pnp_max_shift_rel_alt": 0.25,
-            "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
-            "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
-            "p1_inv_st": 600.0},
-    # Fast-fallback counterpart of T12: drops 4-corner quads, trims S1/S2b to 16/20, trims B2 sweep to 5 & B6 max_try to 2.
-    "t12_fast": {"name": "T12_FAST", "crop_margin": 0.1, "match_long_side": 1440,
-                 "s1_k": 16, "s1_thr": 80, "s1_b_inside_thr": 80, "s1_b_inside_min_ratio": 1.5,
-                 "s2_up15_k": 0, "s2_up15_mode": "ff_clahe", "s2_up15_scale": 1.5, "s2_up15_thr": 60, "s2_up15_ft": 0.05,
-                 "s2a_enabled": True, "s2a_k_ff": 10, "s2a_k_raw": 4, "s2a_scale": 0.65, "s2a_thr": 55,
-                 "s2b_enabled": True, "s2b_k_tail_max": 20, "s2b_thr": 55,
-                 "s2c_enabled": False, "s2c_k": 6, "s2c_shift_frac": 0.25, "s2c_thr": 65,
-                 "s2d_enabled": False, "s2d_k": 7, "s2d_scale": 1.5, "s2d_shift_frac": 0.25, "s2d_thr": 55,
-                 "s2cd_min_alt_m": 0.0, "s2cd_min_footprint_m": 1250.0, "s2c_render_at_own_scale": True,
-                 "quad_bigpatch_batch": True, "ops_budget_enabled": False,
-                 "rc_enabled": True, "rc_up": 1.5, "rc_polish_up": 2.0, "rc_inv_st": 600.0, "rc_loss_f_scale": 1.0,
-                 "rc_strat_grid": 12, "rc_strat_cap": 12, "rc_max_alt_rel": 0.35, "rc_max_reproj_px": 1.9,
-                 "rc_min_inliers_refine": 40,
-                 "s1_veto_min_pnp_inliers": 80, "s1_veto_max_reproj_px": 2.0, "s1_veto_alt_abs_tol_m": 40.0,
-                 "s1_veto_alt_rel_tol": 0.2, "s1_veto_min_grid_occ": 0.25, "s1_veto_use_p1_rot": True,
-                 "verify_min_pnp_inliers": 170, "verify_max_reproj_px": 1.52, "verify_max_pol_px": 1.65,
-                 "verify_min_grid_occ": 0.375, "verify_alt_abs_tol_m": 35.0, "verify_alt_rel_tol": 0.15,
-                 "verify_max_rot_deg": 7.0, "verify_max_yaw_deg": 25.0, "pnp_max_shift_rel_alt": 0.25,
-                 "s2cd_verify_min_pnp_inliers": 170, "s2cd_verify_min_grid_occ": 0.375,
-                 "boresight_pitch_deg": 0.0, "boresight_roll_deg": 0.0, "focal_scale": 1.0, "takeoff_dem_m": None,
-                 "p1_inv_st": 600.0},
 }
+# T12 shares T11's base cascade parameters and activates modular blocks via T_PIPELINE_BLOCKS["t12"].
+T_TIERS["t12"] = {**T_TIERS["t11"], "name": "T12"}
 
 # ---- Modular T8..T12 Pipeline Block Presets & Individual Per-Block Toggles ------------------------
 # Keeps T_TIERS["t8".."t10"] strictly equal to frozen/t8_t9_t10_test320_manifest.json while allowing
@@ -271,32 +207,22 @@ _T_BASE_BLOCKS_OFF = {
 }
 
 T_PIPELINE_BLOCKS = {
-    "t8":       dict(_T_BASE_BLOCKS_OFF),
-    "t9":       dict(_T_BASE_BLOCKS_OFF),
-    "t10":      dict(_T_BASE_BLOCKS_OFF),
-    "t11":      dict(_T_BASE_BLOCKS_OFF),
-    "t11_fast": dict(_T_BASE_BLOCKS_OFF),
-    "t12":      dict(_T_BASE_BLOCKS_OFF,
-                     b4_flyable_dem_agl=True, b4_deadband_m=40.0,
-                     b3_coarse_flatfield=True,
-                     b1_dsmac_border_erode=True, b2_dsmac_sweep_k=9,
-                     b6_stage2e_orient_rc=True, b6_max_try=6, b6_min_inl=170, b6_max_reproj=1.52,
-                     b6_global_min_inl=200, b6_global_min_occ=0.4375, b6_max_global_peaks=2,
-                     b7_dem_patch_polish=False,
-                     b11_polish_view_carryover=True,
-                     opt_shared_flatfield_cache=True, opt_rc_qfeat_cache=True, opt_share_b7_render=False),
-    "t12_fast": dict(_T_BASE_BLOCKS_OFF,
-                     b4_flyable_dem_agl=True, b4_deadband_m=40.0,
-                     b3_coarse_flatfield=True,
-                     b1_dsmac_border_erode=True, b2_dsmac_sweep_k=5,
-                     b6_stage2e_orient_rc=True, b6_max_try=2, b6_min_inl=170, b6_max_reproj=1.52,
-                     b6_global_min_inl=200, b6_global_min_occ=0.4375, b6_max_global_peaks=2,
-                     b7_dem_patch_polish=False,
-                     b11_polish_view_carryover=True,
-                     opt_shared_flatfield_cache=True, opt_rc_qfeat_cache=True, opt_share_b7_render=False),
+    "t8":  dict(_T_BASE_BLOCKS_OFF),
+    "t9":  dict(_T_BASE_BLOCKS_OFF),
+    "t10": dict(_T_BASE_BLOCKS_OFF),
+    "t11": dict(_T_BASE_BLOCKS_OFF),
+    "t12": dict(_T_BASE_BLOCKS_OFF,
+                b4_flyable_dem_agl=True, b4_deadband_m=40.0,
+                b3_coarse_flatfield=True,
+                b1_dsmac_border_erode=True, b2_dsmac_sweep_k=9,
+                b6_stage2e_orient_rc=True, b6_max_try=6, b6_min_inl=170, b6_max_reproj=1.52,
+                b6_global_min_inl=200, b6_global_min_occ=0.4375, b6_max_global_peaks=2,
+                b7_dem_patch_polish=False,
+                b11_polish_view_carryover=True,
+                opt_shared_flatfield_cache=True, opt_rc_qfeat_cache=True, opt_share_b7_render=False),
 }
 
-# Set any entry from None -> bool/int/float to override that block on ANY tier ("t8".."t12_fast").
+# Set any entry from None -> bool/int/float to override that block on ANY tier ("t8".."t12").
 T_BLOCK_OVERRIDES = {
     # Coarse & Query-Prep (T12)
     "b4_flyable_dem_agl": None,
@@ -363,8 +289,7 @@ T_BLOCK_OVERRIDES = {
 # sha256 0cb435ea... (manifest model_spec). "legacy_final" keeps DISK_LG_CKPT (p67).
 T_TIER_CKPT = {"t8": "lg_disk_epipolar_v1_p100.pt", "t9": "lg_disk_epipolar_v1_p100.pt",
                "t10": "lg_disk_epipolar_v1_p100.pt", "t11": "lg_disk_epipolar_v1_p100.pt",
-               "t11_fast": "lg_disk_epipolar_v1_p100.pt", "t12": "lg_disk_epipolar_v1_p100.pt",
-               "t12_fast": "lg_disk_epipolar_v1_p100.pt"}
+               "t12": "lg_disk_epipolar_v1_p100.pt"}
 T_DISK_AMP = True
 T_DEM_BBOX = None                    # his DemSampler(dem, bbox=None): the whole Copernicus tile (PNP_DEM file)
 # His Orin NX 15 W op-count latency model (calibrated_orin_nx_15w_s) and its fixed limits (23.1 / 22.4 / 23.0 / 22.9 s
@@ -379,25 +304,6 @@ T_PASS2_MAX_RENDER_PX = 960          # cap Pass-2 Sat-on-DEM render long side (i
 T_PASS2_MAX_POLISH_PX = 1152         # cap Pass-2 2.0x polish long side (identity on 320x256, safe on 640x512/1280x1024)
 T_COST_PRIOR_S = {"match065": 0.45, "match10": 0.55, "match15": 0.6, "match_quad": 1.6, "rc": 1.05, "rc20": 1.2,
                   "render_quad": 2.0, "orient_rc": 1.2, "b7": 0.6}
-# Fast fallback: run T_FAST_TIER ("t11_fast" for t11; auto-paired "t12_fast" when FINE_SCHEDULE == "t12") under tight budget.
-T_FAST_TIER = "t11_fast"             # fallback tier when time left < T_FAST_MIN_LEFT_S / T_FAST_MIN_LEFT_S2_S (None = off)
-T_FAST_TIER_MAP = {
-    "t8": None, "t9": None, "t10": None,
-    "t11": "t11_fast", "t11_fast": "t11_fast",
-    "t12": "t12_fast", "t12_fast": "t12_fast",
-}
-T_FAST_MIN_LEFT_S = 14.0
-T_FAST_MIN_LEFT_S2_S = 10.0
-
-
-def resolve_fast_tier(tier_name=None):
-    """Return effective fast-fallback tier (auto-pairs t11/t12 unless T_FAST_TIER was explicitly customized)."""
-    name = tier_name or FINE_SCHEDULE
-    if not T_FAST_TIER:
-        return None
-    if T_FAST_TIER == "t11_fast" and name in T_FAST_TIER_MAP:
-        return T_FAST_TIER_MAP[name]
-    return T_FAST_TIER
 
 
 def resolve_tier_config(tier_name=None):
