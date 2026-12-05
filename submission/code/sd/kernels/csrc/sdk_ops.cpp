@@ -11,4 +11,16 @@ TORCH_LIBRARY(sdk, m) {
   // CAEVL retrieval (CPU): out = toks[idx].astype(float32), bit-identical; greedy NMS of localise.nms_topk
   m.def("gather_f16_f32(Tensor toks, Tensor idx, Tensor(a!) out) -> ()");
   m.def("greedy_nms(Tensor order, Tensor e, Tensor n, float r2, int k) -> Tensor");
+  // DSMAC orientation field (sd/dsmac._grad + orient_scores' per-pixel maths): 7x7 replicate blur, then Sobel ->
+  // (G complex64 (fh, fw) zero-padded, mag*mag (H, W), gx, gy (empty unless want_grad)); mode = accumulation order;
+  // what = 1 G / 2 mag*mag / 3 both
+  m.def("gauss7(Tensor x, Tensor w, int mode) -> Tensor");
+  m.def("sobel_orient(Tensor xb, Tensor V, int fh, int fw, int mode, bool want_grad, int what) -> (Tensor, Tensor, Tensor, Tensor)");
+  // one map file's part of MapSet.render (sd/mapsrc.py): coordinate interpolation (T = Ay @ grid given, two
+  // non-zeros per Ax row: column k0 and weights aw), OpenCV's float-map bilinear remap of the image and its
+  // validity (BORDER_CONSTANT 0), cov >= 0.999, first-file-wins merge into img / acc; dbg (4, Hw, Ww): map_x,
+  // map_y, value, cov of this file (experiments). src: uint8 pyramid block (value lut[b], valid b > 0) or float32
+  // with a uint8 valid. imode / rmode: rounding order of the float64 interpolation / the remap sum.
+  m.def("render_window(Tensor Tx, Tensor Ty, Tensor ak0, Tensor aw, Tensor src, Tensor? valid, Tensor lut, "
+        "Tensor tab, Tensor(a!) img, Tensor(b!) acc, int v0, int u0, int imode, int rmode, Tensor(c!)? dbg) -> ()");
 }
