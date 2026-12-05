@@ -1,7 +1,60 @@
-# Handoff: custom kernels for the per-image pipeline (Jetson Orin NX)
+# Handover: workspace, access, rules, and the custom-kernel work (Jetson Orin NX)
 
-Written 5 Dec 2026 by the Claude session that did this work, for the teammate taking it over. Read it top to bottom
-once; every command below has been run in this setup.
+Written 5 Dec 2026 by the Claude session that did this work, for the teammate (human or Claude) taking it over.
+Read it top to bottom once. Every command below has been run in this setup.
+
+**Start here:** §0 access, §0.2 how we work, §6 current work.
+
+## 0. Access, machines and accounts
+
+All SSH goes over Tailscale (tailnet `turtle-dorian` for the team boxes, `goose-salary` for the Orin). Keys are the
+user's (`~/.ssh/godkey`, `~/.ssh/godkey.pem` on the laptop). Nothing secret is written here: if a key or password is
+needed, ask the user. Sudo passwords are never stored.
+
+| machine | how to reach it | what it is / notes |
+|---|---|---|
+| **Orin NX (the target)** | `ssh box@white.goose-salary.ts.net` | Jetson Orin NX 16 GB at **15 W, 4 cores online**. Every kernel is built and proven here. Never run `jetson_clocks`. Layout in §2 and `~/experiments/README.md`. |
+| **kratos** | `ssh kratos` (= `xeon@kratos.turtle-dorian.ts.net`, key `~/.ssh/godkey`) | x86, RTX 5070 Ti 16 GB. Repo `~/SocialDivine` (`.venv`: torch 2.8.0+cu128; nvcc there is 12.4). Models `~/ext/sd_final2/models`. **Shared and busy**: about 23 users, load ~14, another team's inference service holds ~9 GB of the GPU. Used for training and preprocessing by the team; don't use it for kernel work. |
+| **poseidon** | `ssh xeon@10.25.1.8` (the user wants the IP, not the `poseidon` alias) | Team GPU server. **As of 5 Dec its NVIDIA driver/library versions mismatch** (`nvidia-smi`: "Driver/library version mismatch", NVML 580.196): it needs a reboot (ask the user) before CUDA works. |
+| **veldora** | `ssh mallya@veldora` (140.245.238.160) | The user's Ubuntu 24.04 arm64 cloud box. `mallya` = admin (sudo needs the user's password), holds the clones, `interiit-repo-search` (cron every 3 h) and logins. `ubuntu` = no sudo (plain `ssh veldora` logs in as ubuntu via the local config). `interiit` = locked-down user. Not used for this work. |
+| **laptop** | (you are here) | Arch Linux, RTX 3060 (sm_86), nvcc 13.5, **no CUDA torch**: edit and sync only, don't test here. |
+
+**GitHub:** repo `ManjotSingh08x/SocialDivine` (private). `gh` is logged in as the user. The user's PR is **#27**.
+Don't merge to `main`; push only branches the user asked for.
+
+### 0.1 Workspace
+
+- `~/clonedrepos/interiitr/SocialDivine`: the main clone. **Other Claude sessions may work there** (a fork named
+  `custom-cuda-coarse-kernels` existed). Don't change it.
+- `~/clonedrepos/interiitr/SocialDivine-kernels`: **this work's git worktree** (branches `speedup-kernels`,
+  `speedup-kernels-rerank-wip`, `rerank-cfog-fp64-experiment`). Use a WIP commit, never a bare `git stash`: the
+  stash is shared across worktrees.
+- `~/clonedrepos/interiitr/localdev/`: a small local dataset/venv (CPU torch). Not used here.
+- Inside the repo:
+  - `submission/` = the shipped solution (`code/sd/*`, `settings.py` = every tunable).
+  - `code/sd/kernels/` = the kernel library.
+  - `scripts/kernels/` = dumps, equivalence and Gantt tools, plus this file.
+  - `tests/test_kernels_*.py` = the proofs.
+
+### 0.2 How the user works (rules, from the conversation and saved memories)
+
+- **Bit-identical, proven on real dumped inputs, on the Orin** (§1). Show numbers, not reasoning.
+- **Commit only after a successful targeted test run.** Small tests, never the full suite. One kernel or step per
+  commit, with the numbers in the message.
+- **Autonomy** (memory "autonomous-runs"): queue long Orin runs back to back, set a watcher that wakes you when each
+  finishes, report results with the comparison to the best previous run, and keep working meanwhile. Never leave the
+  Orin idle when work is queued. **But ask before stopping or contaminating a running harness evaluation**: the user
+  chose case by case (twice "stop it", once "run anyway").
+- **Short, simple shell commands** (memory "simple-commands"): one purpose per command, no long chained one-liners
+  with `eval` or nested quoting, so approvals are quick.
+- **Never broad `pkill` / `docker kill`:** stop only your own processes by exact PID or container name. The
+  permission classifier blocks the broad form.
+- **Never edit the Orin's `~/code/SocialDivine`** (git pull only). Develop in `~/kernels_dev`. Runs go in
+  `~/runs/<campaign>/`.
+- The user writes tersely, often by voice ("JSON" = Jetson, "DSPack" = DSMAC, "PT" = PR). Ask if genuinely unclear.
+  The user likes a short status table and a direct answer to "status ?".
+- **Deadlines:** first submission 6 Dec 2026, final 12 Dec 2026 18:00 (`frozen/`, `README.md`, `report/`,
+  `presentation/`). The frozen submission is not this branch: changes reach it only via a merged PR.
 
 ## 1. The goal and the rules the user set
 
@@ -111,6 +164,24 @@ bit-identical but 0.8× (float64 FMA-bound on the Orin GPU).
   the threads.
 - **Never `pkill`/`docker kill` broadly** (the permission classifier blocks it, and it could hit others' jobs). Stop
   your own processes by exact PID / container name.
+
+## 5b. The workflow for one new kernel (what every shipped kernel went through)
+
+1. **Profile on the Orin first:** wrap the call sites with timers, sync CUDA, use the dumps. Pick the target from
+   the numbers. Twice the obvious target was wrong (CFOG float64, the rerank threads).
+2. **Read the reference op by op:** every torch / numpy / cv2 op rounds once; note broadcasts, scalar ops, reductions.
+3. **Write the kernel with a `mode` switch** for each rounding order you can't know (FMA or not, tap order, sum split,
+   `abs` implementation). Register it in `csrc/sdk_ops.cpp` (schema) + `TORCH_LIBRARY_IMPL` in the `.cu`.
+4. **Experiment test:** per stage, the % of bit-equal values for each mode against the reference, under production
+   flags and, for cv2, inside the image. Pick the mode that hits 100%. If none does, find the missing op (the scalar
+   reciprocal and the 4-accumulator sum were found this way).
+5. **Gate test:** whole function bit-identical on every real input, 0 bytes leaked, peak memory ≤ reference, plus
+   timing.
+6. **Wire it behind `settings.KERNELS["name"]`, off.** Commit kernel + test + rebuilt `.so` (BUILD.json sha256s must
+   match the sources).
+7. **End to end:** `equiv_candidates.py` (coarse) or `equiv_rerank.py` (rerank), off/on/off/on, identical output.
+   Then switch it on, re-run the regression tests with the new library, commit, push, update the PR description.
+8. **When it matters:** a full `real400` harness pair against `main` for latency and accuracy, plus the Gantt chart.
 
 ## 6. In progress (uncommitted on the laptop until this handoff → now on branch `speedup-kernels-rerank-wip`)
 
