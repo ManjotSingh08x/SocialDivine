@@ -1,14 +1,16 @@
 {
  "sm87": {
-  "built": "2026-12-05 02:13:36",
+  "built": "2026-12-05 03:36:35",
   "cuda": "12.6",
   "nvcc": "Build cuda_12.6.r12.6/compiler.34714021_0",
-  "sha256": "c785f0e462a4f665c699a5da977b8d5a56dcfeba4d81d07f8e5ed8fcc3c2b6dc",
+  "sha256": "2252f240a8d31f56ebe876f48a90be616a199e1d968f0012ae73d7c62b9f73b6",
   "sources": {
+   "dsmac_grad.cu": "719c57fd6d66da9fc7c20e7e93e5e3716795bae5a4cb74d59055a90e7634180b",
    "dsmac_peaks.cu": "14db71ecc97deed2ed491f4cd630750191bce2eacd6bb7915a639a14aed2357d",
    "ping.cu": "ae708885437ac8a9d55aa0784fab15bfb642981c2f1c05d18d8e5a83e16e6f69",
+   "render.cu": "9688942d77869376480e90b8471ee87145a674eb08aaf9ab406531936ad71bf7",
    "retrieval.cpp": "d687bd4a10c76099af49cffe8523f91e06391ec4ca27eaf87798c9fdcf31413e",
-   "sdk_ops.cpp": "13c8274342c300478ceb6129ff97940678247d4bc69d967177d97c163e51abda"
+   "sdk_ops.cpp": "0979fb60012ca130beefd94767043c13b12ef2351c7a518a48bea1c8b989311c"
   },
   "torch": "2.8.0"
  }
