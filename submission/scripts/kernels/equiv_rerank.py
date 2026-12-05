@@ -42,9 +42,15 @@ def main():
     settings.RERANK_BUDGET_S = float("inf")
     base = dict(settings.KERNELS)
     maps = MapSet.from_index(load_index(settings.PREPROCESS_DIR), settings.MAP_DIR, settings.PREPROCESS_DIR)
-    rr = rerank.make_reranker(maps, "cuda")
+    rr_of = {False: rerank.make_reranker(maps, "cuda")}
+    for k, v in sets.items():            # settings read at construction (e.g. RERANK_PROCS): a reranker per variant
+        setattr(settings, k, v)
+    rr_of[True] = rerank.make_reranker(maps, "cuda")
+    for k, v in orig.items():
+        setattr(settings, k, v)
 
     def run(on, q, g, cands):
+        rr = rr_of[on]
         settings.KERNELS.clear()
         settings.KERNELS.update(base)
         settings.KERNELS.update({n: on for n in names})
