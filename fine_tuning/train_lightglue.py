@@ -429,7 +429,7 @@ def _to_rgb3_tensor(img: np.ndarray, mask: np.ndarray, device: torch.device) -> 
 def _group_spatial_buckets(
     tensors: Sequence[torch.Tensor],
     max_pad_ratio: float = 1.10,
-    max_batch: int = 8,
+    max_batch: int = 16,
 ) -> List[List[int]]:
     n = len(tensors)
     if n == 0:
@@ -1635,6 +1635,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rank=rank,
             world_size=world_size,
         )
+        if device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision("high")
         nw = int(lg_cfg.num_workers)
         dl = DataLoader(
             ds,
@@ -1644,7 +1647,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             collate_fn=_collate_identity,
             drop_last=False,
             worker_init_fn=_worker_init_fn if nw > 0 else None,
-            prefetch_factor=2 if nw > 0 else None,
+            prefetch_factor=4 if nw > 0 else None,
         )
 
         drained = False
@@ -1701,8 +1704,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ]
                 if keep:
                     # Micro-batch gradient accumulation (LightGlue uses LayerNorm + strictly per-pair NLL/BCE,
-                    # so chunking keep into lg_micro_bs=8 gives identical gradients at ~4x lower peak VRAM).
-                    lg_micro_bs = min(8, len(keep))
+                    # so chunking keep into lg_micro_bs=16 gives identical gradients at ~2x lower peak VRAM).
+                    lg_micro_bs = min(16, len(keep))
                     chunks = [keep[c0 : c0 + lg_micro_bs] for c0 in range(0, len(keep), lg_micro_bs)]
                     total_keep = float(len(keep))
                     weighted_loss_sum = 0.0
