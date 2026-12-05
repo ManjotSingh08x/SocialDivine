@@ -651,8 +651,11 @@ DIAG_STDERR_TEE = False              # fd 2 through a pipe: native messages (NvM
 #   phasecong    rerank phase congruency after the inverse FFTs, fused (bit-identical M / m / A on 2759 real tiles, 2.0x);
 #                30/30 real400 frames give the identical rerank (order, CFOG peaks, RIFT inliers, cosine), rerank
 #                time -9 % (the CPU threads' CFOG / RIFT now bound it; RERANK_CFOG_GPU_SHARE 0.5-0.75 equal, 1.0 worse)
+#   rerank_render GPU tile render inside rerank._tile (bit-identical 30/30 real400 frames on Orin, but ~20% slower
+#                because per-tile GPU->CPU syncs contend with main-thread GPU PC/CFOG; kept False by default, toggleable)
 # Other GPUs (x86 twin: no sm build shipped) load nothing and keep the Python path.
-KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True, "render": True, "phasecong": True}
+KERNELS = {"retrieval": True, "dsmac_peaks": True, "dsmac_grad": True, "render": True, "phasecong": True,
+           "rerank_render": False}
 
 # ---- reproducibility and ablations ----------------------------------------
 SEED = 0                            # torch / numpy / OpenCV RANSAC; the pipeline has no other randomness

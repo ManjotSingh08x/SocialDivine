@@ -31,7 +31,9 @@ from sd import ttiers  # noqa: E402
 def test_default_remains_t11_plus_and_t12_presets_valid():
     assert settings.FINE_SCHEDULE == "t11"
     assert settings.T_FAST_TIER == "t11_fast"
-    assert all(settings.KERNELS.values())
+    for k_on in ("retrieval", "dsmac_peaks", "dsmac_grad", "render", "phasecong"):
+        assert settings.KERNELS[k_on] is True
+    assert settings.KERNELS["rerank_render"] is False
 
     assert settings.resolve_fast_tier("t11") == "t11_fast"
     assert settings.resolve_fast_tier("t12") == "t12_fast"
@@ -126,6 +128,22 @@ def test_sd_overrides_composes_arbitrary_t8_to_t12_hybrids(tmp_path, monkeypatch
         ov.write_text(json.dumps({"T_BLOCK_OVERRIDES.no_such_block": True}))
         with pytest.raises(KeyError):
             importlib.reload(settings)
+
+        # Selective per-kernel toggling on any target tier (e.g. T11 default or T12)
+        ov.write_text(json.dumps({
+            "FINE_SCHEDULE": "t11",
+            "KERNELS.phasecong": False,
+            "KERNELS.render": False,
+            "KERNELS.rerank_render": True,
+        }))
+        s4 = importlib.reload(settings)
+        assert s4.FINE_SCHEDULE == "t11"
+        assert s4.KERNELS["retrieval"] is True
+        assert s4.KERNELS["dsmac_peaks"] is True
+        assert s4.KERNELS["dsmac_grad"] is True
+        assert s4.KERNELS["phasecong"] is False
+        assert s4.KERNELS["render"] is False
+        assert s4.KERNELS["rerank_render"] is True
     finally:
         monkeypatch.delenv("SD_OVERRIDES")
         importlib.reload(settings)
