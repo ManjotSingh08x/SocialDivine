@@ -127,7 +127,8 @@ def _init_distributed() -> Tuple[int, int, int, torch.device]:
         else:
             device = torch.device("cpu")
         if not dist.is_initialized():
-            dist.init_process_group(backend=backend)
+            from datetime import timedelta
+            dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
         return rank, local_rank, world_size, device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return 0, 0, 1, device
@@ -1045,18 +1046,39 @@ class LightGlueStepDataset(Dataset):
         raw = store.get_sample(sample_idx)
 
         if float(sample_rng.random()) < float(self.phys_cfg.lg_neg_pair_prob):
-            want_hard = float(sample_rng.random()) < float(self.phys_cfg.lg_hard_distractor_frac)
-            distractor = None
+            hard_frac = float(self.phys_cfg.lg_hard_distractor_frac)
+            want_hard = float(sample_rng.random()) < hard_frac
+            distractor = store.sample_hard_distractor(sample_idx, sample_rng, min_dist_m=1000.0, max_dist_m=5000.0)
             if want_hard:
-                distractor = store.sample_hard_distractor(sample_idx, sample_rng, min_dist_m=1000.0, max_dist_m=5000.0)
-            neg_type = "hard_distractor" if (want_hard and distractor is not None) else "cloud_negative"
+                if distractor is not None:
+                    return generate_negative_fine_pair(
+                        raw,
+                        distractor,
+                        phys_cfg=self.phys_cfg,
+                        train_cfg=self.lg_cfg,
+                        rng=sample_rng,
+                        neg_type="hard_distractor",
+                        regime=regime,
+                        crop_bucket=bucket,
+                    )
+                # If configured for hard-distractor-only (hard_frac >= 1.0) and no zero-overlap distractor exists,
+                # cleanly fall through to a positive pair rather than injecting overlapping or cloud negatives!
+                if hard_frac >= 1.0:
+                    return generate_fine_pair(
+                        raw,
+                        phys_cfg=self.phys_cfg,
+                        train_cfg=self.lg_cfg,
+                        rng=sample_rng,
+                        regime=regime,
+                        crop_bucket=bucket,
+                    )
             return generate_negative_fine_pair(
                 raw,
                 distractor,
                 phys_cfg=self.phys_cfg,
                 train_cfg=self.lg_cfg,
                 rng=sample_rng,
-                neg_type=neg_type,
+                neg_type="cloud_negative",
                 regime=regime,
                 crop_bucket=bucket,
             )
@@ -1118,8 +1140,9 @@ def _build_val_suite_lg(
         s_idx = i % len(val_store)
         raw = val_store.get_sample(s_idx)
         dist_s = val_store.sample_hard_distractor(s_idx, rng, min_dist_m=1000.0, max_dist_m=5000.0)
-        if dist_s is None and len(val_store) >= 2:
-            dist_s = val_store.get_sample((s_idx + max(1, len(val_store) // 2)) % len(val_store))
+        if dist_s is None:
+            # Never silently pair overlapping ground crops into hard_pairs!
+            continue
         regime = "pass2_dem_persp" if (i % 5) >= 3 else "pass1_northup"
         pair = generate_negative_fine_pair(
             raw,
@@ -1127,7 +1150,7 @@ def _build_val_suite_lg(
             phys_cfg=cfg.physics,
             train_cfg=cfg.lightglue,
             rng=rng,
-            neg_type="hard_distractor" if dist_s is not None else "cloud_negative",
+            neg_type="hard_distractor",
             regime=regime,
             view_mode=views[i % len(views)],
             crop_bucket=int(buckets[i % len(buckets)]),
@@ -1137,11 +1160,13 @@ def _build_val_suite_lg(
     cloud_pairs: List[FinePair] = []
     for i in range(rank, n_cloud, world_size):
         rng = np.random.default_rng(np.random.SeedSequence([int(cfg.seed) + 88883, i]))
-        raw = val_store.get_sample(i % len(val_store))
+        s_idx = i % len(val_store)
+        raw = val_store.get_sample(s_idx)
+        dist_s = val_store.sample_hard_distractor(s_idx, rng, min_dist_m=1000.0, max_dist_m=5000.0)
         regime = "pass2_dem_persp" if (i % 5) >= 3 else "pass1_northup"
         pair = generate_negative_fine_pair(
             raw,
-            None,
+            dist_s,
             phys_cfg=cfg.physics,
             train_cfg=cfg.lightglue,
             rng=rng,
@@ -1794,31 +1819,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     loss=loss_val,
                 )
 
-            if rank == 0 and ckpt_mgr is not None:
-                _ms_map = {
-                    max(1, int(round(total_steps / 3.0))): "p33",
-                    max(1, int(round(2.0 * total_steps / 3.0))): "p66",
-                    total_steps: "p100",
-                }
-                if step in _ms_map:
-                    _ms_tag = _ms_map[step]
-                    _ms_path = run_dir / "exports" / f"lg_disk_{_ms_tag}.pt"
-                    _ms_path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_torch_save(
-                        {
-                            "lg": {k: v.detach().cpu() for k, v in lg.state_dict().items()},
-                            "disk_weights_sha256": disk_sha,
-                            "meta": {
-                                "disk_weights": disk_path or "random",
-                                "milestone": _ms_tag,
-                                "step": int(step),
-                                "seen": int(seen),
-                                "config_sha256": config_sha256(cfg),
-                            },
+            _ms_map = {
+                max(1, int(round(_pct * total_steps / 100.0))): f"p{_pct:02d}"
+                for _pct in range(5, 105, 5)
+            }
+            _is_5pct = step in _ms_map
+            if rank == 0 and ckpt_mgr is not None and _is_5pct:
+                _ms_tag = _ms_map[step]
+                _ms_path = run_dir / "exports" / f"lg_disk_{_ms_tag}.pt"
+                _ms_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_torch_save(
+                    {
+                        "lg": {k: v.detach().cpu() for k, v in lg.state_dict().items()},
+                        "disk_weights_sha256": disk_sha,
+                        "meta": {
+                            "disk_weights": disk_path or "random",
+                            "milestone": _ms_tag,
+                            "step": int(step),
+                            "seen": int(seen),
+                            "config_sha256": config_sha256(cfg),
                         },
+                    },
+                    _ms_path,
+                )
+                if ckpt_mgr.drive_enabled:
+                    ckpt_mgr.upload_file_now(
                         _ms_path,
+                        f"exports/{_ms_path.name}",
+                        priority=DriveCheckpointManager.PRIORITY_MILESTONE,
+                        upload_sha_sidecar=True,
+                        coalesce=False,
                     )
-                    print(f"[train_lightglue] exported milestone {_ms_tag} -> {_ms_path}", flush=True)
+                print(f"[train_lightglue] exported 5%-milestone {_ms_tag} -> {_ms_path}", flush=True)
 
             # Safety-constrained validation
             if step % val_every == 0 or step == total_steps:
@@ -1872,7 +1904,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             step=step,
                             seen=seen,
                             is_best=is_best,
-                            is_milestone=(step % milestone_every == 0),
+                            is_milestone=(_is_5pct or (step % milestone_every == 0)),
                             export_payload=export_payload,
                             export_name="exports/lg_disk.pt" if is_best else None,
                             metrics=val_m,
@@ -1880,12 +1912,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         if hb is not None:
                             hb.update_metrics(last_ckpt=info["ckpt_file"])
 
-            elif rank == 0 and ckpt_mgr is not None and (step % save_every == 0 or step % milestone_every == 0):
+            elif rank == 0 and ckpt_mgr is not None and (_is_5pct or step % save_every == 0 or step % milestone_every == 0):
                 info = ckpt_mgr.save_checkpoint(
                     _build_ckpt_payload({"loss": loss_val}),
                     step=step,
                     seen=seen,
-                    is_milestone=(step % milestone_every == 0),
+                    is_milestone=(_is_5pct or (step % milestone_every == 0)),
                     metrics={"loss": loss_val, "best_score": best_score},
                 )
                 if hb is not None:

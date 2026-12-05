@@ -85,9 +85,9 @@ class PhysicsConfig:
     thin_haze_prob: float = 0.25
     airframe_strut_prob: float = 0.10
     cloud_pos_max_alpha: float = 0.15
-    cloud_occ_min_alpha: float = 0.50
-    lg_neg_pair_prob: float = 0.08
-    lg_hard_distractor_frac: float = 0.70
+    cloud_occ_min_alpha: float = 0.95
+    lg_neg_pair_prob: float = 0.05
+    lg_hard_distractor_frac: float = 1.0
     lg_neg_loss_weight: float = 0.40
     cos4_vignette_prob: float = 0.80
     motion_blur_prob: float = 0.25

@@ -176,6 +176,7 @@ class Localiser:
         tok_path = os.path.join(pre, "tokens.npy")
         self.tokens_path = tok_path
         tokens = np.load(tok_path, mmap_mode="r")  # (N, D) float16, L2-normalised
+        self._tokens_mmap = tokens
         pre_centred = bool(self.index.get("tokens_centred", False))
         enc_w = getattr(self, "_encoder_weights_path", None)
         enc_art = bool(getattr(self, "_encoder_from_artefacts", False))
@@ -252,8 +253,9 @@ class Localiser:
             raise ValueError(f"COARSE {settings.COARSE!r} not in ('default', 'h_heldout')")
         self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
         if self.ttier:
-            if settings.T_FAST_TIER and (settings.T_TIER_CKPT[settings.T_FAST_TIER]
-                                         != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
+            fast_tier = settings.resolve_fast_tier()
+            if fast_tier and (settings.T_TIER_CKPT[fast_tier]
+                              != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
                 raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
             if settings.MIN_INLIER_RATIO > 0:
                 raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
@@ -314,6 +316,7 @@ class Localiser:
         tiles = np.load(os.path.join(pre, "tiles.npy"))        # (N, 4): level gsd, lat, lon, valid fraction
         self.levels = sorted(set(float(g) for g in tiles[:, 0]))
         self.thermal_mean, self.by_level, self.hh = None, {}, None
+        self._tokens_mmap = None
         if settings.COARSE == "default":
             self._load_tokens(pre, tiles, t)
         else:
@@ -347,7 +350,7 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc, info=None, k=None):
+    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None, deadline=None):
         """(level, [(lat, lon, cosine)]): the top k (default TOP_K) after NMS, reranked from the top RERANK_N when
         RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
@@ -379,9 +382,26 @@ class Localiser:
         score_of = dict(zip(near.tolist(), scores.tolist()))
         cands = [(float(lats[i]), float(lons[i]), score_of[int(i)]) for i in picked]
         self._mark("search", t_srch)
-        if self.dsmac is not None:
+        q_grad = q
+        if blk and blk.get("b3_coarse_flatfield") and meta is not None:
+            from . import t12_ops
+            t_ff = time.time()
+            q_grad = t12_ops.ensure_shared_flatfield(q, meta)
+            self._mark("flatfield", t_ff)
+        cancel = getattr(self, "cancel", None)
+        if self.dsmac is not None and not (cancel is not None and cancel.is_set()):
             t = time.time()
-            pk, dinfo = self.dsmac(q, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE)
+            dsmac_kw = {}
+            if blk:
+                if blk.get("b1_dsmac_border_erode"):
+                    dsmac_kw["erode_border"] = True
+                if int(blk.get("b2_dsmac_sweep_k") or 1) > 1:
+                    dsmac_kw["sweep_k"] = int(blk["b2_dsmac_sweep_k"])
+                if blk.get("b2_dsmac_max_disc_px") is not None:
+                    dsmac_kw["max_disc_px"] = int(blk["b2_dsmac_max_disc_px"])
+                if blk.get("b6_stage2e_orient_rc"):
+                    dsmac_kw["export_global_peaks"] = True
+            pk, dinfo = self.dsmac(q_grad, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE, **dsmac_kw)
             if pk:
                 pe, pn = geo.approx_offsets_m(np.array([p[0] for p in pk]), np.array([p[1] for p in pk]),
                                               lat_sc, lon_sc)
@@ -394,9 +414,12 @@ class Localiser:
             if info is not None:
                 info.update(dinfo, dsmac_s=round(time.time() - t, 3),
                             dsmac_in_pool=sum(s == "d" for s in src[:pool]))
-        if self.reranker is not None:
+        if self.reranker is not None and not (cancel is not None and cancel.is_set()):
             t_rr = time.time()
-            cands, rinfo = self.reranker(q, g, cands)
+            try:
+                cands, rinfo = self.reranker(q_grad, g, cands, deadline=deadline)
+            except TypeError:
+                cands, rinfo = self.reranker(q_grad, g, cands)
             self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
@@ -698,17 +721,21 @@ class Localiser:
             return self._FlatDem(), False, "out_of_bounds"
         return self.tdem, True, "ok"
 
-    def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info):
+    def fine_t(self, meta, q, g, cands, lat_sc, lon_sc, t0, info, takeoff_dem_eff=None, global_peaks_uav=None):
         """the team's cascade_v2 tier FINE_SCHEDULE on our candidates (coarse order). Returns his output dict."""
         from . import ttiers
         name = settings.FINE_SCHEDULE
         budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
-        fast = settings.T_FAST_TIER
+        fast = settings.resolve_fast_tier(name)
         if fast and settings.T_FAST_MIN_LEFT_S and budget.left() < settings.T_FAST_MIN_LEFT_S:
             name = fast   # too little time left after the coarse stage: the fast tier for the whole fine stage
         dem, dem_active, dem_reason = self._t_dem_for(lat_sc, lon_sc)
-        cfg = ttiers.tier_cfg(settings.T_TIERS[name])
-        cfg_fast = ttiers.tier_cfg(settings.T_TIERS[fast]) if fast else None
+        cfg = ttiers.tier_cfg(settings.resolve_tier_config(name))
+        cfg_fast = ttiers.tier_cfg(settings.resolve_tier_config(fast)) if fast else None
+        if dem_active and takeoff_dem_eff is not None:
+            cfg.takeoff_dem_m = float(takeoff_dem_eff)
+            if cfg_fast is not None:
+                cfg_fast.takeoff_dem_m = float(takeoff_dem_eff)
         if not dem_active:
             # Flat 0 m ground has z_fp = 0: keeping a non-zero takeoff_dem_m override would bias
             # agl_expected_m by +takeoff_dem_m and reject valid altitudes.
@@ -717,16 +744,24 @@ class Localiser:
             if cfg_fast is not None and cfg_fast.takeoff_dem_m is not None:
                 cfg_fast.takeoff_dem_m = None
         env = {"matcher": self.matcher2, "maps": self.maps, "dem": dem, "evaluate": self.evaluate_matches}
+        run_kw = dict(budget=budget, mark=self._mark,
+                      cfg_fast=cfg_fast if name != fast else None,
+                      fast_left_s2=settings.T_FAST_MIN_LEFT_S2_S)
+        if global_peaks_uav is not None:
+            run_kw["global_peaks_uav"] = global_peaks_uav
         out = ttiers.run_on_list(env, q, meta, g, lat_sc, lon_sc, [(c[0], c[1]) for c in cands],
-                                 cfg, {}, budget=budget, mark=self._mark,
-                                 cfg_fast=cfg_fast if name != fast else None,
-                                 fast_left_s2=settings.T_FAST_MIN_LEFT_S2_S)
-        info["t"] = {"tier": name, "fast": "all" if name != settings.FINE_SCHEDULE else out.get("fast"),
-                     "dem_active": dem_active, "dem_reason": dem_reason,
-                     "stage": out["stage"], "cand_idx": out["cand_idx"], "inliers": int(out["inliers"]),
-                     "reproj_px": out["reproj_px"], "ops": out["ops"],
-                     "orin_model_s": round(ttiers.calibrated_orin_nx_15w_s(out["ops"]), 3),
-                     "refused": out.get("refused"), "s1": out.get("s1"), "cost": budget.cost}
+                                 cfg, {}, **run_kw)
+        t_info = {"tier": name, "fast": "all" if name != settings.FINE_SCHEDULE else out.get("fast"),
+                  "dem_active": dem_active, "dem_reason": dem_reason,
+                  "stage": out["stage"], "cand_idx": out["cand_idx"], "inliers": int(out["inliers"]),
+                  "reproj_px": out["reproj_px"], "ops": out["ops"],
+                  "orin_model_s": round(ttiers.calibrated_orin_nx_15w_s(out["ops"]), 3),
+                  "refused": out.get("refused"), "s1": out.get("s1"), "cost": budget.cost}
+        if "b6_s" in out:
+            t_info["b6_s"] = out["b6_s"]
+        if "b7" in out:
+            t_info["b7"] = out["b7"]
+        info["t"] = t_info
         info["schedule"] = settings.FINE_SCHEDULE
         if out["answered"]:
             info["by"] = f"{name}:{out['stage']}"
@@ -737,18 +772,48 @@ class Localiser:
         t0 = t0 or time.time()
         self._tl, self._t0 = [("start", round(time.time() - t0, 3), round(time.time() - t0, 3))], t0
         lat_sc, lon_sc = fnum(meta, "lat_sc"), fnum(meta, "lon_sc")
+        blk = settings.resolve_tier_config() if self.ttier else None
+        meta_eff, takeoff_dem_eff, b4_info = meta, None, None
+        if blk and blk.get("b4_flyable_dem_agl"):
+            from . import t12_ops
+            dem_b4, dem_b4_active, _ = self._t_dem_for(lat_sc, lon_sc)
+            if dem_b4_active:
+                meta_eff, takeoff_dem_eff, b4_info = t12_ops.apply_b4_flyable_dem_agl(
+                    meta, dem_b4, lat_sc, lon_sc,
+                    min_flyable_clearance_m=float(blk.get("b4_min_flyable_clearance_m", 20.0)),
+                    min_flyable_frac=float(blk.get("b4_min_flyable_frac", 0.25)),
+                    deadband_m=float(blk.get("b4_deadband_m", 40.0)),
+                )
+            else:
+                b4_info = {"b4_active": False, "reason": "missing_dem"}
         t_p = time.time()
-        q = prepare(meta, image_path)
+        q = prepare(meta_eff, image_path)
         self._mark("prepare", t_p)
         info = {"tl": self._tl}
+        if b4_info is not None:
+            info["b4"] = b4_info
         k = None
-        if self.ttier:   # T9 / T10 also try coarse ranks s1_k + 1 .. s2b_k_tail_max (#17-20)
-            c = settings.T_TIERS[settings.FINE_SCHEDULE]
-            k = max(settings.TOP_K, c["s1_k"], c["s2b_k_tail_max"] if c["s2b_enabled"] else 0)
-            if settings.T_FAST_TIER:
-                f = settings.T_TIERS[settings.T_FAST_TIER]
-                k = max(k, f["s1_k"], f["s2b_k_tail_max"] if f["s2b_enabled"] else 0)
-        g, cands = self.candidates(q, lat_sc, lon_sc, info, k)
+        if self.ttier:   # T9..T12 also try coarse ranks s1_k + 1 .. s2b_k_tail_max and B6 local_k
+            k = max(
+                settings.TOP_K,
+                blk["s1_k"],
+                blk["s2b_k_tail_max"] if blk["s2b_enabled"] else 0,
+                int(blk.get("b6_local_k") or 0) if blk.get("b6_stage2e_orient_rc") else 0,
+            )
+            fast_t = settings.resolve_fast_tier()
+            if fast_t:
+                f = settings.resolve_tier_config(fast_t)
+                k = max(
+                    k,
+                    f["s1_k"],
+                    f["s2b_k_tail_max"] if f["s2b_enabled"] else 0,
+                    int(f.get("b6_local_k") or 0) if f.get("b6_stage2e_orient_rc") else 0,
+                )
+        g, cands = self.candidates(q, lat_sc, lon_sc, info, k, meta=meta_eff, blk=blk,
+                                   deadline=t0 + settings.DEADLINE_S)
+        global_peaks_uav = info.pop("global_peaks_uav", None)
+        if global_peaks_uav is not None:
+            info["n_global_peaks"] = len(global_peaks_uav)
         info.update(level=g, preview_gsd=round(q["preview_gsd"], 3), n_cand=len(cands))
         if not cands:
             return "no_match", lat_sc, lon_sc, 0.0, info
@@ -760,7 +825,8 @@ class Localiser:
             return "match", float(rlat), float(rlon), max(0.0, min(1.0, cands[0][2])), info
 
         if self.ttier:
-            out = self.fine_t(meta, q, g, cands, lat_sc, lon_sc, t0, info)
+            out = self.fine_t(meta_eff, q, g, cands, lat_sc, lon_sc, t0, info,
+                              takeoff_dem_eff=takeoff_dem_eff, global_peaks_uav=global_peaks_uav)
             if out["answered"]:
                 conf = min(1.0, float(out["inliers"]) / settings.STRONG_INLIERS)
                 return "match", float(out["est_lat"]), float(out["est_lon"]), conf, info

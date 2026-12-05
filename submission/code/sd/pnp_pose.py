@@ -81,7 +81,7 @@ class DemSampler:
                     win = from_bounds(bx0, by0, bx1, by1, ds.transform)
                 else:
                     win = from_bounds(lon_min, lat_min, lon_max, lat_max, ds.transform)
-                self.arr = ds.read(1, window=win).astype(np.float64)
+                self.arr = ds.read(1, window=win, boundless=True).astype(np.float32)
                 self.transform = ds.window_transform(win)
                 wb = rasterio.windows.bounds(win, ds.transform)
                 self.bounds = (
@@ -90,7 +90,7 @@ class DemSampler:
                     else tuple(float(v) for v in wb)
                 )
             else:
-                self.arr = ds.read(1).astype(np.float64)
+                self.arr = ds.read(1).astype(np.float32)
                 self.transform = ds.transform
                 self.bounds = (
                     tuple(float(v) for v in transform_bounds(self.crs, "EPSG:4326", *ds.bounds, densify_pts=11))
@@ -98,6 +98,11 @@ class DemSampler:
                     else tuple(float(v) for v in ds.bounds)
                 )
             self.nodata = ds.nodata
+        try:
+            from .hostmem import drop_file_cache
+            drop_file_cache([str(self.path)])
+        except Exception:
+            pass
         self.inv_transform = ~self.transform
         self.h, self.w = self.arr.shape
         bad = ~np.isfinite(self.arr)

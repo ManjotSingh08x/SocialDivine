@@ -1,80 +1,86 @@
-# SocialDivine submission (team kit layout)
+# SocialDivine Submission (Team Kit Layout — End-Term)
 
-The `pipeline/` stages wired into the kit contract (`team_kit/interface/SPEC.md`):
+End-term UAV thermal-to-satellite localization pipeline wired into the kit contract (`interface/SPEC.md` v3).
+
+## Architecture Overview
 
 ```
-code/preprocess   map -> uint8 pyramid + 256 px tiles at 11 GSD levels -> DINOv3 CLS tokens
-                  + mean token per level (sat_means.npz)                                    (once per map)
-code/run serve    per image: north-up query -> centred DINOv3 retrieval inside 5 km of lat_sc/lon_sc
-                  -> XoFTR (fp16) on the top-16 satellite crops -> MAGSAC homography -> UAV lat/lon
+code/preprocess (offline on GPU server, once per region)
+  Raw satellite map + optional DEM tiles (/data/map, models/dem/)
+    ├── Lossless tiled DEFLATE map copy + multi-tile DEM discovery (index.json["dem"])
+    ├── 2-step hierarchical uint8 overview pyramids (d4..d256)
+    └── 256×256 tile renders across multi-altitude GSD levels -> CAEVL embeddings
+        (pre-centred & L2-normalised float16 tokens.npy + level_slices + tiles.npy)
+
+code/run serve (online per frame, Jetson Orin NX 15W or x86 GPU, <= 30 s/frame)
+  supervisor.py ──▶ serve.py (HARD_DEADLINE_S=29.5s, BACKSTOP_S=29.8s, CUDA restart safety)
+                      │
+                      ├── 1. Query Prep (sd/query.py): undistort + NED north-up projection
+                      ├── 2. Coarse Retrieval (sd/localise.py, sd/dsmac.py, sd/rerank.py):
+                      │      Centred CAEVL cosine + NMS ─▶ DSMAC orientation correlation ─▶
+                      │      Exact GPU CFOG/RIFT rerank (5 prebuilt sm_87 CUDA kernels on Orin)
+                      ├── 3. Fine Cascade & 3D Verification (default: FINE_SCHEDULE = "t11"):
+                      │      DISK ("epipolar") + retrained 9-layer LightGlue (p100)
+                      │      Stage 1 (K=24) ─▶ B_INSIDE ─▶ Stage 2a (0.65× FF/CLAHE + raw)
+                      │      ─▶ Stage 2b (tail ranks) ─▶ Footprint-gated Stage 2c/2d 4-corner quads
+                      │      ─▶ [Optional T12 Stage 2e: orientation alignment + Double-Lock]
+                      │      Every accepted match ─▶ Sat-on-DEM projection + 2-step Huber MAP-PnP
+                      └── 4. Post-Frame Memory Policy (sd/hostmem.py):
+                             madvise(MADV_DONTNEED) + posix_fadvise + CUDA cache trim + RLIMIT_NOFILE
 ```
 
-Frozen 8 Nov 2026 as team 4389 (`frozen/freeze.json` value `878646019d25f383...0a0b61`, image `team4389:mid2`,
-same image digest as the 7 Nov freeze). Changes from the mid-term: centred descriptors, fp16 XoFTR, `TOP_K` 16,
-and `MIN_INLIERS` 40 -> 30 (440 held-out frames on the Orin: 1200 -> 1354 points, 0 wrong; first wrong answer at
-T = 24). The fine-tuned DINOv3 (`scripts/ft_e2e/`) tied with the pretrained one end to end (1203 vs 1200 points),
-so the pretrained one ships; `sd/models.py` switches to the fine-tuned preprocessing only when
-`models/dinov3/finetune.json` exists. Centring (`code/sd/centring.py`): query token minus the thermal mean of the 60 tuning frames
-(`code/sd/thermal_mean.json`, frozen), tile token minus its level's mean, then L2-normalised. Evidence for every
-setting: `results/README.md` (git-ignored). Ablation scripts that set only the value they test run on these
-frozen defaults: `scripts/jetson_ablations/sweep.sh` and `scripts/gpu_ablations/run_variant.sh` put the mid-term values underneath
-(in `sweep.sh` through `BASE_SETS`; `BASE_SETS=` runs on the frozen defaults).
+## Key Modules (`code/sd/`)
 
-| File | From |
-|---|---|
-| `code/sd/query.py` | `pipeline/preprocessor/query_image_preprocessor.py` (same math, in memory) |
-| `code/sd/models.py` | `pipeline/coarse_retrievel/inference.py`, `pipeline/fine_matching/inference.py`, `eo_ir_pipeline/xoftr_match.py` |
-| `code/sd/mapsrc.py`, `code/sd/build.py` | `pipeline/offline_grid_setup/prepare_reference.py` (tiles rendered on a local north-up metric grid, so any map CRS works) |
-| `code/sd/localise.py` | retrieval + `eo_ir_pipeline/xoftr_match.py` homography -> lat/lon, without the ground-truth crop centre |
-| `code/sd/centring.py`, `code/sd/thermal_mean.json` | centred retrieval descriptors |
-| `code/sd/settings.py` | every threshold and budget |
+| File / Package | Role |
+| :--- | :--- |
+| `code/sd/settings.py` | Frozen defaults (`FINE_SCHEDULE = "t11"`, `T_FAST_TIER = "t11_fast"`), modular `T8`–`T12` / `T11_fast` / `T12_fast` presets, `T_BLOCK_OVERRIDES`, per-kernel `KERNELS` flags, and `SD_OVERRIDES` JSON loader. |
+| `code/sd/map_proc/` | Standalone parallel map preprocessor: lossless DEFLATE copy, 2-step uint8 pyramid builder, DEM auto-discovery, pre-centred CAEVL tile embedding (`code/preprocess`). |
+| `code/sd/mapsrc.py` | Metric north-up satellite renderer with bounded GeoTIFF (`_DatasetLRU`) and memmap pyramid (`_PyramidLRU`) caches plus bit-identical GPU `render_window` path. |
+| `code/sd/query.py` | In-memory thermal frame reader, undistortion, NaN-safe normalization, and NED north-up projection. |
+| `code/sd/caevl.py`, `code/sd/centring.py` | CAEVL edge-map retrieval encoder and query/satellite descriptor centring (`code/sd/caevl_query_mean.json`). |
+| `code/sd/dsmac.py`, `code/sd/rerank.py`, `code/sd/handcrafted.py` | DSMAC gradient-orientation correlation and GPU-accelerated CFOG/RIFT coarse reranking. |
+| `code/sd/disklg/` | Vendored Kornia DISK + LightGlue matcher with single-pass big-patch quad extraction and batched `B=4` matching. |
+| `code/sd/ttiers.py`, `code/sd/t12_ops.py` | Hardened `T11+` fine cascade, modular `T12` blocks (B1 border erosion, B2 orientation sweep, B3 flat-field cache, B4 flyable-DEM datum correction, B6 Stage 2e orientation-to-Double-Lock, optional B7 patch polish), and wall-clock/ops budgets. |
+| `code/sd/render_compare_pnp.py`, `code/sd/dem.py`, `code/sd/pnp_pose.py` | Multi-tile DEM sampler (`MultiDemSampler`, WGS84 + projected CRSs, automatic flat-ground fallback), satellite-on-DEM perspective renderer, and 2-step spatially stratified Huber MAP-PnP (`scipy.optimize.least_squares`). |
+| `code/sd/kernels/` | Prebuilt `sm_87` Jetson CUDA/C++ extensions (`lib/_sdk_sm87.so`, `BUILD.json` SHA-256 provenance) with automatic bit-identical Python/PyTorch fallback on non-`sm_87` GPUs or CPU. |
+| `code/sd/supervisor.py`, `code/sd/serve.py`, `code/sd/hostmem.py` | Crash/hang-isolated serve supervisor, strict `< 30 s` hard-deadline framing, CUDA fault restart, and Jetson 16 GB unified-RAM page-cache & memmap eviction policy. |
 
-`code/XoFTR/` (inference sources only) and `models/` are not in git. Fill them with
-`./setup_assets.sh [/home/box/SocialDivine]`.
+## Runtime Configuration & Toggles
 
-## Answering rule
+Production defaults ship directly in `code/sd/settings.py` with **zero `overrides.json` required**:
+- **Default fine tier:** `FINE_SCHEDULE = "t11"` with automatic fast fallback `T_FAST_TIER = "t11_fast"` (zero dev-drone camera calibration).
+- **Optional `T12` / modular overrides:** Pass a JSON path in `SD_OVERRIDES` (or `code/overrides.json`) to switch tiers (`"FINE_SCHEDULE": "t12"` auto-pairs `"t12_fast"`), toggle individual `T_BLOCK_OVERRIDES.*` blocks on any `T8`–`T12` tier, or toggle individual CUDA kernels (`"KERNELS.retrieval"`, `"KERNELS.dsmac_peaks"`, `"KERNELS.dsmac_grad"`, `"KERNELS.render"`, `"KERNELS.phasecong"`, `"KERNELS.rerank_render"`).
+- **Default verified kernels (`sm_87`):** `retrieval`, `dsmac_peaks`, `dsmac_grad`, `render`, and `phasecong` are `True` (all bit-identical); `rerank_render` is `False` by default (toggleable).
 
-`match` only when the best candidate has >= `MIN_INLIERS` inliers, an inlier ratio >= `MIN_INLIER_RATIO`,
-a homography scale near 1 and a rotation <= 30 deg (both images are north-up at the same GSD), the UAV
-inside the crop, and the answer within 5.5 km of the search centre. Otherwise `no_match` with a best
-guess (not scored). A wrong answer costs -20, so tune these on a dev set with `tools/perturb_sc.py`.
+## Answering Rule
 
-## Run and freeze (kit `interface/SPEC.md` v3, end-term)
+Returns `match` only when a candidate clears the stage's inlier threshold, passes 3D satellite-on-DEM verification (reprojection error, 4×4 spatial occupancy, altitude and tilt/yaw consistency), and lands within the 5.5 km search disc with finite coordinates. Otherwise emits `no_match,,,`.
 
-Two images, each only the environment (`Dockerfile` = kit `starter/Dockerfile`); the harness mounts `code/` and
-`models/`. Load the published base on each machine first (`docker load -i uav-geoloc-base_*.tar.gz`).
+## Build, Run, Test & Freeze (`interface/SPEC.md` v3)
+
+Two environment images (no weights baked in; the harness mounts `code/` and `models/` at runtime). Load the organiser base image first (`docker load -i uav-geoloc-base_*.tar.gz`).
 
 ```bash
-./fetch_models.sh                                 # models/, once (add the released region's DEM tiles to models/dem/)
-./build_image.sh jetson                            # on the Orin: team4389:dev, FROM uav-geoloc-base:jp6-arm64
-./build_image.sh x86                               # on an x86_64 + NVIDIA host: team4389:x86, FROM uav-geoloc-base:x86-twin
+./fetch_models.sh                                 # populate models/ (place released region DEM tiles in models/dem/)
+./build_image.sh jetson                           # on Jetson Orin NX: team4389:dev (FROM uav-geoloc-base:jp6-arm64)
+./build_image.sh x86                              # on x86_64 GPU host: team4389:x86 (FROM uav-geoloc-base:x86-twin)
+
+# End-to-end harness evaluation (preprocess on GPU server, serve on GPU or Orin)
 python3 <kit>/harness/evaluate.py --image team4389:x86 --code code --models models \
-    --preprocess pre --run-preprocess --map <map dir> --dataset <dataset>   # then the Orin with the same pre/
-./freeze.sh <kit> <team_dir> team4389:dev team4389:x86                      # -> <team_dir>/frozen/
+    --preprocess pre --run-preprocess --map <map_dir> --dataset <dataset_dir>
+
+# Freeze submission archive (<team_dir>/frozen/)
+PUBLIC_DATASETS="Copernicus DEM GLO-30" ./freeze.sh <kit> <team_dir> team4389:dev team4389:x86
 ```
 
-Both images must be on the machine that runs `freeze.sh`. First submission: `frozen/` + `report/` on 6 December.
-Final: `frozen/`, `README.md`, `report/`, `presentation/` on 12 December 18:00.
-
-`code/preprocess` (no arguments) runs once on the GPU server, offline, and writes `/data/preprocess` plus
-`preprocess.log`. Development region (7 Cartosat-3 scenes, 72.9 GiB raw, 711,775 tiles): about 1 h 15 min on an
-H100 under shared load (pyramid 21 min, tiles and CAEVL descriptors 54 min), about 4.5 GiB of output (pyramid
-3.1 GiB, descriptors 1.4 GiB), 10 GiB peak RAM. The map is read from `/data/map` and not copied.
-
-Dev set with an evaluation-like search centre (the dev `lat_sc` equals the truth):
+Without Docker (local / GPU verification), set `SD_MAP`, `SD_MODELS`, `SD_PREPROCESS`, `SD_IMAGES` (and optionally `SD_OVERRIDES`), and run unit/regression tests:
 
 ```bash
-python3 tools/perturb_sc.py ~/dataset ~/sd_test/dev_sc --map <map.tif> --limit 100
+python3 -m pytest -q tests/
 ```
 
-Without Docker (logic checks in an environment with the dependencies), point the code at local folders:
-`SD_MAP`, `SD_MODELS`, `SD_PREPROCESS`, `SD_IMAGES`.
+## Scale & Operational Notes
 
-## Known limits
-
-- AGL = `alt` (flat ground at take-off height); no DEM is used.
-- One tile level is searched (the closest to the query preview GSD).
-- Preprocess tokens grow with map area: about 4 x (area / (51 m)^2) tiles at the finest level. A 21 km
-  Cartosat scene is about 170k tiles at 0.4 m/px. Run it on a big GPU, or drop the levels the flight
-  altitudes do not need (`TILE_GSD_LEVELS`).
-- Jetson: load GPU models before reading a large map. Page cache can starve NvMap allocations.
+- **Multi-region DEM handling:** `code/preprocess` discovers any DEM GeoTIFFs in the map directory or `models/dem/` and records them in `index.json["dem"]`. At serve time, `MultiDemSampler` handles arbitrary WGS84 or projected DEMs and falls back cleanly to flat 0 m ground if a query falls outside loaded DEM bounds.
+- **10,000 km² Jetson 16 GB safety:** GPU models load before map pyramids/tokens; `_DatasetLRU` and `_PyramidLRU` bound open file descriptors alongside `RLIMIT_NOFILE` elevation; `hostmem.after_frame()` combines `madvise(MADV_DONTNEED)` with `posix_fadvise(FADV_DONTNEED)` when `MemAvailable` drops below `MMAP_PAGECACHE_DROP_AVAIL_MB`.
+- **Offline execution:** `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` are enforced in both the container and `code/run`; zero runtime downloads occur.
