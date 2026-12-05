@@ -252,13 +252,8 @@ class Localiser:
         if settings.COARSE not in ("default", "h_heldout"):
             raise ValueError(f"COARSE {settings.COARSE!r} not in ('default', 'h_heldout')")
         self.ttier = settings.FINE_SCHEDULE in settings.T_TIERS   # sd/ttiers.py: DISK+LG only, the tier's checkpoint
-        if self.ttier:
-            fast_tier = settings.resolve_fast_tier()
-            if fast_tier and (settings.T_TIER_CKPT[fast_tier]
-                              != settings.T_TIER_CKPT[settings.FINE_SCHEDULE]):
-                raise ValueError("T_FAST_TIER must use FINE_SCHEDULE's checkpoint (one LightGlue in memory)")
-            if settings.MIN_INLIER_RATIO > 0:
-                raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
+        if self.ttier and settings.MIN_INLIER_RATIO > 0:
+            raise ValueError("T tiers: his evaluate_pair has no inlier-ratio check (MIN_INLIER_RATIO must be 0)")
         # Load & warm up GPU models BEFORE opening large map pyramids / tiles / tokens so Linux page cache
         # does not starve NvMap CUDA allocations on Jetson Orin NX.
         # Support unseen-map self-supervised finetuned weights bundled in <preprocess_dir>/models/.
@@ -726,33 +721,21 @@ class Localiser:
         from . import ttiers
         name = settings.FINE_SCHEDULE
         budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
-        fast = settings.resolve_fast_tier(name)
-        if fast and settings.T_FAST_MIN_LEFT_S and budget.left() < settings.T_FAST_MIN_LEFT_S:
-            name = fast   # too little time left after the coarse stage: the fast tier for the whole fine stage
         dem, dem_active, dem_reason = self._t_dem_for(lat_sc, lon_sc)
         cfg = ttiers.tier_cfg(settings.resolve_tier_config(name))
-        cfg_fast = ttiers.tier_cfg(settings.resolve_tier_config(fast)) if fast else None
         if dem_active and takeoff_dem_eff is not None:
             cfg.takeoff_dem_m = float(takeoff_dem_eff)
-            if cfg_fast is not None:
-                cfg_fast.takeoff_dem_m = float(takeoff_dem_eff)
-        if not dem_active:
+        if not dem_active and cfg.takeoff_dem_m is not None:
             # Flat 0 m ground has z_fp = 0: keeping a non-zero takeoff_dem_m override would bias
             # agl_expected_m by +takeoff_dem_m and reject valid altitudes.
-            if cfg.takeoff_dem_m is not None:
-                cfg.takeoff_dem_m = None
-            if cfg_fast is not None and cfg_fast.takeoff_dem_m is not None:
-                cfg_fast.takeoff_dem_m = None
+            cfg.takeoff_dem_m = None
         env = {"matcher": self.matcher2, "maps": self.maps, "dem": dem, "evaluate": self.evaluate_matches}
-        run_kw = dict(budget=budget, mark=self._mark,
-                      cfg_fast=cfg_fast if name != fast else None,
-                      fast_left_s2=settings.T_FAST_MIN_LEFT_S2_S)
+        run_kw = dict(budget=budget, mark=self._mark)
         if global_peaks_uav is not None:
             run_kw["global_peaks_uav"] = global_peaks_uav
         out = ttiers.run_on_list(env, q, meta, g, lat_sc, lon_sc, [(c[0], c[1]) for c in cands],
                                  cfg, {}, **run_kw)
-        t_info = {"tier": name, "fast": "all" if name != settings.FINE_SCHEDULE else out.get("fast"),
-                  "dem_active": dem_active, "dem_reason": dem_reason,
+        t_info = {"tier": name, "dem_active": dem_active, "dem_reason": dem_reason,
                   "stage": out["stage"], "cand_idx": out["cand_idx"], "inliers": int(out["inliers"]),
                   "reproj_px": out["reproj_px"], "ops": out["ops"],
                   "orin_model_s": round(ttiers.calibrated_orin_nx_15w_s(out["ops"]), 3),
@@ -800,15 +783,6 @@ class Localiser:
                 blk["s2b_k_tail_max"] if blk["s2b_enabled"] else 0,
                 int(blk.get("b6_local_k") or 0) if blk.get("b6_stage2e_orient_rc") else 0,
             )
-            fast_t = settings.resolve_fast_tier()
-            if fast_t:
-                f = settings.resolve_tier_config(fast_t)
-                k = max(
-                    k,
-                    f["s1_k"],
-                    f["s2b_k_tail_max"] if f["s2b_enabled"] else 0,
-                    int(f.get("b6_local_k") or 0) if f.get("b6_stage2e_orient_rc") else 0,
-                )
         g, cands = self.candidates(q, lat_sc, lon_sc, info, k, meta=meta_eff, blk=blk,
                                    deadline=t0 + settings.DEADLINE_S)
         global_peaks_uav = info.pop("global_peaks_uav", None)

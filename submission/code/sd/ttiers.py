@@ -1,4 +1,4 @@
-"""FINE_SCHEDULE "t11" (default) / "t11_fast" / "t8" / "t9" / "t10": cascade_v2 tiers on live coarse candidates.
+"""FINE_SCHEDULE "t11" (default) / "t12" / "t8" / "t9" / "t10": cascade_v2 tiers on live coarse candidates.
 
 Port of fine_ret_cascade_integration/cascade_v2_engine.py (0f1532d, sha256 2bf1fdad...; spec: frozen/
 t8_t9_t10_test320_manifest.json). Function for function:
@@ -22,8 +22,7 @@ t8_t9_t10_test320_manifest.json). Function for function:
                                                                   B_ROT 4, B_INSIDE 8, B_PRIOR 16; no fit = -2)
   CascadeV2Runner.run_on_list           run_on_list               same control flow, ops counters and op-model limits;
                                                                   + wall-clock deadline checks (Budget), timeline marks,
-                                                                  the optional fast-fallback switch (T_FAST_*), a
-                                                                  per-frame cache instead of his cross-tier one
+                                                                  and a per-frame cache instead of his cross-tier one
 
 The maths of the projection / PnP is vendored verbatim (sd/render_compare_pnp.py, sd/thermal_preproc.py, sd/pnp_pose.py).
 tests/test_ttiers.py checks each function against his on random and real inputs; scripts/ttiers_replay.py replays whole
@@ -424,12 +423,11 @@ def _match_kind(up):
 
 # ---- the cascade (CascadeV2Runner.run_on_list) ---------------------------------------------------------------------
 
-def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budget=None, mark=None, cfg_fast=None,
-                fast_left_s2=None, trace=None, global_peaks_uav=None):
+def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budget=None, mark=None,
+                trace=None, global_peaks_uav=None):
     """His CascadeV2Runner.run_on_list for one candidate list (coarse order). env: matcher, maps, dem, evaluate.
     q: query.prepare output; g: retrieval level (tile m/px). budget: Budget (None: never late). mark(stage, start):
-    timeline. cfg_fast / fast_left_s2: after stage 1 + B_INSIDE, continue with cfg_fast when budget.left() < fast_left_s2.
-    trace: list, gets one entry per decision step (tests). Returns his output dict (+ "fast" / "refused")."""
+    timeline. trace: list, gets one entry per decision step (tests). Returns his output dict (+ "refused")."""
     budget = budget or Budget(None, 0.0, {})
     mark = mark or (lambda stage, start: None)
     T = trace if trace is not None else []
@@ -440,7 +438,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
     alt_i = fnum(meta, "alt")
     tile_m = float(TILE_PX * g)
     lat_sc, lon_sc = float(lat_sc), float(lon_sc)
-    holder = {"cfg": cfg, "fast": False}
 
     if budget.cancel is not None and budget.cancel.is_set():
         return {
@@ -448,7 +445,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             "reproj_px": float("nan"), "used_rc": False,
             "ops": {k: 0 for k in ("qprep", "render_std", "feat_065", "feat_10", "feat_15",
                                    "lg_065", "lg_10", "lg_15", "rc_dual", "rc_dual_up20")},
-            "wall_s": 0.0, "fast": False, "refused": list(budget.refused),
+            "wall_s": 0.0, "refused": list(budget.refused),
         }
 
     if "K" not in fcache:
@@ -485,11 +482,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
     run_quad_rendered = set()
     t0 = time.perf_counter()
 
-    def C():
-        return holder["cfg"]
-
     def _ensure_qprep(mode_k, up):
-        cfg = C()
         qk = (mode_k, up, cfg.match_long_side)
         t = time.time()
         if qk not in fcache["qprep"]:
@@ -505,7 +498,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         return qp, fcache["qfeat"][qk]
 
     def _get_geo(up):
-        cfg = C()
         gk = ("geo", up, cfg.match_long_side)
         if gk not in fcache["qprep"]:
             fcache["qprep"][gk] = prepare_northup_query(_get_nu("raw"), g, up, margin=cfg.crop_margin,
@@ -513,7 +505,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         return fcache["qprep"][gk]
 
     def _quad_cache_key(la, lo, up, sh_frac):
-        cfg = C()
         own_scale = bool(getattr(cfg, "s2c_render_at_own_scale", False))
         ren_up = up if (own_scale and up < cfg.s2d_scale - 1e-3) else cfg.s2d_scale
         return (round(la, 7), round(lo, 7), round(sh_frac, 3), round(float(ren_up), 3)), float(ren_up)
@@ -630,7 +621,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         return results
 
     def _match_nu(crop_tag, mode_k, up, la, lo, ft, crop_override=None, is_fresh_render=True, reuse_sfeat_key=None):
-        cfg = C()
         qp, q_feat = _ensure_qprep(mode_k, up)
         if is_fresh_render:
             ops["render_std"] += 1
@@ -668,8 +658,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         return res, detail, geo_d
 
     def _pass2(kind, *a, view_keys=None, want_bundle=False, **kw):
-        cfg_cur = C()
-        if getattr(cfg_cur, "opt_rc_qfeat_cache", False) and view_keys is not None:
+        if getattr(cfg, "opt_rc_qfeat_cache", False) and view_keys is not None:
             kw["view_keys"] = view_keys
             kw["qfeat_cache"] = fcache.setdefault("rc_qfeat", {})
             kw["qmask_cache"] = fcache.setdefault("rc_qmask", {})
@@ -698,7 +687,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         return p_res.rot_diff_deg <= cfg.verify_max_rot_deg
 
     def _verify_and_refine(stage_name, cand_idx, p1, R_init, z_cam_asl, require_double_lock, verify_mode="raw"):
-        cfg = C()
         T.append(("verify", stage_name, cand_idx, bool(require_double_lock)))
         max_yaw_lim = float(getattr(cfg, "verify_max_yaw_deg", None) or 25.0)
         use_p1_rot = bool(getattr(cfg, "s1_veto_use_p1_rot", False))
@@ -901,24 +889,23 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
     def _fin(out):
         p_use = out.pop("_p_use", None)
         bundle = out.pop("_bundle", None)
-        cfg_f = C()
-        if out.get("answered") and p_use is not None and getattr(cfg_f, "b7_dem_patch_polish", False):
+        if out.get("answered") and p_use is not None and getattr(cfg, "b7_dem_patch_polish", False):
             from . import t12_ops
             b7_view = modes.get("ff_clahe", modes["raw"])
             p_b7, b7_info = t12_ops.run_b7_dem_patch_polish(
                 maps, dem, b7_view, q_val, K,
-                yaw_i, pitch_i, roll_i, alt_i, lat_sc, lon_sc, p_use, cfg_f,
-                render_bundle=bundle if getattr(cfg_f, "opt_share_b7_render", False) else None,
+                yaw_i, pitch_i, roll_i, alt_i, lat_sc, lon_sc, p_use, cfg,
+                render_bundle=bundle if getattr(cfg, "opt_share_b7_render", False) else None,
                 budget=budget, mark=mark,
-                up=float(getattr(cfg_f, "b7_up", 1.5)),
-                grid_n=int(getattr(cfg_f, "b7_grid_n", 4)),
-                patch_frac=float(getattr(cfg_f, "b7_patch_frac", 0.22)),
-                search_px_base=float(getattr(cfg_f, "b7_search_px", 14.0)),
-                min_patch_score=float(getattr(cfg_f, "b7_min_score", 0.25)),
-                min_valid_patches=int(getattr(cfg_f, "b7_min_valid", 12)),
-                min_inlier_frac=float(getattr(cfg_f, "b7_min_inl_frac", 0.50)),
-                max_reproj_base_px=float(getattr(cfg_f, "b7_max_reproj", 1.8)),
-                min_occ=float(getattr(cfg_f, "b7_min_occ", 0.50)),
+                up=float(getattr(cfg, "b7_up", 1.5)),
+                grid_n=int(getattr(cfg, "b7_grid_n", 4)),
+                patch_frac=float(getattr(cfg, "b7_patch_frac", 0.22)),
+                search_px_base=float(getattr(cfg, "b7_search_px", 14.0)),
+                min_patch_score=float(getattr(cfg, "b7_min_score", 0.25)),
+                min_valid_patches=int(getattr(cfg, "b7_min_valid", 12)),
+                min_inlier_frac=float(getattr(cfg, "b7_min_inl_frac", 0.50)),
+                max_reproj_base_px=float(getattr(cfg, "b7_max_reproj", 1.8)),
+                min_occ=float(getattr(cfg, "b7_min_occ", 0.50)),
             )
             out["b7"] = b7_info
             if b7_info.get("b7_applied"):
@@ -926,14 +913,13 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 out["est_lon"] = float(p_b7.est_lon)
                 out["reproj_px"] = float(p_b7.reproj_med_px)
             out["wall_s"] = time.perf_counter() - t0
-        out.update(fast=holder["fast"], refused=list(budget.refused))
+        out["refused"] = list(budget.refused)
         return out
 
     def _start(where, up):
         """Wall clock: may a candidate (its match + one projection pass) start? (his code has no such check)"""
         return not budget.late(where, _match_kind(up), "rc")
 
-    cfg = C()
     # ---- STAGE 1: 1.0x raw north-up, k = 1..s1_k ----
     s1_cands = cands_latlon[: cfg.s1_k]
     s1_outs = []
@@ -978,12 +964,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             out = _verify_and_refine("stage1_b_inside", best[0], p1, R_i, z_asl, require_double_lock=False)
             if out is not None:
                 return _fin(out)
-
-    # fast fallback (T_FAST_*): the stages from here on run the fast tier's configuration
-    if cfg_fast is not None and fast_left_s2 and budget.left() < fast_left_s2:
-        holder["cfg"], holder["fast"] = cfg_fast, "s2"
-        T.append(("fast", "s2"))
-    cfg = C()
 
     # ---- BLOCK C: Fast non-shifted 1.5x glow-removed fallback (T8 only, k=4) ----
     if cfg.s2_up15_k > 0:
@@ -1060,10 +1040,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     return _fin(out)
 
     # ---- BLOCK 4 (Stage 2c & 2d): 4-corner shifted crops (T10; T11 gated by FOV-invariant footprint width or alt) ----
-    if cfg_fast is not None and not holder["fast"] and fast_left_s2 and budget.left() < fast_left_s2:
-        holder["cfg"], holder["fast"] = cfg_fast, "s2cd"
-        T.append(("fast", "s2cd"))
-    cfg = C()
     s2cd_min_fp = float(getattr(cfg, "s2cd_min_footprint_m", 0.0) or 0.0)
     s2cd_min_alt = float(getattr(cfg, "s2cd_min_alt_m", 0.0) or 0.0)
     w_fp_m = float(alt_i) * float(q_val.shape[1]) / max(float(K[0, 0]), 1.0)
@@ -1154,7 +1130,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                         return _fin(out)
 
     # ---- STAGE 2e (T12 B6): Gradient-orientation alignment -> hardened 3D Double-Lock ----
-    cfg = C()
     if getattr(cfg, "b6_stage2e_orient_rc", False):
         from . import t12_ops
         want_b7_bnd = bool(getattr(cfg, "b7_dem_patch_polish", False) and getattr(cfg, "opt_share_b7_render", False))
