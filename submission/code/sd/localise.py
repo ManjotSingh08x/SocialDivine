@@ -5,6 +5,7 @@ Every answer depends only on the image, its metadata row, the map,
 preprocess/, models/ and code/ (SPEC section 6): nothing is kept between
 images except loaded data.
 """
+import inspect
 import math
 import os
 import sys
@@ -26,6 +27,17 @@ from .query import fnum, prepare
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
+
+
+def _accepted_kwargs(fn, kw):
+    """kw restricted to the keyword arguments fn accepts (all of kw if fn takes **kwargs or has no signature)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return dict(kw)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kw)
+    return {k: v for k, v in kw.items() if k in params}
 
 
 def valid_points(points, mask, margin):
@@ -435,13 +447,16 @@ class Localiser:
         if self.reranker is not None and not (cancel is not None and cancel.is_set()):
             t_rr = time.time()
             rw = b13("b13_rerank_weights", None)   # T13: low frames only
-            try:
-                if rw is not None:
-                    cands, rinfo = self.reranker(q_grad, g, cands, deadline=deadline, weights=tuple(rw))
-                else:
-                    cands, rinfo = self.reranker(q_grad, g, cands, deadline=deadline)
-            except TypeError:
-                cands, rinfo = self.reranker(q_grad, g, cands)
+            rr_kw = {"deadline": deadline}
+            if rw is not None:
+                rr_kw["weights"] = tuple(rw)
+            use_kw = _accepted_kwargs(self.reranker, rr_kw)   # not `except TypeError`: that hid real errors
+            if "weights" in rr_kw and "weights" not in use_kw:
+                log(f"WARNING: reranker {type(self.reranker).__name__} takes no weights: "
+                    f"T13 low-frame rerank weights {rr_kw['weights']} not applied")
+                if info is not None:
+                    info["b13_rerank_weights_dropped"] = True
+            cands, rinfo = self.reranker(q_grad, g, cands, **use_kw)
             self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
