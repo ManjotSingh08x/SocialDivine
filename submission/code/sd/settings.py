@@ -205,7 +205,7 @@ _T_BASE_BLOCKS_OFF = {
     "opt_shared_flatfield_cache": False,
     "opt_rc_qfeat_cache": False,
     "opt_share_b7_render": False,
-    # T13: low-altitude coarse search. Active only when the frame's AGL (m, after B4) < b13_lowalt_max_agl; every other
+    # T13: low-altitude coarse search. Active only when the frame's drone-CSV "alt" (m, before B4) < b13_lowalt_max_agl; every other
     # frame runs exactly as T12. 0.0 = off. Other b13_* None = keep the global setting.
     "b13_lowalt_max_agl": 0.0,
     "b13_dsmac_gsd": None,               # DSMAC correlation GSD (m/px) instead of DSMAC_MIN_GSD
@@ -234,7 +234,7 @@ T_PIPELINE_BLOCKS = {
                 b11_polish_view_carryover=True,
                 opt_shared_flatfield_cache=True, opt_rc_qfeat_cache=True, opt_share_b7_render=False),
 }
-# T13 = T12 + the low-altitude coarse blocks (frames below 200 m AGL; values set on Dahisar tune100_v3).
+# T13 = T12 + the low-altitude coarse blocks (frames whose drone-CSV "alt" is below 200 m; values set on Dahisar tune100_v3).
 T_PIPELINE_BLOCKS["t13"] = dict(T_PIPELINE_BLOCKS["t12"],
                                 b13_lowalt_max_agl=200.0, b13_dsmac_gsd=1.6, b13_dsmac_interleave=32,
                                 b13_rerank_n=None, b13_post_rerank_il=0, b13_dsmac_only="pool",

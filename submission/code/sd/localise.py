@@ -357,7 +357,7 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None, deadline=None):
+    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None, deadline=None, alt_csv=None):
         """(level, [(lat, lon, cosine)]): the top k (default TOP_K) after NMS, reranked from the top RERANK_N when
         RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
@@ -379,8 +379,11 @@ class Localiser:
         self._mark("encode", t_enc)
         t_srch = time.time()
         k = k or settings.TOP_K
-        # T13 low-altitude blocks: only frames whose AGL (after B4) is below b13_lowalt_max_agl; all others run as T12
-        low = bool(blk) and float(q["agl"]) < float(blk.get("b13_lowalt_max_agl") or 0.0)
+        # T13 low-altitude blocks: only frames whose altitude is below b13_lowalt_max_agl; all others run as T12.
+        # The gate uses the drone CSV "alt" (alt_csv, before B4), so it does not depend on whether a DEM is present;
+        # q["agl"] (after B4) only if alt_csv is missing or not finite.
+        gate_alt = float(alt_csv) if alt_csv is not None and math.isfinite(float(alt_csv)) else float(q["agl"])
+        low = bool(blk) and gate_alt < float(blk.get("b13_lowalt_max_agl") or 0.0)
         b13 = (lambda key, dflt: blk[key] if (low and blk.get(key) is not None) else dflt)  # noqa: E731
         rerank_n = int(b13("b13_rerank_n", settings.RERANK_N))
         il = int(b13("b13_dsmac_interleave", settings.DSMAC_INTERLEAVE))
@@ -839,7 +842,7 @@ class Localiser:
                 int(blk.get("b6_local_k") or 0) if blk.get("b6_stage2e_orient_rc") else 0,
             )
         g, cands = self.candidates(q, lat_sc, lon_sc, info, k, meta=meta_eff, blk=blk,
-                                   deadline=t0 + settings.DEADLINE_S)
+                                   deadline=t0 + settings.DEADLINE_S, alt_csv=fnum(meta, "alt", float("nan")))
         global_peaks_uav = info.pop("global_peaks_uav", None)
         if global_peaks_uav is not None:
             info["n_global_peaks"] = len(global_peaks_uav)
