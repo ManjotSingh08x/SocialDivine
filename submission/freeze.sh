@@ -8,7 +8,7 @@ set -euo pipefail
 [ $# -eq 4 ] || { echo "usage: $0 <kit_dir> <team_dir> <jetson_image> <x86_image>" >&2; exit 2; }
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 kit="$(cd -- "$1" && pwd)"; out="$2"
-# The default T11 pipeline (settings.py): CAEVL + DISK "epipolar" + LightGlue p100. models/dem/ goes in whole: put the
+# The default T13 pipeline (settings.py FINE_SCHEDULE = "t13"): CAEVL + DISK "epipolar" + LightGlue p100. models/dem/ goes in whole: put the
 # released region's DEM tiles there; code/preprocess indexes them (index.json["dem"]).
 MODEL_FILES="caevl/caevl.pt disklg/epipolar-save.pth disklg/lg_disk_epipolar_v1_p100.pt"
 for f in $MODEL_FILES; do [ -f "$here/models/$f" ] || { echo "missing models/$f (./fetch_models.sh)" >&2; exit 1; }; done
