@@ -17,13 +17,17 @@ code/run serve (online per frame, Jetson Orin NX 15W or x86 GPU, <= 30 s/frame)
                       │
                       ├── 1. Query Prep (sd/query.py): undistort + NED north-up projection
                       ├── 2. Coarse Retrieval (sd/localise.py, sd/dsmac.py, sd/rerank.py):
-                      │      Centred CAEVL cosine + NMS ─▶ DSMAC orientation correlation ─▶
+                      │      alt >= 200 m: Centred CAEVL cosine + NMS ─▶ DSMAC orientation correlation
+                      │                    (3.2 m/px, 16 peaks interleaved) ─▶ CFOG/RIFT/cosine rerank
+                      │      alt <  200 m (T13 B13): DSMAC at 1.6 m/px, 32 peaks, 3×3 border erosion ─▶
+                      │                    pool = DSMAC peaks only ─▶ CFOG/RIFT rerank (cosine weight 0)
                       │      Exact GPU CFOG/RIFT rerank (5 prebuilt sm_87 CUDA kernels on Orin)
-                      ├── 3. Fine Cascade & 3D Verification (default: FINE_SCHEDULE = "t11"):
+                      ├── 3. Fine Cascade & 3D Verification (default: FINE_SCHEDULE = "t13"):
                       │      DISK ("epipolar") + retrained 9-layer LightGlue (p100)
                       │      Stage 1 (K=24) ─▶ B_INSIDE ─▶ Stage 2a (0.65× FF/CLAHE + raw)
                       │      ─▶ Stage 2b (tail ranks) ─▶ Footprint-gated Stage 2c/2d 4-corner quads
-                      │      ─▶ [Optional T12 Stage 2e: orientation alignment + Double-Lock]
+                      │      ─▶ T12 Stage 2e (B6): orientation alignment + Double-Lock
+                      │      (alt < 200 m: Stages 2a, 2b and 2e are off)
                       │      Every accepted match ─▶ Sat-on-DEM projection + 2-step Huber MAP-PnP
                       └── 4. Post-Frame Memory Policy (sd/hostmem.py):
                              madvise(MADV_DONTNEED) + posix_fadvise + CUDA cache trim + RLIMIT_NOFILE
@@ -33,14 +37,14 @@ code/run serve (online per frame, Jetson Orin NX 15W or x86 GPU, <= 30 s/frame)
 
 | File / Package | Role |
 | :--- | :--- |
-| `code/sd/settings.py` | Frozen defaults (`FINE_SCHEDULE = "t11"`), modular `T8`–`T12` presets, `T_BLOCK_OVERRIDES`, per-kernel `KERNELS` flags, and `SD_OVERRIDES` JSON loader. |
+| `code/sd/settings.py` | Frozen defaults (`FINE_SCHEDULE = "t13"`), modular `T8`–`T13` presets, `T_BLOCK_OVERRIDES`, per-kernel `KERNELS` flags, and `SD_OVERRIDES` JSON loader. |
 | `code/sd/map_proc/` | Standalone parallel map preprocessor: lossless DEFLATE copy, 2-step uint8 pyramid builder, DEM auto-discovery, pre-centred CAEVL tile embedding (`code/preprocess`). |
 | `code/sd/mapsrc.py` | Metric north-up satellite renderer with bounded GeoTIFF (`_DatasetLRU`) and memmap pyramid (`_PyramidLRU`) caches plus bit-identical GPU `render_window` path. |
 | `code/sd/query.py` | In-memory thermal frame reader, undistortion, NaN-safe normalization, and NED north-up projection. |
 | `code/sd/caevl.py`, `code/sd/centring.py` | CAEVL edge-map retrieval encoder and query/satellite descriptor centring (`code/sd/caevl_query_mean.json`). |
 | `code/sd/dsmac.py`, `code/sd/rerank.py`, `code/sd/handcrafted.py` | DSMAC gradient-orientation correlation and GPU-accelerated CFOG/RIFT coarse reranking. |
 | `code/sd/disklg/` | Vendored Kornia DISK + LightGlue matcher with single-pass big-patch quad extraction and batched `B=4` matching. |
-| `code/sd/ttiers.py`, `code/sd/t12_ops.py` | Hardened `T11+` fine cascade, modular `T12` blocks (B1 border erosion, B2 orientation sweep, B3 flat-field cache, B4 flyable-DEM datum correction, B6 Stage 2e orientation-to-Double-Lock, optional B7 patch polish), and wall-clock/ops budgets. |
+| `code/sd/ttiers.py`, `code/sd/t12_ops.py` | Hardened `T11+` fine cascade, modular `T12` blocks (B1 border erosion, B2 orientation sweep, B3 flat-field cache, B4 flyable-DEM datum correction, B6 Stage 2e orientation-to-Double-Lock, optional B7 patch polish), the `T13` low-altitude block B13 (`b13_*` in `settings.T_PIPELINE_BLOCKS["t13"]`), and wall-clock/ops budgets. |
 | `code/sd/render_compare_pnp.py`, `code/sd/dem.py`, `code/sd/pnp_pose.py` | Multi-tile DEM sampler (`MultiDemSampler`, WGS84 + projected CRSs, automatic flat-ground fallback), satellite-on-DEM perspective renderer, and 2-step spatially stratified Huber MAP-PnP (`scipy.optimize.least_squares`). |
 | `code/sd/kernels/` | Prebuilt `sm_87` Jetson CUDA/C++ extensions (`lib/_sdk_sm87.so`, `BUILD.json` SHA-256 provenance) with automatic bit-identical Python/PyTorch fallback on non-`sm_87` GPUs or CPU. |
 | `code/sd/supervisor.py`, `code/sd/serve.py`, `code/sd/hostmem.py` | Crash/hang-isolated serve supervisor, strict `< 30 s` hard-deadline framing, CUDA fault restart, and Jetson 16 GB unified-RAM page-cache & memmap eviction policy. |
@@ -48,8 +52,14 @@ code/run serve (online per frame, Jetson Orin NX 15W or x86 GPU, <= 30 s/frame)
 ## Runtime Configuration & Toggles
 
 Production defaults ship directly in `code/sd/settings.py` with **zero `overrides.json` required**:
-- **Default fine tier:** `FINE_SCHEDULE = "t11"` (zero dev-drone camera calibration; per-step wall-clock admission via `Budget.late()` up to `DEADLINE_S = 29.0 s`).
-- **Optional `T12` / modular overrides:** Pass a JSON path in `SD_OVERRIDES` (or `code/overrides.json`) to switch tiers (`"FINE_SCHEDULE": "t12"`), toggle individual `T_BLOCK_OVERRIDES.*` blocks on any `T8`–`T12` tier, or toggle individual CUDA kernels (`"KERNELS.retrieval"`, `"KERNELS.dsmac_peaks"`, `"KERNELS.dsmac_grad"`, `"KERNELS.render"`, `"KERNELS.phasecong"`, `"KERNELS.rerank_render"`).
+- **Default tier:** `FINE_SCHEDULE = "t13"` (zero dev-drone camera calibration; per-step wall-clock admission via `Budget.late()` up to `DEADLINE_S = 29.0 s`). `T13` is `T12` (blocks B1–B4, B6, B11) plus the low-altitude block B13, which applies only to frames whose drone-CSV `alt` is below 200 m (`b13_lowalt_max_agl`); every other frame runs exactly as `T12`. On those frames B13:
+  - runs DSMAC at `max(level, 1.6)` m/px instead of `max(level, 3.2)` (`b13_dsmac_gsd`), with the disc side capped at 7,200 px for the Orin cuFFT (`b13_dsmac_max_spx`) and a 3×3 template-border erosion instead of 5×5 (`b13_dsmac_erode_ks`);
+  - keeps 32 DSMAC peaks and uses them alone as the candidate pool, without the CAEVL tiles (`b13_dsmac_interleave`, `b13_dsmac_only = "pool"`); if DSMAC returns no peak, the pool is `T12`'s;
+  - reranks with CFOG and RIFT only, cosine weight 0 (`b13_rerank_weights`);
+  - switches off the fallback Stages 2a, 2b and 2e (B6) (`b13_low_off_stages`).
+
+  On the organiser-supplied Dahisar development region (test split, 400 frames), `T13` scored 2,705 points against `T12`'s 1,953, with 0 wrong answers against 5. Frames below 200 m went from 734 to 1,486 points; the 128 frames at or above 200 m scored the same as `T12`. The `b13_*` values were chosen on the 100-frame tune split only (`DECLARATIONS.md`). These runs (Kratos) used a CAEVL fine-tuned on Dahisar, which is not shipped, with the base DISK+LightGlue, and gated on the DEM-corrected AGL (B4) rather than the CSV `alt`; frames below 200 m do not use CAEVL, but the shipped configuration has not yet been measured on Dahisar.
+- **Other tiers / modular overrides:** Pass a JSON path in `SD_OVERRIDES` (or `code/overrides.json`) to switch tiers (e.g. `"FINE_SCHEDULE": "t11"` or `"t12"`), toggle individual `T_BLOCK_OVERRIDES.*` blocks on any `T8`–`T13` tier, or toggle individual CUDA kernels (`"KERNELS.retrieval"`, `"KERNELS.dsmac_peaks"`, `"KERNELS.dsmac_grad"`, `"KERNELS.render"`, `"KERNELS.phasecong"`, `"KERNELS.rerank_render"`).
 - **Default verified kernels (`sm_87`):** `retrieval`, `dsmac_peaks`, `dsmac_grad`, `render`, and `phasecong` are `True` (all bit-identical); `rerank_render` is `False` by default (toggleable).
 
 ## Answering Rule
