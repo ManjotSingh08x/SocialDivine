@@ -1,0 +1,690 @@
+{
+  "site": "dahisar",
+  "split": "tune100",
+  "tier": "t12",
+  "n_done": 100,
+  "bands": {
+    "<125": {
+      "n": 36,
+      "points": 70.0,
+      "max_points": 360,
+      "avail_n": 7,
+      "avail_pct": 19.4,
+      "correct_n": 7,
+      "correct_pct": 19.4,
+      "wrong_n": 0,
+      "pts_out_of_10": 1.944,
+      "med_err_m": 2.72,
+      "mean_s": 5.824,
+      "p95_s": 6.88,
+      "orin_fine_mean_s": 17.589,
+      "recall": {
+        "caevl_128": 33.3,
+        "dsmac_all": 16.7,
+        "union": 38.9,
+        "pool": 38.9,
+        "rerank_topk": 30.6,
+        "rerank_top1": 16.7,
+        "s1_pass": 16.7,
+        "verify_pass": 16.7,
+        "final_correct": 19.4
+      },
+      "stage_wins": {
+        "stage1": 6,
+        "stage2a_ff065": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 22,
+        "no_match:FAILED_s1:nofit": 4,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 3
+      },
+      "gt_fate": {
+        "COARSE_MISS_ALL": 22,
+        "WIN:stage1": 6,
+        "FAILED_s1:nofit": 4,
+        "DROPPED_BY_RERANK_CUTOFF": 3,
+        "WIN:stage2a_ff065": 1
+      }
+    },
+    "125-175": {
+      "n": 28,
+      "points": 120.0,
+      "max_points": 280,
+      "avail_n": 14,
+      "avail_pct": 50.0,
+      "correct_n": 13,
+      "correct_pct": 46.4,
+      "wrong_n": 1,
+      "pts_out_of_10": 4.286,
+      "med_err_m": 4.24,
+      "mean_s": 5.175,
+      "p95_s": 7.172,
+      "orin_fine_mean_s": 13.423,
+      "recall": {
+        "caevl_128": 60.7,
+        "dsmac_all": 35.7,
+        "union": 71.4,
+        "pool": 67.9,
+        "rerank_topk": 57.1,
+        "rerank_top1": 25.0,
+        "s1_pass": 39.3,
+        "verify_pass": 39.3,
+        "final_correct": 46.4
+      },
+      "stage_wins": {
+        "stage1": 11,
+        "stage2e_orient_rc": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 7,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 3,
+        "no_match:FAILED_s1:nofit": 3,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 11,
+        "COARSE_MISS_ALL": 8,
+        "DROPPED_BY_RERANK_CUTOFF": 3,
+        "FAILED_s1:nofit": 3,
+        "WIN:stage2e_orient_rc": 1,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "175-200": {
+      "n": 1,
+      "points": 10.0,
+      "max_points": 10,
+      "avail_n": 1,
+      "avail_pct": 100.0,
+      "correct_n": 1,
+      "correct_pct": 100.0,
+      "wrong_n": 0,
+      "pts_out_of_10": 10.0,
+      "med_err_m": 3.35,
+      "mean_s": 3.709,
+      "p95_s": 3.709,
+      "orin_fine_mean_s": 1.944,
+      "recall": {
+        "caevl_128": 100.0,
+        "dsmac_all": 100.0,
+        "union": 100.0,
+        "pool": 100.0,
+        "rerank_topk": 100.0,
+        "rerank_top1": 100.0,
+        "s1_pass": 100.0,
+        "verify_pass": 100.0,
+        "final_correct": 100.0
+      },
+      "stage_wins": {
+        "stage1": 1
+      },
+      "stage_fails": {},
+      "gt_fate": {
+        "WIN:stage1": 1
+      }
+    },
+    "200-250": {
+      "n": 4,
+      "points": 40.0,
+      "max_points": 40,
+      "avail_n": 4,
+      "avail_pct": 100.0,
+      "correct_n": 4,
+      "correct_pct": 100.0,
+      "wrong_n": 0,
+      "pts_out_of_10": 10.0,
+      "med_err_m": 2.47,
+      "mean_s": 3.576,
+      "p95_s": 3.78,
+      "orin_fine_mean_s": 2.036,
+      "recall": {
+        "caevl_128": 100.0,
+        "dsmac_all": 100.0,
+        "union": 100.0,
+        "pool": 100.0,
+        "rerank_topk": 100.0,
+        "rerank_top1": 75.0,
+        "s1_pass": 100.0,
+        "verify_pass": 100.0,
+        "final_correct": 100.0
+      },
+      "stage_wins": {
+        "stage1": 4
+      },
+      "stage_fails": {},
+      "gt_fate": {
+        "WIN:stage1": 4
+      }
+    },
+    "250-300": {
+      "n": 13,
+      "points": 130.0,
+      "max_points": 130,
+      "avail_n": 13,
+      "avail_pct": 100.0,
+      "correct_n": 13,
+      "correct_pct": 100.0,
+      "wrong_n": 0,
+      "pts_out_of_10": 10.0,
+      "med_err_m": 2.94,
+      "mean_s": 3.501,
+      "p95_s": 3.975,
+      "orin_fine_mean_s": 1.944,
+      "recall": {
+        "caevl_128": 100.0,
+        "dsmac_all": 100.0,
+        "union": 100.0,
+        "pool": 100.0,
+        "rerank_topk": 100.0,
+        "rerank_top1": 100.0,
+        "s1_pass": 100.0,
+        "verify_pass": 100.0,
+        "final_correct": 100.0
+      },
+      "stage_wins": {
+        "stage1": 13
+      },
+      "stage_fails": {},
+      "gt_fate": {
+        "WIN:stage1": 13
+      }
+    },
+    "300-350": {
+      "n": 9,
+      "points": 90.0,
+      "max_points": 90,
+      "avail_n": 9,
+      "avail_pct": 100.0,
+      "correct_n": 9,
+      "correct_pct": 100.0,
+      "wrong_n": 0,
+      "pts_out_of_10": 10.0,
+      "med_err_m": 3.85,
+      "mean_s": 3.499,
+      "p95_s": 3.874,
+      "orin_fine_mean_s": 2.231,
+      "recall": {
+        "caevl_128": 100.0,
+        "dsmac_all": 77.8,
+        "union": 100.0,
+        "pool": 100.0,
+        "rerank_topk": 100.0,
+        "rerank_top1": 88.9,
+        "s1_pass": 100.0,
+        "verify_pass": 100.0,
+        "final_correct": 100.0
+      },
+      "stage_wins": {
+        "stage1": 9
+      },
+      "stage_fails": {},
+      "gt_fate": {
+        "WIN:stage1": 9
+      }
+    },
+    "350-400": {
+      "n": 9,
+      "points": 80.0,
+      "max_points": 90,
+      "avail_n": 8,
+      "avail_pct": 88.9,
+      "correct_n": 8,
+      "correct_pct": 88.9,
+      "wrong_n": 0,
+      "pts_out_of_10": 8.889,
+      "med_err_m": 4.41,
+      "mean_s": 5.087,
+      "p95_s": 6.735,
+      "orin_fine_mean_s": 12.797,
+      "recall": {
+        "caevl_128": 88.9,
+        "dsmac_all": 100.0,
+        "union": 100.0,
+        "pool": 100.0,
+        "rerank_topk": 88.9,
+        "rerank_top1": 44.4,
+        "s1_pass": 44.4,
+        "verify_pass": 44.4,
+        "final_correct": 88.9
+      },
+      "stage_wins": {
+        "stage1": 4,
+        "stage2e_orient_rc": 4
+      },
+      "stage_fails": {
+        "no_match:FAILED_s1:nofit": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 4,
+        "WIN:stage2e_orient_rc": 4,
+        "FAILED_s1:nofit": 1
+      }
+    },
+    "cum_<125": {
+      "n": 36,
+      "points": 70.0,
+      "max_points": 360,
+      "avail_n": 7,
+      "avail_pct": 19.4,
+      "correct_n": 7,
+      "correct_pct": 19.4,
+      "wrong_n": 0,
+      "pts_out_of_10": 1.944,
+      "med_err_m": 2.72,
+      "mean_s": 5.824,
+      "p95_s": 6.88,
+      "orin_fine_mean_s": 17.589,
+      "recall": {
+        "caevl_128": 33.3,
+        "dsmac_all": 16.7,
+        "union": 38.9,
+        "pool": 38.9,
+        "rerank_topk": 30.6,
+        "rerank_top1": 16.7,
+        "s1_pass": 16.7,
+        "verify_pass": 16.7,
+        "final_correct": 19.4
+      },
+      "stage_wins": {
+        "stage1": 6,
+        "stage2a_ff065": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 22,
+        "no_match:FAILED_s1:nofit": 4,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 3
+      },
+      "gt_fate": {
+        "COARSE_MISS_ALL": 22,
+        "WIN:stage1": 6,
+        "FAILED_s1:nofit": 4,
+        "DROPPED_BY_RERANK_CUTOFF": 3,
+        "WIN:stage2a_ff065": 1
+      }
+    },
+    "cum_<175": {
+      "n": 64,
+      "points": 190.0,
+      "max_points": 640,
+      "avail_n": 21,
+      "avail_pct": 32.8,
+      "correct_n": 20,
+      "correct_pct": 31.2,
+      "wrong_n": 1,
+      "pts_out_of_10": 2.969,
+      "med_err_m": 3.65,
+      "mean_s": 5.54,
+      "p95_s": 7.045,
+      "orin_fine_mean_s": 15.766,
+      "recall": {
+        "caevl_128": 45.3,
+        "dsmac_all": 25.0,
+        "union": 53.1,
+        "pool": 51.6,
+        "rerank_topk": 42.2,
+        "rerank_top1": 20.3,
+        "s1_pass": 26.6,
+        "verify_pass": 26.6,
+        "final_correct": 31.2
+      },
+      "stage_wins": {
+        "stage1": 17,
+        "stage2e_orient_rc": 1,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 7,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "COARSE_MISS_ALL": 30,
+        "WIN:stage1": 17,
+        "FAILED_s1:nofit": 7,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 1,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "cum_<200": {
+      "n": 65,
+      "points": 200.0,
+      "max_points": 650,
+      "avail_n": 22,
+      "avail_pct": 33.8,
+      "correct_n": 21,
+      "correct_pct": 32.3,
+      "wrong_n": 1,
+      "pts_out_of_10": 3.077,
+      "med_err_m": 3.44,
+      "mean_s": 5.512,
+      "p95_s": 7.041,
+      "orin_fine_mean_s": 15.553,
+      "recall": {
+        "caevl_128": 46.2,
+        "dsmac_all": 26.2,
+        "union": 53.8,
+        "pool": 52.3,
+        "rerank_topk": 43.1,
+        "rerank_top1": 21.5,
+        "s1_pass": 27.7,
+        "verify_pass": 27.7,
+        "final_correct": 32.3
+      },
+      "stage_wins": {
+        "stage1": 18,
+        "stage2e_orient_rc": 1,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 7,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "COARSE_MISS_ALL": 30,
+        "WIN:stage1": 18,
+        "FAILED_s1:nofit": 7,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 1,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "cum_<250": {
+      "n": 69,
+      "points": 240.0,
+      "max_points": 690,
+      "avail_n": 26,
+      "avail_pct": 37.7,
+      "correct_n": 25,
+      "correct_pct": 36.2,
+      "wrong_n": 1,
+      "pts_out_of_10": 3.478,
+      "med_err_m": 3.35,
+      "mean_s": 5.399,
+      "p95_s": 7.028,
+      "orin_fine_mean_s": 14.77,
+      "recall": {
+        "caevl_128": 49.3,
+        "dsmac_all": 30.4,
+        "union": 56.5,
+        "pool": 55.1,
+        "rerank_topk": 46.4,
+        "rerank_top1": 24.6,
+        "s1_pass": 31.9,
+        "verify_pass": 31.9,
+        "final_correct": 36.2
+      },
+      "stage_wins": {
+        "stage1": 22,
+        "stage2e_orient_rc": 1,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 7,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "COARSE_MISS_ALL": 30,
+        "WIN:stage1": 22,
+        "FAILED_s1:nofit": 7,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 1,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "cum_<300": {
+      "n": 82,
+      "points": 370.0,
+      "max_points": 820,
+      "avail_n": 39,
+      "avail_pct": 47.6,
+      "correct_n": 38,
+      "correct_pct": 46.3,
+      "wrong_n": 1,
+      "pts_out_of_10": 4.512,
+      "med_err_m": 3.08,
+      "mean_s": 5.099,
+      "p95_s": 6.986,
+      "orin_fine_mean_s": 12.736,
+      "recall": {
+        "caevl_128": 57.3,
+        "dsmac_all": 41.5,
+        "union": 63.4,
+        "pool": 62.2,
+        "rerank_topk": 54.9,
+        "rerank_top1": 36.6,
+        "s1_pass": 42.7,
+        "verify_pass": 42.7,
+        "final_correct": 46.3
+      },
+      "stage_wins": {
+        "stage1": 35,
+        "stage2e_orient_rc": 1,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 7,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 35,
+        "COARSE_MISS_ALL": 30,
+        "FAILED_s1:nofit": 7,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 1,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "cum_<350": {
+      "n": 91,
+      "points": 460.0,
+      "max_points": 910,
+      "avail_n": 48,
+      "avail_pct": 52.7,
+      "correct_n": 47,
+      "correct_pct": 51.6,
+      "wrong_n": 1,
+      "pts_out_of_10": 5.055,
+      "med_err_m": 3.43,
+      "mean_s": 4.94,
+      "p95_s": 6.973,
+      "orin_fine_mean_s": 11.697,
+      "recall": {
+        "caevl_128": 61.5,
+        "dsmac_all": 45.1,
+        "union": 67.0,
+        "pool": 65.9,
+        "rerank_topk": 59.3,
+        "rerank_top1": 41.8,
+        "s1_pass": 48.4,
+        "verify_pass": 48.4,
+        "final_correct": 51.6
+      },
+      "stage_wins": {
+        "stage1": 44,
+        "stage2e_orient_rc": 1,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 7,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 44,
+        "COARSE_MISS_ALL": 30,
+        "FAILED_s1:nofit": 7,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 1,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "cum_<400": {
+      "n": 100,
+      "points": 540.0,
+      "max_points": 1000,
+      "avail_n": 56,
+      "avail_pct": 56.0,
+      "correct_n": 55,
+      "correct_pct": 55.0,
+      "wrong_n": 1,
+      "pts_out_of_10": 5.4,
+      "med_err_m": 3.59,
+      "mean_s": 4.954,
+      "p95_s": 6.959,
+      "orin_fine_mean_s": 11.796,
+      "recall": {
+        "caevl_128": 64.0,
+        "dsmac_all": 50.0,
+        "union": 70.0,
+        "pool": 69.0,
+        "rerank_topk": 62.0,
+        "rerank_top1": 42.0,
+        "s1_pass": 48.0,
+        "verify_pass": 48.0,
+        "final_correct": 55.0
+      },
+      "stage_wins": {
+        "stage1": 48,
+        "stage2e_orient_rc": 5,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 8,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 48,
+        "COARSE_MISS_ALL": 30,
+        "FAILED_s1:nofit": 8,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 5,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    },
+    "ge_200": {
+      "n": 35,
+      "points": 340.0,
+      "max_points": 350,
+      "avail_n": 34,
+      "avail_pct": 97.1,
+      "correct_n": 34,
+      "correct_pct": 97.1,
+      "wrong_n": 0,
+      "pts_out_of_10": 9.714,
+      "med_err_m": 3.64,
+      "mean_s": 3.917,
+      "p95_s": 6.281,
+      "orin_fine_mean_s": 4.819,
+      "recall": {
+        "caevl_128": 97.1,
+        "dsmac_all": 94.3,
+        "union": 100.0,
+        "pool": 100.0,
+        "rerank_topk": 97.1,
+        "rerank_top1": 80.0,
+        "s1_pass": 85.7,
+        "verify_pass": 85.7,
+        "final_correct": 97.1
+      },
+      "stage_wins": {
+        "stage1": 30,
+        "stage2e_orient_rc": 4
+      },
+      "stage_fails": {
+        "no_match:FAILED_s1:nofit": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 30,
+        "WIN:stage2e_orient_rc": 4,
+        "FAILED_s1:nofit": 1
+      }
+    },
+    "ALL": {
+      "n": 100,
+      "points": 540.0,
+      "max_points": 1000,
+      "avail_n": 56,
+      "avail_pct": 56.0,
+      "correct_n": 55,
+      "correct_pct": 55.0,
+      "wrong_n": 1,
+      "pts_out_of_10": 5.4,
+      "med_err_m": 3.59,
+      "mean_s": 4.954,
+      "p95_s": 6.959,
+      "orin_fine_mean_s": 11.796,
+      "recall": {
+        "caevl_128": 64.0,
+        "dsmac_all": 50.0,
+        "union": 70.0,
+        "pool": 69.0,
+        "rerank_topk": 62.0,
+        "rerank_top1": 42.0,
+        "s1_pass": 48.0,
+        "verify_pass": 48.0,
+        "final_correct": 55.0
+      },
+      "stage_wins": {
+        "stage1": 48,
+        "stage2e_orient_rc": 5,
+        "stage2a_ff065": 1,
+        "stage2b_tail_raw": 1
+      },
+      "stage_fails": {
+        "no_match:COARSE_MISS_ALL": 29,
+        "no_match:FAILED_s1:nofit": 8,
+        "no_match:DROPPED_BY_RERANK_CUTOFF": 6,
+        "FP:stage2e_orient_rc": 1,
+        "no_match:DROPPED_BEFORE_POOL": 1
+      },
+      "gt_fate": {
+        "WIN:stage1": 48,
+        "COARSE_MISS_ALL": 30,
+        "FAILED_s1:nofit": 8,
+        "DROPPED_BY_RERANK_CUTOFF": 6,
+        "WIN:stage2e_orient_rc": 5,
+        "DROPPED_BEFORE_POOL": 1,
+        "WIN:stage2a_ff065": 1,
+        "WIN:stage2b_tail_raw": 1
+      }
+    }
+  }
+}

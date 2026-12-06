@@ -1,0 +1,48 @@
+{
+  "site": "dahisar",
+  "seed": 69,
+  "raw_csv": "/var/tmp/sd_dahisar/data/d1/images/metadata.csv",
+  "raw_sha256": "33155e40aadaf7a170aa97485142460e60565e4da3d6300fd9860c1fdbdfd9d7",
+  "n_total": 500,
+  "n_preserved_perturb": 0,
+  "n_new_perturb": 500,
+  "zero_overlap": true,
+  "tune100": {
+    "n": 100,
+    "n_lt200": 65,
+    "n_lt400": 100,
+    "bins": {
+      "<125": 36,
+      "125-175": 28,
+      "175-200": 1,
+      "200-250": 4,
+      "250-300": 13,
+      "300-350": 9,
+      "350-400": 9,
+      "400-500": 0,
+      ">=500": 0
+    },
+    "metadata_csv": "/var/tmp/sd_dahisar/sandbox_low_alt/splits_strat_seed69/dahisar_strat_tune100/metadata.csv",
+    "metadata_sha256": "05cbfc5aa8955cee48a34945f179cc0ea2a478bcdaca4db321fbd3614febb925",
+    "frames_sha256": "befe916ff08e3499f68b86264f0f31abb12563627bf942e3c37210f767e7bd6b"
+  },
+  "test400": {
+    "n": 400,
+    "n_lt200": 257,
+    "n_lt400": 400,
+    "bins": {
+      "<125": 142,
+      "125-175": 111,
+      "175-200": 4,
+      "200-250": 17,
+      "250-300": 54,
+      "300-350": 37,
+      "350-400": 35,
+      "400-500": 0,
+      ">=500": 0
+    },
+    "metadata_csv": "/var/tmp/sd_dahisar/sandbox_low_alt/splits_strat_seed69/dahisar_strat_test400/metadata.csv",
+    "metadata_sha256": "b94ec20751bddd9806236fb46d4ce33b8977311086d98d41a908d00416a2bf4c",
+    "frames_sha256": "992971486ed517628b8eba78dd7c34e18a344ba61162510f01d20a08a8419089"
+  }
+}
