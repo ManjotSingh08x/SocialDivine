@@ -5,6 +5,7 @@ Every answer depends only on the image, its metadata row, the map,
 preprocess/, models/ and code/ (SPEC section 6): nothing is kept between
 images except loaded data.
 """
+import inspect
 import math
 import os
 import sys
@@ -26,6 +27,17 @@ from .query import fnum, prepare
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
+
+
+def _accepted_kwargs(fn, kw):
+    """kw restricted to the keyword arguments fn accepts (all of kw if fn takes **kwargs or has no signature)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return dict(kw)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kw)
+    return {k: v for k, v in kw.items() if k in params}
 
 
 def valid_points(points, mask, margin):
@@ -345,7 +357,7 @@ class Localiser:
             qt = centring.unit(qt - self.thermal_mean).astype(np.float32)
         return qt[0]
 
-    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None, deadline=None):
+    def candidates(self, q, lat_sc, lon_sc, info=None, k=None, meta=None, blk=None, deadline=None, alt_csv=None):
         """(level, [(lat, lon, cosine)]): the top k (default TOP_K) after NMS, reranked from the top RERANK_N when
         RERANK is on.
         With DSMAC on, its disc peaks are interleaved with the retrieval list before the rerank (a peak's cosine is
@@ -367,7 +379,18 @@ class Localiser:
         self._mark("encode", t_enc)
         t_srch = time.time()
         k = k or settings.TOP_K
-        pool = max(k, settings.RERANK_N) if self.reranker is not None else k
+        # T13 low-altitude blocks: only frames whose altitude is below b13_lowalt_max_agl; all others run as T12.
+        # The gate uses the drone CSV "alt" (alt_csv, before B4), so it does not depend on whether a DEM is present;
+        # q["agl"] (after B4) only if alt_csv is missing or not finite.
+        gate_alt = float(alt_csv) if alt_csv is not None and math.isfinite(float(alt_csv)) else float(q["agl"])
+        low = bool(blk) and gate_alt < float(blk.get("b13_lowalt_max_agl") or 0.0)
+        b13 = (lambda key, dflt: blk[key] if (low and blk.get(key) is not None) else dflt)  # noqa: E731
+        rerank_n = int(b13("b13_rerank_n", settings.RERANK_N))
+        il = int(b13("b13_dsmac_interleave", settings.DSMAC_INTERLEAVE))
+        if info is not None and low:
+            info["b13_low"] = True
+        pool = max(k, rerank_n) if self.reranker is not None else k
+        pk_kept = []
         if kernels.enabled("retrieval") and kret.usable(toks):   # bit-identical (tests/test_kernels_retrieval.py)
             scores = kret.tile_scores(toks, near, qt)
             picked = near[kret.nms_topk(scores, e[near], n[near], tile_m, pool)]
@@ -394,30 +417,55 @@ class Localiser:
                     dsmac_kw["sweep_k"] = int(blk["b2_dsmac_sweep_k"])
                 if blk.get("b2_dsmac_max_disc_px") is not None:
                     dsmac_kw["max_disc_px"] = int(blk["b2_dsmac_max_disc_px"])
-                if blk.get("b6_stage2e_orient_rc"):
+                if blk.get("b6_stage2e_orient_rc") and not (low and "b6" in (blk.get("b13_low_off_stages") or ())):
                     dsmac_kw["export_global_peaks"] = True
-            pk, dinfo = self.dsmac(q_grad, g, lat_sc, lon_sc, settings.DSMAC_INTERLEAVE, **dsmac_kw)
+            if b13("b13_dsmac_gsd", None) is not None:
+                dsmac_kw["min_gsd"] = float(blk["b13_dsmac_gsd"])
+            if b13("b13_dsmac_max_spx", None) is not None:
+                dsmac_kw["max_spx"] = int(blk["b13_dsmac_max_spx"])
+            if b13("b13_dsmac_erode_ks", None) is not None:
+                dsmac_kw["erode_ks"] = int(blk["b13_dsmac_erode_ks"])
+            pk, dinfo = self.dsmac(q_grad, g, lat_sc, lon_sc, il, **dsmac_kw)
             if pk:
                 pe, pn = geo.approx_offsets_m(np.array([p[0] for p in pk]), np.array([p[1] for p in pk]),
                                               lat_sc, lon_sc)
                 en, nn = e[near], n[near]
                 nearest = [int(np.argmin((en - a) ** 2 + (nn - b) ** 2)) for a, b in zip(pe, pn)]
                 pk = [(la, lo, float(scores[j])) for (la, lo, _), j in zip(pk, nearest)]
-            cands, src = interleave(cands, pk, settings.DSMAC_INTERLEAVE, tile_m, lat_sc, lon_sc)
+            pk_kept = pk
+            dsmac_only = b13("b13_dsmac_only", None) if pk else None   # T13: "pool" | "direct" | None
+            if dsmac_only:
+                cands, src = list(pk), ["d"] * len(pk)
+            else:
+                cands, src = interleave(cands, pk, il, tile_m, lat_sc, lon_sc)
             self._mark("dsmac", t)
             cands = cands[:pool]
             if info is not None:
                 info.update(dinfo, dsmac_s=round(time.time() - t, 3),
                             dsmac_in_pool=sum(s == "d" for s in src[:pool]))
+                if dsmac_only:
+                    info["b13_dsmac_only"] = dsmac_only
+            if dsmac_only == "direct":   # DSMAC score order straight to the fine stage: no rerank
+                return g, cands[:k]
         if self.reranker is not None and not (cancel is not None and cancel.is_set()):
             t_rr = time.time()
-            try:
-                cands, rinfo = self.reranker(q_grad, g, cands, deadline=deadline)
-            except TypeError:
-                cands, rinfo = self.reranker(q_grad, g, cands)
+            rw = b13("b13_rerank_weights", None)   # T13: low frames only
+            rr_kw = {"deadline": deadline}
+            if rw is not None:
+                rr_kw["weights"] = tuple(rw)
+            use_kw = _accepted_kwargs(self.reranker, rr_kw)   # not `except TypeError`: that hid real errors
+            if "weights" in rr_kw and "weights" not in use_kw:
+                log(f"WARNING: reranker {type(self.reranker).__name__} takes no weights: "
+                    f"T13 low-frame rerank weights {rr_kw['weights']} not applied")
+                if info is not None:
+                    info["b13_rerank_weights_dropped"] = True
+            cands, rinfo = self.reranker(q_grad, g, cands, **use_kw)
             self._mark("rerank", t_rr)
             if info is not None:
                 info.update(rinfo)
+            post = int(b13("b13_post_rerank_il", 0) or 0)
+            if post > 0 and self.dsmac is not None and pk_kept:   # T13: DSMAC peaks back in after the rerank
+                cands, _ = interleave(cands, pk_kept, post, tile_m, lat_sc, lon_sc)
         return g, cands[:k]
 
     # -- fine ---------------------------------------------------------------------
@@ -722,7 +770,17 @@ class Localiser:
         name = settings.FINE_SCHEDULE
         budget = ttiers.Budget(t0, settings.DEADLINE_S, settings.T_COST_PRIOR_S, self.cancel)
         dem, dem_active, dem_reason = self._t_dem_for(lat_sc, lon_sc)
-        cfg = ttiers.tier_cfg(settings.resolve_tier_config(name))
+        rcfg = settings.resolve_tier_config(name)
+        cfg = ttiers.tier_cfg(rcfg)
+        if info.get("b13_low"):   # T13: fallback stages off on low frames (this frame's cfg copy only)
+            off = set(rcfg.get("b13_low_off_stages") or ())
+            if "s2a" in off:
+                cfg.s2a_enabled = False
+            if "s2b" in off:
+                cfg.s2b_enabled = False
+            if "b6" in off:
+                cfg.b6_stage2e_orient_rc = False
+                global_peaks_uav = None
         if dem_active and takeoff_dem_eff is not None:
             cfg.takeoff_dem_m = float(takeoff_dem_eff)
         if not dem_active and cfg.takeoff_dem_m is not None:
@@ -784,7 +842,7 @@ class Localiser:
                 int(blk.get("b6_local_k") or 0) if blk.get("b6_stage2e_orient_rc") else 0,
             )
         g, cands = self.candidates(q, lat_sc, lon_sc, info, k, meta=meta_eff, blk=blk,
-                                   deadline=t0 + settings.DEADLINE_S)
+                                   deadline=t0 + settings.DEADLINE_S, alt_csv=fnum(meta, "alt", float("nan")))
         global_peaks_uav = info.pop("global_peaks_uav", None)
         if global_peaks_uav is not None:
             info["n_global_peaks"] = len(global_peaks_uav)

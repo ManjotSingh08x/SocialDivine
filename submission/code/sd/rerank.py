@@ -459,8 +459,9 @@ class HandcraftedReranker:
             maps = self._local.maps = self.maps.clone()
         return self._tile(lat, lon, g, maps)
 
-    def __call__(self, q, g, cands, deadline=None):
-        """(cands reordered, info). cands: [(lat, lon, cosine)] in cosine order, as Localiser.candidates."""
+    def __call__(self, q, g, cands, deadline=None, weights=None):
+        """(cands reordered, info). cands: [(lat, lon, cosine)] in cosine order, as Localiser.candidates.
+        weights: per-call RERANK_WEIGHTS (same order as RERANK_SIGNALS); None = the configured ones (T13 B13)."""
         t0 = time.time()
         t_end = t0 + settings.RERANK_BUDGET_S
         if deadline is not None:
@@ -663,7 +664,7 @@ class HandcraftedReranker:
         sig = {"pipe": -np.log(np.arange(1, n + 1, dtype=np.float64)),
                "cos": np.array([c[2] for c in cands], np.float64), "cfog": cfog, "rift": rift}
         self.last_signals = sig            # for scripts/rerank_equiv.py and the tests
-        order, total = fuse([sig[s] for s in self.signals], self.weights)
+        order, total = fuse([sig[s] for s in self.signals], self.weights if weights is None else weights)
         info = {"rerank_n": n, "rerank_s": round(time.time() - t0, 3),
                 "rerank_scored": int(np.isfinite(cfog).sum() if use_cfog else np.isfinite(rift).sum()),
                 "rerank_from": [int(i) for i in order[:settings.TOP_K]],

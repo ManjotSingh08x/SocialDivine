@@ -35,7 +35,7 @@ MIN_INLIERS_DISK = 80                # MIN_INLIERS2 when MATCHER2 is disk_lg: th
 # FALLBACK_TOPK candidates (coarse order), reusing pass 1's crops. Pass 1 stops starting candidates at
 # DEADLINE_S - FALLBACK_RESERVE_S so pass 2 has time. "interleave": the mid-term cascade (MATCHER2 then MATCHER on each
 # candidate before the next one), kept for comparison only.
-FINE_SCHEDULE = "t11"          # | "t8" | "t9" | "t10" | "t11" | "t12" (T_TIERS + T_BLOCK_OVERRIDES below; DISK+LG only) | "two_pass" | "interleave"
+FINE_SCHEDULE = "t13"          # | "t8" | "t9" | "t10" | "t11" | "t12" (T_TIERS + T_BLOCK_OVERRIDES below; DISK+LG only) | "two_pass" | "interleave"
 FALLBACK_TOPK = 4
 FALLBACK_RESERVE_S = 5.5             # 4 XoFTR on the Orin: 1.14-1.27 s each (disk2_smoke5 timeline) + margin
 # Pass 2 decision = the team's fine_retrieval_exp/cascade.py select_stage2_xoftr: XoFTR on all FALLBACK_TOPK crops, answer
@@ -167,6 +167,7 @@ T_TIERS = {
 }
 # T12 shares T11's base cascade parameters and activates modular blocks via T_PIPELINE_BLOCKS["t12"].
 T_TIERS["t12"] = {**T_TIERS["t11"], "name": "T12"}
+T_TIERS["t13"] = {**T_TIERS["t12"], "name": "T13"}
 
 # ---- Modular T8..T12 Pipeline Block Presets & Individual Per-Block Toggles ------------------------
 # Keeps T_TIERS["t8".."t10"] strictly equal to frozen/t8_t9_t10_test320_manifest.json while allowing
@@ -204,6 +205,18 @@ _T_BASE_BLOCKS_OFF = {
     "opt_shared_flatfield_cache": False,
     "opt_rc_qfeat_cache": False,
     "opt_share_b7_render": False,
+    # T13: low-altitude coarse search. Active only when the frame's drone-CSV "alt" (m, before B4) < b13_lowalt_max_agl; every other
+    # frame runs exactly as T12. 0.0 = off. Other b13_* None = keep the global setting.
+    "b13_lowalt_max_agl": 0.0,
+    "b13_dsmac_gsd": None,               # DSMAC correlation GSD (m/px) instead of DSMAC_MIN_GSD
+    "b13_dsmac_interleave": None,        # DSMAC peaks interleaved into the pool instead of DSMAC_INTERLEAVE
+    "b13_rerank_n": None,                # pool reranked instead of RERANK_N
+    "b13_post_rerank_il": None,          # interleave this many DSMAC peaks into the list again after the rerank
+    "b13_rerank_weights": None,          # low frames: RERANK_WEIGHTS for this tier, e.g. (0, 1, 1)
+    "b13_dsmac_only": None,              # low frames: "pool" = DSMAC peaks only, reranked; "direct" = DSMAC order, no rerank
+    "b13_low_off_stages": None,          # low frames: fine-cascade stages switched off, any of ("s2a", "s2b", "b6")
+    "b13_dsmac_max_spx": None,           # low frames: DSMAC disc side cap (px) when finer than 3.2 m/px (Orin FFT cliff)
+    "b13_dsmac_erode_ks": None,          # low frames: template-mask erosion kernel (T12: 5 for templates >= 24 px)
 }
 
 T_PIPELINE_BLOCKS = {
@@ -221,6 +234,13 @@ T_PIPELINE_BLOCKS = {
                 b11_polish_view_carryover=True,
                 opt_shared_flatfield_cache=True, opt_rc_qfeat_cache=True, opt_share_b7_render=False),
 }
+# T13 = T12 + the low-altitude coarse blocks (frames whose drone-CSV "alt" is below 200 m; values set on Dahisar tune100_v3).
+T_PIPELINE_BLOCKS["t13"] = dict(T_PIPELINE_BLOCKS["t12"],
+                                b13_lowalt_max_agl=200.0, b13_dsmac_gsd=1.6, b13_dsmac_interleave=32,
+                                b13_rerank_n=None, b13_post_rerank_il=0, b13_dsmac_only="pool",
+                                b13_rerank_weights=(0.0, 1.0, 1.0),   # RERANK_SIGNALS: cos, cfog, rift
+                                b13_low_off_stages=("s2a", "s2b", "b6"),
+                                b13_dsmac_max_spx=7200, b13_dsmac_erode_ks=3)
 
 # Set any entry from None -> bool/int/float to override that block on ANY tier ("t8".."t12").
 T_BLOCK_OVERRIDES = {
@@ -273,6 +293,16 @@ T_BLOCK_OVERRIDES = {
     "opt_shared_flatfield_cache": None,
     "opt_rc_qfeat_cache": None,
     "opt_share_b7_render": None,
+    "b13_lowalt_max_agl": None,
+    "b13_dsmac_gsd": None,
+    "b13_dsmac_interleave": None,
+    "b13_rerank_n": None,
+    "b13_post_rerank_il": None,
+    "b13_rerank_weights": None,
+    "b13_dsmac_only": None,
+    "b13_low_off_stages": None,
+    "b13_dsmac_max_spx": None,
+    "b13_dsmac_erode_ks": None,
     # T11 Safety Hardening & T10 Calibration
     "s1_veto_min_grid_occ": None,        # 0.0 = T8..10, 0.25 = T11+
     "s1_veto_use_p1_rot": None,          # False = T8..10, True = T11+
@@ -289,7 +319,7 @@ T_BLOCK_OVERRIDES = {
 # sha256 0cb435ea... (manifest model_spec). "legacy_final" keeps DISK_LG_CKPT (p67).
 T_TIER_CKPT = {"t8": "lg_disk_epipolar_v1_p100.pt", "t9": "lg_disk_epipolar_v1_p100.pt",
                "t10": "lg_disk_epipolar_v1_p100.pt", "t11": "lg_disk_epipolar_v1_p100.pt",
-               "t12": "lg_disk_epipolar_v1_p100.pt"}
+               "t12": "lg_disk_epipolar_v1_p100.pt", "t13": "lg_disk_epipolar_v1_p100.pt"}
 T_DISK_AMP = True
 T_DEM_BBOX = None                    # his DemSampler(dem, bbox=None): the whole Copernicus tile (PNP_DEM file)
 # His Orin NX 15 W op-count latency model (calibrated_orin_nx_15w_s) and its fixed limits (23.1 / 22.4 / 23.0 / 22.9 s

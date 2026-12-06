@@ -17,6 +17,7 @@ the correlation GSD, rather than cre's cached native@cover preview; same disc ra
 and peak NMS.
 """
 import math
+import sys
 
 import cv2
 import numpy as np
@@ -151,7 +152,7 @@ class DSMAC:
         self.cancel = cancel          # threading.Event from Localiser (code/run's hard deadline)
 
     def __call__(self, q, g, lat_sc, lon_sc, k, *, erode_border=False, sweep_k=1, max_disc_px=None,
-                 export_global_peaks=False):
+                 export_global_peaks=False, min_gsd=None, max_spx=None, erode_ks=None):
         """Top k DSMAC peaks over the search disc at level g: ([(lat, lon, score)] best first, info).
 
         When `erode_border=False` and `sweep_k == 1` (default for T8..T11), runs verbatim `orient_scores`.
@@ -164,7 +165,7 @@ class DSMAC:
             raise ValueError(f"unsupported DSMAC sweep_k={sweep_k!r}; expected one of {sorted(t12_ops.SWEEP_GRIDS)}")
         pairs = t12_ops.SWEEP_GRIDS[sk]
         use_t12 = bool(erode_border or len(pairs) > 1)
-        gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD))
+        gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD if min_gsd is None else min_gsd))   # min_gsd: T13 B13
         tile_m = settings.TILE_PX * float(g)
         ce, cn = q["centre_offset_m"]
         R = settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M + math.hypot(ce, cn) + tile_m / 2
@@ -177,11 +178,27 @@ class DSMAC:
             if not use_t12:
                 s_map, vf = orient_scores(t(im), t(vl), t(tpl), t(vt))
                 return s_map, vf, None
-            ts_np, m_np = t12_ops.build_sweep_templates(tpl, vt, pairs, erode_border=bool(erode_border))
+            ts_np, m_np = t12_ops.build_sweep_templates(tpl, vt, pairs, erode_border=bool(erode_border),
+                                                        erode_ks=erode_ks)
             return t12_ops.orient_scores_sweep_opt(
                 t(im), t(vl), [t(x) for x in ts_np], t(m_np), return_best_idx=(len(pairs) > 1), cancel=self.cancel
             )
 
+        spx_over = None   # T13: disc side still above max_spx after the cap loop (logged, reported in info)
+        if max_spx and gsd_c < 3.2:   # T13: disc side <= max_spx px (Orin cuFFT: 7,200 px 4.2 s vs 7,290 px 18.9 s)
+            for _ in range(8):
+                th0, tw0 = template(q, gsd_c)[0].shape
+                s_px = int(math.ceil(2 * R / gsd_c)) + max(th0, tw0)
+                if s_px <= int(max_spx):
+                    break
+                gsd_c *= s_px / float(max_spx) * 1.001
+            else:   # 8 rounds without a break: check the last gsd_c
+                th0, tw0 = template(q, gsd_c)[0].shape
+                s_px = int(math.ceil(2 * R / gsd_c)) + max(th0, tw0)
+                if s_px > int(max_spx):
+                    spx_over = s_px
+                    print(f"WARNING: DSMAC disc side {s_px} px > max_spx {int(max_spx)} after 8 rounds "
+                          f"(gsd {gsd_c:.3f} m/px); running anyway", file=sys.stderr, flush=True)
         gpu_render = self.device.type == "cuda" and kernels.enabled("render")
         S = best_idx = east = north = pk = None
         th = tw = S_px = 0
@@ -238,6 +255,8 @@ class DSMAC:
         dinfo = {"dsmac_peaks": len(out), "dsmac_gsd": round(gsd_c, 2), "dsmac_px": S_px}
         if use_t12:
             dinfo["dsmac_sweep_k"] = int(len(pairs))
+        if spx_over is not None:
+            dinfo["dsmac_spx_over_cap"] = spx_over
         if export_global_peaks:
             from .render_compare_pnp import wgs84_local_to_latlon
             from .ttiers import geodesic_m
