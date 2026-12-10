@@ -152,6 +152,7 @@ credentials*.json
 eo_ir_pipeline/minima_assets/
 .cache_tuner/
 lwir_sat_out/
+visualizations/
 __pycache__/
 *.pyc
 .pytest_cache/

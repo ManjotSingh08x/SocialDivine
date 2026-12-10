@@ -1,0 +1,802 @@
+{
+  "schema": "parameter_gen_frozen_manifest_v1",
+  "splits": {
+    "pokhran_test400": {
+      "csv": "/var/tmp/sd_pokhran_port/splits_strat_v2/pokhran_strat_test400/metadata.csv",
+      "sha256": "6eee756061c9428116a128ebe293c1e2e29b9cda3bdb3996263504faa8978aae"
+    },
+    "dahisar_test400": {
+      "csv": "/var/tmp/sd_dahisar/sandbox_low_alt/splits_strat_v2/dahisar_strat_test400/metadata.csv",
+      "sha256": "be826df6c9a87dd9b6ca780f224575afcf9fe0936fd1ef3dfc478de6bc1bbae9"
+    }
+  },
+  "arms_by_site": {
+    "pokhran": [
+      {
+        "arm_id": "A01_qmean_cross_site",
+        "group": "1_centring",
+        "param": "qmean_cross_cos",
+        "desc": "Force opposite site's real query_mean.json (Pokhran<->Dahisar, cos=-0.048)",
+        "sd_overrides": {},
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_dahisar/sandbox_low_alt/store_ft_lg100/query_mean.json"
+        }
+      },
+      {
+        "arm_id": "A02_qmean_uncentred",
+        "group": "1_centring",
+        "param": "qmean_norm",
+        "desc": "Disable query-side thermal mean subtraction (centring_alpha=0.0 safe fallback on pre-centred stores)",
+        "sd_overrides": {},
+        "hooks": {
+          "centring_alpha": 0.0
+        }
+      },
+      {
+        "arm_id": "A03_qmean_syn_ind",
+        "group": "1_centring",
+        "param": "qmean_syn",
+        "desc": "Individual Map+DEM synthetic query_mean_syn.json from sim_physics.py",
+        "sd_overrides": {},
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_param_gen/synthetic_derivation/pokhran_query_mean_syn.json"
+        }
+      },
+      {
+        "arm_id": "A04_alpha_pok",
+        "group": "1_centring",
+        "param": "centring_alpha",
+        "desc": "Pokhran optimal centring_alpha = 1.12",
+        "sd_overrides": {},
+        "hooks": {
+          "centring_alpha": 1.12
+        }
+      },
+      {
+        "arm_id": "A05_alpha_dah",
+        "group": "1_centring",
+        "param": "centring_alpha",
+        "desc": "Dahisar optimal centring_alpha = 0.635",
+        "sd_overrides": {},
+        "hooks": {
+          "centring_alpha": 0.635
+        }
+      },
+      {
+        "arm_id": "A06_canny_pok",
+        "group": "2_query_prep",
+        "param": "canny_lo",
+        "desc": "Pokhran Welch optimal CAEVL_CANNY_QUERY = (57, 171) vs T13 (30, 90)",
+        "sd_overrides": {
+          "CAEVL_CANNY_QUERY": [
+            57,
+            171
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A07_b3_before_caevl_on",
+        "group": "2_query_prep",
+        "param": "b3_before_caevl",
+        "desc": "Apply Huber flat-field before CAEVL query descriptor (Pokhran pref 0.76)",
+        "sd_overrides": {},
+        "hooks": {
+          "b3_before_caevl": true
+        }
+      },
+      {
+        "arm_id": "A08_dsmac_gsd_32",
+        "group": "3_dsmac",
+        "param": "dsmac_min_gsd",
+        "desc": "Coarse DSMAC_MIN_GSD = 3.2 m/px everywhere (T12/Pokhran high-alt default)",
+        "sd_overrides": {
+          "DSMAC_MIN_GSD": 3.2,
+          "T_BLOCK_OVERRIDES.b13_dsmac_gsd": 3.2
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A10_sweep_k_1",
+        "group": "3_dsmac",
+        "param": "b2_sweep_k",
+        "desc": "Pokhran >=200m optimal b2_dsmac_sweep_k = 1 (no yaw/scale sweep)",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 1
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A11_sweep_k_3",
+        "group": "3_dsmac",
+        "param": "b2_sweep_k",
+        "desc": "Pokhran ALL optimal b2_dsmac_sweep_k = 3 (yaw-only sweep)",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 3
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A11b_sweep_k_syn_ind",
+        "group": "3_dsmac",
+        "param": "b2_sweep_k_syn",
+        "desc": "Individual Map+DEM synthetic predicted b2_dsmac_sweep_k = 9",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 9
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A12_interleave_8",
+        "group": "3_dsmac",
+        "param": "dsmac_interleave_k",
+        "desc": "Pokhran optimal dsmac_interleave = 8 everywhere",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 8,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 8
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A13_interleave_26",
+        "group": "3_dsmac",
+        "param": "dsmac_interleave_k",
+        "desc": "Dahisar ALL optimal dsmac_interleave = 26 everywhere",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 26,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 26
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A13b_interleave_syn_ind",
+        "group": "3_dsmac",
+        "param": "dsmac_interleave_syn",
+        "desc": "Individual Map+DEM synthetic predicted interleave (hi=8, low=24)",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 8,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 24
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A14_rerank_pok",
+        "group": "4_rerank",
+        "param": "rerank_weights",
+        "desc": "Pokhran ALL optimal rerank weights (0.11, 0.38, 0.51) everywhere",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            0.11,
+            0.38,
+            0.51
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.11,
+            0.38,
+            0.51
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A15_rerank_dah",
+        "group": "4_rerank",
+        "param": "rerank_weights",
+        "desc": "Dahisar ALL optimal rerank weights (0.03, 0.75, 0.22) everywhere",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            0.03,
+            0.75,
+            0.22
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.03,
+            0.75,
+            0.22
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A16_rerank_equal",
+        "group": "4_rerank",
+        "param": "rerank_weights",
+        "desc": "Equal rerank weights (1.0, 1.0, 1.0) everywhere (T12 default)",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A17_rerank_syn_ind",
+        "group": "4_rerank",
+        "param": "rerank_weights_syn",
+        "desc": "Individual Map+DEM synthetic predicted rerank weights (hi=[0.1, 0.4, 0.5], low=[0.5, 0.3, 0.2])",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            0.1,
+            0.4,
+            0.5
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.5,
+            0.3,
+            0.2
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A18_s1_thr_40",
+        "group": "5_fine_gates",
+        "param": "fine_s1_thr",
+        "desc": "Pokhran optimal s1_thr = 40 (vs T13/Dahisar 80)",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.s1_thr": 40
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A18b_s1_thr_syn_ind",
+        "group": "5_fine_gates",
+        "param": "fine_s1_thr_syn",
+        "desc": "Individual Map+DEM synthetic predicted s1_thr = 80",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.s1_thr": 80
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A21_verify_occ_025",
+        "group": "5_fine_gates",
+        "param": "fine_verify_min_occ",
+        "desc": "Pokhran optimal verify_min_grid_occ = 0.25 (vs T13 0.375 / Dahisar 0.415)",
+        "sd_overrides": {
+          "T_TIERS.t13.verify_min_grid_occ": 0.25,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.25
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A21b_occ_syn_ind",
+        "group": "5_fine_gates",
+        "param": "fine_verify_min_occ_syn",
+        "desc": "Individual Map+DEM synthetic predicted verify_min_grid_occ = 0.375",
+        "sd_overrides": {
+          "T_TIERS.t13.verify_min_grid_occ": 0.375,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.375
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A22_verify_alt_tol_010",
+        "group": "5_fine_gates",
+        "param": "fine_verify_alt_rel_tol",
+        "desc": "Tight verify_alt_rel_tol = 0.10 (Dahisar >=200m / Pokhran <200m Welch opt vs T13 0.15)",
+        "sd_overrides": {
+          "T_TIERS.t13.verify_alt_rel_tol": 0.1
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A22b_alt_tol_single_frame_dem",
+        "group": "5_fine_gates",
+        "param": "fine_verify_alt_rel_tol_sf",
+        "desc": "Single-frame per-row DEM-roughness adaptive alt_rel_tol = clip(0.10 + 0.5*iqr_dem/alt, 0.10, 0.25)",
+        "sd_overrides": {},
+        "hooks": {
+          "single_frame_dem_alt_tol": true
+        }
+      },
+      {
+        "arm_id": "A23_all_pokhran_bundle",
+        "group": "6_bundles",
+        "param": "ALL_POKHRAN",
+        "desc": "Naive transfer: apply ALL Pokhran Welch optima simultaneously (cross-site qmean on Dahisar)",
+        "sd_overrides": {
+          "CAEVL_CANNY_QUERY": [
+            57,
+            171
+          ],
+          "DSMAC_MIN_GSD": 3.2,
+          "DSMAC_INTERLEAVE": 8,
+          "RERANK_WEIGHTS": [
+            0.11,
+            0.38,
+            0.51
+          ],
+          "T_BLOCK_OVERRIDES.b13_dsmac_gsd": 3.2,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 8,
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.11,
+            0.38,
+            0.51
+          ],
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 3,
+          "T_BLOCK_OVERRIDES.s1_thr": 40,
+          "T_TIERS.t13.verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.s2cd_verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.verify_max_reproj_px": 1.4,
+          "T_TIERS.t13.verify_min_grid_occ": 0.25,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.25,
+          "T_TIERS.t13.verify_alt_rel_tol": 0.127
+        },
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_dahisar/sandbox_low_alt/submission_t13_6065abc/code/sd/caevl_query_mean.json",
+          "centring_alpha": 1.12,
+          "b3_before_caevl": true
+        }
+      },
+      {
+        "arm_id": "A24_all_dahisar_bundle",
+        "group": "6_bundles",
+        "param": "ALL_DAHISAR",
+        "desc": "Reverse transfer: apply ALL Dahisar Welch optima simultaneously",
+        "sd_overrides": {
+          "CAEVL_CANNY_QUERY": [
+            56,
+            168
+          ],
+          "DSMAC_MIN_GSD": 2.0,
+          "DSMAC_INTERLEAVE": 26,
+          "RERANK_WEIGHTS": [
+            0.03,
+            0.75,
+            0.22
+          ],
+          "T_BLOCK_OVERRIDES.b13_dsmac_gsd": 2.0,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 26,
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.03,
+            0.75,
+            0.22
+          ],
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 9,
+          "T_BLOCK_OVERRIDES.s1_thr": 80,
+          "T_TIERS.t13.verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.s2cd_verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.verify_max_reproj_px": 1.4,
+          "T_TIERS.t13.verify_min_grid_occ": 0.415,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.415,
+          "T_TIERS.t13.verify_alt_rel_tol": 0.114
+        },
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_dahisar/sandbox_low_alt/store_ft_lg100/query_mean.json",
+          "centring_alpha": 0.635,
+          "b3_before_caevl": false
+        }
+      },
+      {
+        "arm_id": "A25_all_map_derivable_syn_bundle",
+        "group": "6_bundles",
+        "param": "ALL_SYN_DERIVABLE",
+        "desc": "Full unseen-site predictor: ALL Map+DEM synthetic-derived params + single-frame DEM alt_tol (ZERO real drone data)",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 8,
+          "RERANK_WEIGHTS": [
+            0.1,
+            0.4,
+            0.5
+          ],
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 9,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 24,
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.5,
+            0.3,
+            0.2
+          ],
+          "T_BLOCK_OVERRIDES.s1_thr": 80,
+          "T_TIERS.t13.verify_min_grid_occ": 0.375,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.375
+        },
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_param_gen/synthetic_derivation/pokhran_query_mean_syn.json",
+          "single_frame_dem_alt_tol": true
+        }
+      }
+    ],
+    "dahisar": [
+      {
+        "arm_id": "A01_qmean_cross_site",
+        "group": "1_centring",
+        "param": "qmean_cross_cos",
+        "desc": "Force opposite site's real query_mean.json (Pokhran<->Dahisar, cos=-0.048)",
+        "sd_overrides": {},
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_dahisar/sandbox_low_alt/submission_t13_6065abc/code/sd/caevl_query_mean.json"
+        }
+      },
+      {
+        "arm_id": "A02_qmean_uncentred",
+        "group": "1_centring",
+        "param": "qmean_norm",
+        "desc": "Disable query-side thermal mean subtraction (centring_alpha=0.0 safe fallback on pre-centred stores)",
+        "sd_overrides": {},
+        "hooks": {
+          "centring_alpha": 0.0
+        }
+      },
+      {
+        "arm_id": "A03_qmean_syn_ind",
+        "group": "1_centring",
+        "param": "qmean_syn",
+        "desc": "Individual Map+DEM synthetic query_mean_syn.json from sim_physics.py",
+        "sd_overrides": {},
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_param_gen/synthetic_derivation/dahisar_query_mean_syn.json"
+        }
+      },
+      {
+        "arm_id": "A04_alpha_pok",
+        "group": "1_centring",
+        "param": "centring_alpha",
+        "desc": "Pokhran optimal centring_alpha = 1.12",
+        "sd_overrides": {},
+        "hooks": {
+          "centring_alpha": 1.12
+        }
+      },
+      {
+        "arm_id": "A05_alpha_dah",
+        "group": "1_centring",
+        "param": "centring_alpha",
+        "desc": "Dahisar optimal centring_alpha = 0.635",
+        "sd_overrides": {},
+        "hooks": {
+          "centring_alpha": 0.635
+        }
+      },
+      {
+        "arm_id": "A06_canny_pok",
+        "group": "2_query_prep",
+        "param": "canny_lo",
+        "desc": "Pokhran Welch optimal CAEVL_CANNY_QUERY = (57, 171) vs T13 (30, 90)",
+        "sd_overrides": {
+          "CAEVL_CANNY_QUERY": [
+            57,
+            171
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A07_b3_before_caevl_on",
+        "group": "2_query_prep",
+        "param": "b3_before_caevl",
+        "desc": "Apply Huber flat-field before CAEVL query descriptor (Pokhran pref 0.76)",
+        "sd_overrides": {},
+        "hooks": {
+          "b3_before_caevl": true
+        }
+      },
+      {
+        "arm_id": "A08_dsmac_gsd_32",
+        "group": "3_dsmac",
+        "param": "dsmac_min_gsd",
+        "desc": "Coarse DSMAC_MIN_GSD = 3.2 m/px everywhere (T12/Pokhran high-alt default)",
+        "sd_overrides": {
+          "DSMAC_MIN_GSD": 3.2,
+          "T_BLOCK_OVERRIDES.b13_dsmac_gsd": 3.2
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A10_sweep_k_1",
+        "group": "3_dsmac",
+        "param": "b2_sweep_k",
+        "desc": "Pokhran >=200m optimal b2_dsmac_sweep_k = 1 (no yaw/scale sweep)",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 1
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A11_sweep_k_3",
+        "group": "3_dsmac",
+        "param": "b2_sweep_k",
+        "desc": "Pokhran ALL optimal b2_dsmac_sweep_k = 3 (yaw-only sweep)",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 3
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A11b_sweep_k_syn_ind",
+        "group": "3_dsmac",
+        "param": "b2_sweep_k_syn",
+        "desc": "Individual Map+DEM synthetic predicted b2_dsmac_sweep_k = 3",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 3
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A12_interleave_8",
+        "group": "3_dsmac",
+        "param": "dsmac_interleave_k",
+        "desc": "Pokhran optimal dsmac_interleave = 8 everywhere",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 8,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 8
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A13_interleave_26",
+        "group": "3_dsmac",
+        "param": "dsmac_interleave_k",
+        "desc": "Dahisar ALL optimal dsmac_interleave = 26 everywhere",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 26,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 26
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A13b_interleave_syn_ind",
+        "group": "3_dsmac",
+        "param": "dsmac_interleave_syn",
+        "desc": "Individual Map+DEM synthetic predicted interleave (hi=8, low=24)",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 8,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 24
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A14_rerank_pok",
+        "group": "4_rerank",
+        "param": "rerank_weights",
+        "desc": "Pokhran ALL optimal rerank weights (0.11, 0.38, 0.51) everywhere",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            0.11,
+            0.38,
+            0.51
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.11,
+            0.38,
+            0.51
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A15_rerank_dah",
+        "group": "4_rerank",
+        "param": "rerank_weights",
+        "desc": "Dahisar ALL optimal rerank weights (0.03, 0.75, 0.22) everywhere",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            0.03,
+            0.75,
+            0.22
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.03,
+            0.75,
+            0.22
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A16_rerank_equal",
+        "group": "4_rerank",
+        "param": "rerank_weights",
+        "desc": "Equal rerank weights (1.0, 1.0, 1.0) everywhere (T12 default)",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A17_rerank_syn_ind",
+        "group": "4_rerank",
+        "param": "rerank_weights_syn",
+        "desc": "Individual Map+DEM synthetic predicted rerank weights (hi=[0.1, 0.5, 0.4], low=[0.0, 0.0, 1.0])",
+        "sd_overrides": {
+          "RERANK_WEIGHTS": [
+            0.1,
+            0.5,
+            0.4
+          ],
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A18_s1_thr_40",
+        "group": "5_fine_gates",
+        "param": "fine_s1_thr",
+        "desc": "Pokhran optimal s1_thr = 40 (vs T13/Dahisar 80)",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.s1_thr": 40
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A18b_s1_thr_syn_ind",
+        "group": "5_fine_gates",
+        "param": "fine_s1_thr_syn",
+        "desc": "Individual Map+DEM synthetic predicted s1_thr = 40",
+        "sd_overrides": {
+          "T_BLOCK_OVERRIDES.s1_thr": 40
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A21_verify_occ_025",
+        "group": "5_fine_gates",
+        "param": "fine_verify_min_occ",
+        "desc": "Pokhran optimal verify_min_grid_occ = 0.25 (vs T13 0.375 / Dahisar 0.415)",
+        "sd_overrides": {
+          "T_TIERS.t13.verify_min_grid_occ": 0.25,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.25
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A21b_occ_syn_ind",
+        "group": "5_fine_gates",
+        "param": "fine_verify_min_occ_syn",
+        "desc": "Individual Map+DEM synthetic predicted verify_min_grid_occ = 0.3125",
+        "sd_overrides": {
+          "T_TIERS.t13.verify_min_grid_occ": 0.3125,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.3125
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A22_verify_alt_tol_010",
+        "group": "5_fine_gates",
+        "param": "fine_verify_alt_rel_tol",
+        "desc": "Tight verify_alt_rel_tol = 0.10 (Dahisar >=200m / Pokhran <200m Welch opt vs T13 0.15)",
+        "sd_overrides": {
+          "T_TIERS.t13.verify_alt_rel_tol": 0.1
+        },
+        "hooks": {}
+      },
+      {
+        "arm_id": "A22b_alt_tol_single_frame_dem",
+        "group": "5_fine_gates",
+        "param": "fine_verify_alt_rel_tol_sf",
+        "desc": "Single-frame per-row DEM-roughness adaptive alt_rel_tol = clip(0.10 + 0.5*iqr_dem/alt, 0.10, 0.25)",
+        "sd_overrides": {},
+        "hooks": {
+          "single_frame_dem_alt_tol": true
+        }
+      },
+      {
+        "arm_id": "A23_all_pokhran_bundle",
+        "group": "6_bundles",
+        "param": "ALL_POKHRAN",
+        "desc": "Naive transfer: apply ALL Pokhran Welch optima simultaneously (cross-site qmean on Dahisar)",
+        "sd_overrides": {
+          "CAEVL_CANNY_QUERY": [
+            57,
+            171
+          ],
+          "DSMAC_MIN_GSD": 3.2,
+          "DSMAC_INTERLEAVE": 8,
+          "RERANK_WEIGHTS": [
+            0.11,
+            0.38,
+            0.51
+          ],
+          "T_BLOCK_OVERRIDES.b13_dsmac_gsd": 3.2,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 8,
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.11,
+            0.38,
+            0.51
+          ],
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 3,
+          "T_BLOCK_OVERRIDES.s1_thr": 40,
+          "T_TIERS.t13.verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.s2cd_verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.verify_max_reproj_px": 1.4,
+          "T_TIERS.t13.verify_min_grid_occ": 0.25,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.25,
+          "T_TIERS.t13.verify_alt_rel_tol": 0.127
+        },
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_dahisar/sandbox_low_alt/submission_t13_6065abc/code/sd/caevl_query_mean.json",
+          "centring_alpha": 1.12,
+          "b3_before_caevl": true
+        }
+      },
+      {
+        "arm_id": "A24_all_dahisar_bundle",
+        "group": "6_bundles",
+        "param": "ALL_DAHISAR",
+        "desc": "Reverse transfer: apply ALL Dahisar Welch optima simultaneously",
+        "sd_overrides": {
+          "CAEVL_CANNY_QUERY": [
+            56,
+            168
+          ],
+          "DSMAC_MIN_GSD": 2.0,
+          "DSMAC_INTERLEAVE": 26,
+          "RERANK_WEIGHTS": [
+            0.03,
+            0.75,
+            0.22
+          ],
+          "T_BLOCK_OVERRIDES.b13_dsmac_gsd": 2.0,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 26,
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.03,
+            0.75,
+            0.22
+          ],
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 9,
+          "T_BLOCK_OVERRIDES.s1_thr": 80,
+          "T_TIERS.t13.verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.s2cd_verify_min_pnp_inliers": 100,
+          "T_TIERS.t13.verify_max_reproj_px": 1.4,
+          "T_TIERS.t13.verify_min_grid_occ": 0.415,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.415,
+          "T_TIERS.t13.verify_alt_rel_tol": 0.114
+        },
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_dahisar/sandbox_low_alt/store_ft_lg100/query_mean.json",
+          "centring_alpha": 0.635,
+          "b3_before_caevl": false
+        }
+      },
+      {
+        "arm_id": "A25_all_map_derivable_syn_bundle",
+        "group": "6_bundles",
+        "param": "ALL_SYN_DERIVABLE",
+        "desc": "Full unseen-site predictor: ALL Map+DEM synthetic-derived params + single-frame DEM alt_tol (ZERO real drone data)",
+        "sd_overrides": {
+          "DSMAC_INTERLEAVE": 8,
+          "RERANK_WEIGHTS": [
+            0.1,
+            0.5,
+            0.4
+          ],
+          "T_BLOCK_OVERRIDES.b2_dsmac_sweep_k": 3,
+          "T_BLOCK_OVERRIDES.b13_dsmac_interleave": 24,
+          "T_BLOCK_OVERRIDES.b13_rerank_weights": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "T_BLOCK_OVERRIDES.s1_thr": 40,
+          "T_TIERS.t13.verify_min_grid_occ": 0.3125,
+          "T_TIERS.t13.s2cd_verify_min_grid_occ": 0.3125
+        },
+        "hooks": {
+          "query_mean_path": "/var/tmp/sd_param_gen/synthetic_derivation/dahisar_query_mean_syn.json",
+          "single_frame_dem_alt_tol": true
+        }
+      }
+    ]
+  },
+  "manifest_sha256": "71f0a1280c2dacb6645b4793d0c02d947a4877228ad63fd566943cce4db37888"
+}

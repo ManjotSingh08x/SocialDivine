@@ -1067,6 +1067,11 @@ def build_argparser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print resolved execution plan, GPU assignment, DAG, and SHA-256 manifest without running training",
     )
+    g_exec.add_argument(
+        "--modal",
+        action="store_true",
+        help="Dispatch CPU data preparation and GPU training stages to Modal functions",
+    )
 
     # Kubernetes-style cluster control flags
     g_k8s = ap.add_argument_group("Cluster Control Plane (Kubernetes-Style)")
@@ -1118,6 +1123,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.drive_remote is not None:
         cli_overrides["checkpoint.drive_remote"] = str(args.drive_remote).strip()
         cli_overrides["checkpoint.drive_enabled"] = True
+
+    if args.modal and not args.dry_run:
+        from fine_tuning.modal_app import run_pipeline_on_modal
+
+        remote_cfg = bool(args.config and str(args.config).startswith("/vol/"))
+        cfg_local = None
+        if not remote_cfg:
+            try:
+                cfg_local, _ = load_toml_config(args.config, cli_overrides=cli_overrides)
+            except Exception as exc:
+                _log("orchestrator", f"ERROR loading config: {exc}", stream=sys.stderr)
+                return 2
+        eff_work = args.work_dir or (cfg_local.work_dir if cfg_local else "")
+        eff_run = args.run_dir or ""
+        eff_map = args.map_dir or (cfg_local.map_dir if cfg_local else "")
+        eff_dem = args.dem_dir or (cfg_local.dem_dir if cfg_local else None)
+        if not eff_run or not eff_work:
+            _log("orchestrator", "ERROR: --run-dir and --work-dir are required for --modal runs.", stream=sys.stderr)
+            return 2
+        if not args.skip_prepare and not eff_map:
+            _log("orchestrator", "ERROR: --map-dir is required unless --skip-prepare is set.", stream=sys.stderr)
+            return 2
+        return run_pipeline_on_modal(
+            models=args.models,
+            map_dir=eff_map or None,
+            dem_dir=eff_dem,
+            work_dir=eff_work,
+            run_dir=eff_run,
+            config_path=args.config,
+            preset=args.preset,
+            disk_weights=args.disk_weights,
+            parallel=bool(args.parallel),
+            skip_prepare=bool(args.skip_prepare),
+            force_prepare=bool(args.force_prepare),
+            resume=bool(args.resume),
+            takeover_stale=bool(args.takeover_stale),
+            drive_remote=args.drive_remote,
+            no_drive=bool(args.no_drive) or (args.drive_remote is None),
+            node_id=args.node_id,
+        )
 
     try:
         cfg, geo_cfg = load_toml_config(args.config, cli_overrides=cli_overrides)

@@ -1454,11 +1454,17 @@ def build_argparser() -> argparse.ArgumentParser:
         default=None,
         help="Optional precision override (default from preset/config)",
     )
+    ap.add_argument("--modal", action="store_true", help="Run this training job on a Modal GPU function")
     return ap
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_argparser().parse_args(argv)
+    if args.modal:
+        from fine_tuning.modal_app import dispatch_remote
+
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        return dispatch_remote("lightglue", raw_argv)
     rank, _local_rank, world_size, device = _init_distributed()
 
     cli_overrides: Dict[str, Any] = {}

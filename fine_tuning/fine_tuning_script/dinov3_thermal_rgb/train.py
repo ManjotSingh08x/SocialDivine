@@ -10,6 +10,7 @@ import argparse
 import csv
 import math
 import random
+import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -89,7 +90,7 @@ def fmt(metrics: dict) -> str:
     return "  ".join(f"{k}={v:.2f}" for k, v in metrics.items())
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--epochs", type=int, default=None)
@@ -97,7 +98,19 @@ def main() -> None:
     ap.add_argument("--num-workers", type=int, default=None)
     ap.add_argument("--max-steps", type=int, default=None, help="stop after this many optimizer steps (smoke test)")
     ap.add_argument("--data-root", default=None, help="overrides data.root")
-    args = ap.parse_args()
+    ap.add_argument("--modal", action="store_true", help="Run this training job on a Modal GPU function")
+    args = ap.parse_args(argv)
+    if args.modal:
+        repo_root = str(Path(__file__).resolve().parents[3])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from fine_tuning.modal_app import dispatch_remote
+
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        rc = dispatch_remote("dinov3", raw_argv)
+        if rc != 0:
+            raise SystemExit(rc)
+        return
 
     cfg = load_config(args.config, args.data_root)
     for key, value in [("epochs", args.epochs), ("batch_size", args.batch_size)]:
