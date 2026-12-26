@@ -54,12 +54,11 @@ FALLBACK_MIN_RATIO = 1.4
 # When preprocessed index.json lists DEM tiles under index["dem"], those are
 # loaded automatically; PNP_DEM is used as a fallback file or directory.
 PNP_DEM = os.environ.get("GEOLOC_DEM", os.path.join(MODELS_DIR, "dem"))
-PNP_DEM_BBOX = None                  # optional (lon_min, lat_min, lon_max, lat_max) crop
 CASCADE_DEM_BBOX = None              # None = full DEM tile(s)
 
 # Primary cascade configuration (FINE_SCHEDULE == "cascade").
 # Override individual keys via GEOLOC_OVERRIDES dotted syntax, e.g.:
-#   {"CASCADE_CONFIG.s1_k": 16, "CASCADE_CONFIG.dem_patch_polish": true}
+#   {"CASCADE_CONFIG.s1_k": 16, "CASCADE_CONFIG.dsmac_border_erode": false}
 CASCADE_CONFIG = {
     "name": "cascade",
     "crop_margin": 0.1,
@@ -156,22 +155,10 @@ CASCADE_CONFIG = {
     "orient_rescue_global_min_inl": 200,
     "orient_rescue_global_min_occ": 0.4375,
     "orient_rescue_max_global_peaks": 2,
-    # Optional rollback-guarded 3D-DEM dense sub-patch pose polish
-    "dem_patch_polish": False,
-    "dem_patch_up": 1.5,
-    "dem_patch_grid_n": 4,
-    "dem_patch_frac": 0.22,
-    "dem_patch_search_px": 14.0,
-    "dem_patch_min_score": 0.25,
-    "dem_patch_min_valid": 12,
-    "dem_patch_min_inl_frac": 0.50,
-    "dem_patch_max_reproj": 1.8,
-    "dem_patch_min_occ": 0.50,
     # Polish view carryover & per-frame feature caching
     "polish_view_carryover": True,
     "opt_shared_flatfield_cache": True,
     "opt_rc_qfeat_cache": True,
-    "opt_share_dem_patch_render": False,
     # Low-altitude coarse search adaptation (active when metadata alt < low_alt_max_agl_m)
     "low_alt_max_agl_m": 200.0,
     "low_alt_dsmac_gsd": 1.6,
@@ -198,7 +185,6 @@ CASCADE_COST_PRIOR_S = {
     "rc20": 1.20,
     "render_quad": 2.00,
     "orient_rc": 1.20,
-    "dem_patch": 0.60,
 }
 
 
@@ -264,7 +250,6 @@ RERANK_WEIGHTS = (1.0, 1.0, 1.0)
 DSMAC_INTERLEAVE = 16                # DSMAC peaks interleaved with retrieval list before rerank (0 = off)
 DSMAC_MIN_GSD = 3.2                  # minimum correlation GSD (m/px) at normal altitudes
 
-RERANK_PROCS = 0                     # > 0: run RIFT + CPU CFOG in spawned worker processes via shared memory
 RERANK_WORKERS = 6                   # CPU worker threads for CFOG features and RIFT
 RERANK_BATCH = 16                    # tiles per batched CFOG NCC call
 RERANK_BUDGET_S = 6.0                # per-frame rerank time budget (s)
@@ -288,20 +273,13 @@ MATCH_LONG_SIDE_LOW = (500.0, 960)   # (altitude m, crop cap) below this AGL (0 
 CROP_MARGIN_TILES = 0.5
 XOFTR_COARSE_THR = 0.3
 XOFTR_FINE_THR = 0.1
-XOFTR_BACKEND = "autocast_fp16"      # "torch" | "autocast_fp16" | "autocast_bf16" | "compile" | "compile_bf16" | "trt"
+XOFTR_BACKEND = "autocast_fp16"      # "torch" | "autocast_fp16" | "autocast_bf16" | "compile" | "compile_bf16"
 COMPILE_BACKEND = "inductor"
 COMPILE_MODE = "default"
 DINO_COMPILE = False
 DINO_DTYPE = os.environ.get("GEOLOC_DINO_DTYPE", "bf16")
 XOFTR_BATCH = 1
 XOFTR_BATCH_SHARE_QUERY = True
-XOFTR_ONNX = os.path.join(MODELS_DIR, "xoftr", "xoftr_static.onnx")
-TRT_PRECISION = "bf16"
-TRT_ENGINE_MODE = "startup"          # "startup" | "cache"
-TRT_CACHE_DIR = os.environ.get("GEOLOC_TRT_CACHE", "/tmp/thermal_geoloc_trt")
-TRT_WORKSPACE_GB = 3.0
-TRT_OPT_LEVEL = 3
-TRT_TIMING_CACHE = os.path.join(MODELS_DIR, "xoftr", "xoftr_trt.timing_cache")
 RANSAC_PX = 3.0
 VALID_MARGIN_PX = 3
 
@@ -329,10 +307,6 @@ CUDA_EMPTY_CACHE_MB = 2048           # release cached CUDA blocks after a frame 
 # ---- runtime diagnostics (logging only) ---------------------------------
 DIAG = True
 DIAG_SLOW_READ_S = 0.5
-DIAG_WATCH_READ_S = 2.0
-DIAG_WATCH_AGAIN_S = 5.0
-DIAG_WATCH_FRAME_S = 8.0
-DIAG_STDERR_TEE = False
 
 # ---- optional custom CUDA / C++ kernels ---------------------------------
 # Each flag enables an optional compiled extension kernel (thermal_geoloc/kernels/build.py).

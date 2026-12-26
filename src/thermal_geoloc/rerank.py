@@ -14,8 +14,7 @@ Per frame:
          cfog, rift); missing values take the pool minimum; ties preserve pool order.
 
 FFT-heavy operations (CFOG NCC, RIFT phase congruency) run batched in PyTorch (CUDA when
-available); CPU CFOG features and RIFT matching run across RERANK_WORKERS threads (or
-optional shared-memory processes via RERANK_PROCS).
+available); CPU CFOG features and RIFT matching run across RERANK_WORKERS threads.
 """
 import math
 import threading
@@ -31,7 +30,6 @@ import torch.nn.functional as F
 from . import handcrafted as hc
 from . import kernels as _kernels
 from . import settings
-from .rerank_procs import cfog_task as _rp_cfog, rift_task as _rp_rift
 
 P = dict(cfog_orients=9, cfog_sigma=1.5, rift_scales=4, rift_orients=6, rift_patch=48, rift_tol=3.0, min_overlap=0.5)
 
@@ -395,23 +393,8 @@ class HandcraftedReranker:
         nr = int(settings.RERANK_RENDER_THREADS) if hasattr(maps, "clone") else 0
         self.rpool = ThreadPoolExecutor(nr) if nr > 0 else None
         self._local = threading.local()
-        # RERANK_PROCS > 0: RIFT and the CPU share of CFOG in worker processes (thermal_geoloc/rerank_procs.py)
-        self.procs = None
-        if int(settings.RERANK_PROCS) > 0:
-            import atexit
-            from .rerank_procs import Procs
-            B = max(1, int(settings.RERANK_BATCH))
-            n_tiles = max(int(settings.RERANK_N), int(settings.TOP_K), 64)
-            self.procs = Procs(int(settings.RERANK_PROCS), n_tiles, int(settings.TILE_PX),
-                               n_feat=n_tiles, n_orient=P["cfog_orients"])
-            atexit.register(self.procs.close)
 
     def close(self):
-        if self.procs is not None:
-            try:
-                self.procs.close()
-            finally:
-                self.procs = None
         if self.rpool is not None:
             try:
                 self.rpool.shutdown(wait=False, cancel_futures=True)
@@ -459,12 +442,6 @@ class HandcraftedReranker:
         pq = dq = None
         if use_rift:
             pq, dq = hc.rift_from_pc(qimg, qv, *self._pc(qimg[None], qv[None])[0], P["rift_orients"], P["rift_patch"])
-        pr = self.procs
-        use_procs = (pr is not None and use_rift and bool(settings.RERANK_PC_FAST)
-                     and pr.fits(n, n, pq, dq))
-        nq = pr.set_query(pq, dq) if use_procs else 0
-        a = pr.a if use_procs else None
-        slot_of = {}
         # rendered batch by batch, just before the batch is scored (render threads: one batch ahead), so tiles the
         # budget never reaches cost nothing; rasterio dataset handles are not thread-safe: one set per render thread
         tiles = [None] * n
@@ -522,11 +499,7 @@ class HandcraftedReranker:
                                 pass
                     continue
                 for i in idx[ng:]:
-                    r = cfut.pop(i).result()
-                    if use_procs:
-                        s_ = slot_of[i]
-                        r = (a["feat"][s_].copy(), a["inner"][s_].copy()) if r[1] else None
-                    feats[i] = r
+                    feats[i] = cfut.pop(i).result()
                 if self.cancel is not None and self.cancel.is_set():
                     continue
                 cpu = [i for i in idx[ng:] if feats[i] is not None]
@@ -556,30 +529,16 @@ class HandcraftedReranker:
                 for i in idx:
                     tiles[i] = rfut.pop(i).result() if i in rfut else self._tile(cands[i][0], cands[i][1], g)
                 grays, valids = np.stack([tiles[i][0] for i in idx]), np.stack([tiles[i][1] for i in idx])
-                if use_procs:                       # the batch's tiles into their shared-memory slots (b .. b + len)
-                    a["gray"][b:b + len(idx)] = grays
-                    a["valid"][b:b + len(idx)] = valids
                 tm["render"] += time.time() - t
                 if use_cfog and ncc is None:
                     ncc = TorchNCC(Qf, qin, *grays.shape[1:], self.device, P["min_overlap"])
                 ng = int(round(share * len(idx)))
                 if pipe:
-                    if use_procs:
-                        for i in idx[ng:]:
-                            slot_of[i] = len(slot_of)
-                            cfut[i] = pr.pool.submit(_rp_cfog, i, slot_of[i], P["cfog_orients"], P["cfog_sigma"], t_end)
-                    else:
-                        cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
+                    cfut.update((i, self.pool.submit(cfog_work, i)) for i in idx[ng:])
                 t = time.time()
                 pcs = self._pc(grays, valids) if use_rift else [None] * len(idx)
                 tm["pc"] += time.time() - t
-                if use_procs and not cpu_split:
-                    for i, pc in zip(idx, pcs):
-                        a["M"][i], a["m"][i], a["mim"][i] = pc
-                        futs.append(pr.pool.submit(_rp_rift, i, nq, P["rift_tol"], P["rift_orients"], P["rift_patch"],
-                                                   t_end))
-                else:
-                    futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
+                futs += [self.pool.submit(work, i, pc) for i, pc in zip(idx, pcs)]
                 Tf = tin = None
                 if ng:                 # CFOG features (+ NCC if all on the GPU) while the threads do the batch's RIFT
                     t = time.time()
@@ -604,14 +563,10 @@ class HandcraftedReranker:
                 if not f.cancel():
                     f.result()
             t = time.time()
-            if use_procs and self.cancel is not None and self.cancel.is_set():
-                for f in futs:
-                    f.cancel()
             for f in futs:
                 if f.cancelled():
                     continue
-                r = f.result()
-                i, feat, inl = r if len(r) == 3 else (r[0], None, r[1])
+                i, feat, inl = f.result()
                 rift[i] = inl
                 if cpu_split:
                     feats[i] = feat

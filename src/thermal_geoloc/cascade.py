@@ -9,7 +9,6 @@ Executes a progressive fine-matching schedule on coarse candidate tiles:
     using single-pass Big-Patch DISK extraction and batched LightGlue, gated by ground
     footprint width.
   - Stage 2e: gradient-orientation alignment rescue into 3D double-lock verification.
-  - Optional rollback-guarded 3D-DEM dense sub-patch pose polish.
 
 Every accepted candidate is verified and refined via satellite-on-DEM perspective
 projection and two-step spatially stratified Huber MAP-PnP.
@@ -650,19 +649,15 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
         T.append(("match", crop_tag, mode_k, up, round(la, 7), round(lo, 7), int(res["fail"]), int(res["inliers"])))
         return res, detail, geo_d
 
-    def _pass2(kind, *a, view_keys=None, want_bundle=False, **kw):
+    def _pass2(kind, *a, view_keys=None, **kw):
         if getattr(cfg, "opt_rc_qfeat_cache", False) and view_keys is not None:
             kw["view_keys"] = view_keys
             kw["qfeat_cache"] = fcache.setdefault("rc_qfeat", {})
             kw["qmask_cache"] = fcache.setdefault("rc_qmask", {})
-        if want_bundle:
-            kw["return_render_bundle"] = True
         t = time.time()
         out = run_pass2_dual_render_compare(*a, **kw)
         budget.took(kind, time.time() - t)
-        if want_bundle:
-            return out
-        return (*out, None)
+        return out
 
     def _pass1(*a):
         t = time.time()
@@ -697,7 +692,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 ) @ R_BODY_FROM_CAM
             return R_fallback
 
-        want_bnd = bool(getattr(cfg, "dem_patch_polish", False) and getattr(cfg, "opt_share_dem_patch_render", False))
         if require_double_lock:
             alt_tol_m = cfg.verify_alt_abs_tol_m + cfg.verify_alt_rel_tol * float(alt_i)
             if _ops_over(ops, 23.1, cfg):
@@ -706,7 +700,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             vkeys_10 = ("raw", "ff_dde")
             q_views_15 = [modes[vkeys_15[0]], modes[vkeys_15[1]]]
             q_views_10 = [modes["raw"], modes["ff_dde"]]
-            p_ver, p_pol, ok_dl, bundle_last = None, None, False, None
+            p_ver, p_pol, ok_dl = None, None, False
             up_used, views_used, vkeys_used = cfg.rc_up, q_views_15, vkeys_15
             allow_up10 = stage_name in ("stage2a_ff065", "stage2a_raw065", "stage2c_quad_ff065")
             is_quad = stage_name in ("stage2c_quad_ff065", "stage2d_quad_raw15")
@@ -725,12 +719,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                     break
                 ops["rc_dual"] += 1
                 t = time.time()
-                pv_i, pp_i, occ_i, agl_exp_i, bnd_i = _pass2(
+                pv_i, pp_i, occ_i, agl_exp_i = _pass2(
                     "rc", matcher, maps, dem, try_views, q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
                     p1.est_lat, p1.est_lon, R_init, z_cam_asl, cfg,
                     up_override=try_up, return_both_unstrat_and_strat=True,
-                    filter_threshold=0.05, view_keys=try_vkeys, want_bundle=want_bnd,
+                    filter_threshold=0.05, view_keys=try_vkeys,
                 )
                 mark("rc_verify", t)
                 pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= max_pol_px)
@@ -745,7 +739,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 )
                 T.append(("rc_verify", try_up, ok_i, None if pv_i is None else int(pv_i.n_pnp_inliers)))
                 if ok_i:
-                    p_ver, p_pol, ok_dl, bundle_last = pv_i, pp_i, True, bnd_i
+                    p_ver, p_pol, ok_dl = pv_i, pp_i, True
                     up_used, views_used, vkeys_used = try_up, try_views, try_vkeys
                     break
             if not ok_dl:
@@ -775,12 +769,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 z_clean = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p_use.est_lat, p_use.est_lon))) + float(alt_i)
                 R_pol_init = _yaw_only_rot(p_use, R_clean)
                 t = time.time()
-                _, p_clean, _, agl_exp_b, bnd_b = _pass2(
+                _, p_clean, _, agl_exp_b = _pass2(
                     kind, matcher, maps, dem, p_views, q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
                     p_use.est_lat, p_use.est_lon, R_pol_init, z_clean, cfg,
                     up_override=p_up, return_both_unstrat_and_strat=False,
-                    filter_threshold=0.10, view_keys=p_vkeys, want_bundle=want_bnd,
+                    filter_threshold=0.10, view_keys=p_vkeys,
                 )
                 mark("rc_polish" + ("15" if kind == "rc" else "20"), t)
                 took = False
@@ -797,7 +791,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                         and shift_b_m <= max_shift_b_m
                     ):
                         p_use = p_clean
-                        bundle_last = bnd_b
                         took = True
                 T.append(("polish", p_up, took))
             return {
@@ -805,7 +798,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 "est_lat": p_use.est_lat, "est_lon": p_use.est_lon,
                 "inliers": p_ver.n_pnp_inliers, "reproj_px": p_use.reproj_med_px,
                 "used_rc": True, "ops": ops, "wall_s": time.perf_counter() - t0,
-                "_p_use": p_use, "_bundle": bundle_last,
             }
         else:
             s1_alt_tol_m = cfg.s1_veto_alt_abs_tol_m + cfg.s1_veto_alt_rel_tol * float(alt_i)
@@ -819,12 +811,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             R_veto_init = _yaw_only_rot(p1, R_clean)
             z_clean = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p1.est_lat, p1.est_lon))) + float(alt_i)
             t = time.time()
-            p2_ver, p2, occ2, agl_exp2, bundle_last = _pass2(
+            p2_ver, p2, occ2, agl_exp2 = _pass2(
                 "rc", matcher, maps, dem, [modes["raw"], modes["ff_dde"]], q_val, K,
                 yaw_i, pitch_i, roll_i, alt_i,
                 p1.est_lat, p1.est_lon, R_veto_init, z_clean, cfg,
                 up_override=cfg.rc_up, return_both_unstrat_and_strat=True,
-                filter_threshold=0.10, view_keys=("raw", "ff_dde"), want_bundle=want_bnd,
+                filter_threshold=0.10, view_keys=("raw", "ff_dde"),
             )
             mark("rc_veto", t)
             ok_s1_veto = bool(
@@ -848,12 +840,12 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 z_clean2 = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(p_use.est_lat, p_use.est_lon))) + float(alt_i)
                 R_pol2_init = _yaw_only_rot(p_use, R_clean)
                 t = time.time()
-                _, p_pol2, _, agl_exp_p2, bnd_p2 = _pass2(
+                _, p_pol2, _, agl_exp_p2 = _pass2(
                     "rc20", matcher, maps, dem, [modes["raw"], modes["ff_dde"]], q_val, K,
                     yaw_i, pitch_i, roll_i, alt_i,
                     p_use.est_lat, p_use.est_lon, R_pol2_init, z_clean2, cfg,
                     up_override=cfg.rc_polish_up, return_both_unstrat_and_strat=False,
-                    filter_threshold=0.10, view_keys=("raw", "ff_dde"), want_bundle=want_bnd,
+                    filter_threshold=0.10, view_keys=("raw", "ff_dde"),
                 )
                 mark("rc_polish20", t)
                 took = False
@@ -868,7 +860,6 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                         and shift_p2_m <= max_shift_p2_m
                     ):
                         p_use = p_pol2
-                        bundle_last = bnd_p2
                         took = True
                 T.append(("polish", cfg.rc_polish_up, took))
             return {
@@ -876,36 +867,9 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
                 "est_lat": p_use.est_lat, "est_lon": p_use.est_lon,
                 "inliers": p2_ver.n_pnp_inliers, "reproj_px": p_use.reproj_med_px,
                 "used_rc": True, "ops": ops, "wall_s": time.perf_counter() - t0,
-                "_p_use": p_use, "_bundle": bundle_last,
             }
 
     def _fin(out):
-        p_use = out.pop("_p_use", None)
-        bundle = out.pop("_bundle", None)
-        if out.get("answered") and p_use is not None and getattr(cfg, "dem_patch_polish", False):
-            from . import coarse_ops
-            patch_view = modes.get("ff_clahe", modes["raw"])
-            p_pol, patch_info = coarse_ops.run_dem_patch_polish(
-                maps, dem, patch_view, q_val, K,
-                yaw_i, pitch_i, roll_i, alt_i, lat_sc, lon_sc, p_use, cfg,
-                render_bundle=bundle if getattr(cfg, "opt_share_dem_patch_render", False) else None,
-                budget=budget, mark=mark,
-                up=float(getattr(cfg, "dem_patch_up", 1.5)),
-                grid_n=int(getattr(cfg, "dem_patch_grid_n", 4)),
-                patch_frac=float(getattr(cfg, "dem_patch_frac", 0.22)),
-                search_px_base=float(getattr(cfg, "dem_patch_search_px", 14.0)),
-                min_patch_score=float(getattr(cfg, "dem_patch_min_score", 0.25)),
-                min_valid_patches=int(getattr(cfg, "dem_patch_min_valid", 12)),
-                min_inlier_frac=float(getattr(cfg, "dem_patch_min_inl_frac", 0.50)),
-                max_reproj_base_px=float(getattr(cfg, "dem_patch_max_reproj", 1.8)),
-                min_occ=float(getattr(cfg, "dem_patch_min_occ", 0.50)),
-            )
-            out["dem_patch"] = patch_info
-            if patch_info.get("dem_patch_applied"):
-                out["est_lat"] = float(p_pol.est_lat)
-                out["est_lon"] = float(p_pol.est_lon)
-                out["reproj_px"] = float(p_pol.reproj_med_px)
-            out["wall_s"] = time.perf_counter() - t0
         out["refused"] = list(budget.refused)
         return out
 
@@ -1125,16 +1089,11 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
     # ---- STAGE 2e: gradient-orientation alignment -> hardened 3D Double-Lock ----
     if getattr(cfg, "orient_rescue_enabled", False):
         from . import coarse_ops
-        want_patch_bnd = bool(getattr(cfg, "dem_patch_polish", False) and getattr(cfg, "opt_share_dem_patch_render", False))
-        rescue_ret = coarse_ops.run_orient_rescue(
+        out_rescue = coarse_ops.run_orient_rescue(
             env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, ops,
             global_peaks_uav=global_peaks_uav, budget=budget, mark=mark,
-            return_render_bundle=want_patch_bnd,
         )
-        if rescue_ret is not None:
-            out_rescue, p_rescue, bnd_rescue = rescue_ret
-            out_rescue["_p_use"] = p_rescue
-            out_rescue["_bundle"] = bnd_rescue
+        if out_rescue is not None:
             out_rescue["orient_rescue_s"] = round(float(out_rescue.get("wall_s", 0.0)), 4)
             out_rescue["wall_s"] = time.perf_counter() - t0
             return _fin(out_rescue)

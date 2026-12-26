@@ -26,21 +26,6 @@ def next_fast_len(n):
     return best
 
 
-def load_gray(path, close_px=7, erode_px=3):
-    """Grey float32 image in [0, 1] and validity mask (non-black, small holes closed, border eroded)."""
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise FileNotFoundError(path)
-    scale = 65535.0 if img.dtype == np.uint16 else 255.0
-    if img.ndim == 3:
-        valid = img[..., :3].max(-1) > 0
-        gray = img[..., :3].astype(np.float32).mean(-1) / scale
-    else:
-        valid = img > 0
-        gray = img.astype(np.float32) / scale
-    return gray, clean_mask(valid, close_px, erode_px)
-
-
 def clean_mask(valid, close_px=7, erode_px=3):
     """Fill isolated black pixels inside the footprint (clipped stretch) and drop the border band, whose
     synthetic black/valid edge would otherwise dominate the gradients."""

@@ -1,7 +1,7 @@
 """Parallel multi-level tile rendering, Canny edge extraction, multi-GPU embedding, and streaming pre-centring.
 
-Uses standalone raster_ops.MapSet and pluggable encoders.py (built-in CAEVL / MixVPR /
-CAEVL-DINOv3-LoRA / DINOv3, plus custom encoder plugins).
+Uses standalone raster_ops.MapSet and built-in encoders.py (CAEVL / MixVPR /
+CAEVL-DINOv3-LoRA / DINOv3).
 """
 from __future__ import annotations
 
@@ -120,8 +120,6 @@ def embed_all_levels(
     encoder="auto",
     weights=None,
     dinov3_dir=None,
-    encoder_dir=None,
-    encoder_spec=None,
     devices="auto",
     workers=16,
     batch_size=None,
@@ -139,18 +137,12 @@ def embed_all_levels(
 ):
     """Render tiles + Canny in parallel CPU workers, embed on 1+ GPUs, stream pre-centred tokens to disk."""
     seed_all(0)
-    encoder_dir = encoder_dir or os.environ.get("MAP_ENCODER_DIR")
-    kind = resolve_encoder_kind(encoder, weights, dinov3_dir, encoder_spec=encoder_spec)
+    kind = resolve_encoder_kind(encoder, weights, dinov3_dir)
     devs = resolve_devices(devices)
     if batch_size is None:
         batch_size = 128 if kind in ("dinov3", "dinov3_canny", "caevl_dino") else 256
 
-    replicas = [
-        GPUEncoderReplica(
-            kind, weights, dinov3_dir, d, amp=amp, encoder_dir=encoder_dir, encoder_spec=encoder_spec
-        )
-        for d in devs
-    ]
+    replicas = [GPUEncoderReplica(kind, weights, dinov3_dir, d, amp=amp) for d in devs]
     r0 = replicas[0]
     dim = r0.dim
     log(
@@ -171,8 +163,6 @@ def embed_all_levels(
     run_sig = {
         "kind": kind,
         "arch": r0.arch,
-        "encoder_spec": encoder_spec,
-        "encoder_dir": os.path.abspath(encoder_dir) if encoder_dir else None,
         "weights": os.path.abspath(weights) if weights else None,
         "weights_sha256": weights_sha,
         "pre_centre": bool(pre_centre),

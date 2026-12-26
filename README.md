@@ -40,9 +40,9 @@ Before flight, each target region is converted once on a workstation GPU into a 
 ```text
 thermal-geoloc/
 ├── src/thermal_geoloc/       # Core localization package (rectification, coarse retrieval, cascade, DEM PnP, CUDA kernels, server)
-├── scripts/                  # CLI entrypoints (preprocess.py, infer.py, serve.py, check_gpu.py, download_models.py)
+├── scripts/                  # Model download utility (download_models.py)
 │   └── train/                # Self-supervised & synthetic fine-tuning scripts (CAEVL, DISK, LightGlue, optional Modal runner)
-├── configs/                  # Preset JSON override files (default.json, mixvpr_coarse.json, xoftr_fallback.json)
+├── configs/                  # Preset JSON override files (mixvpr_coarse.json, xoftr_fallback.json)
 ├── models/                   # Weight manifest (manifest.json) and setup instructions (README.md)
 ├── docker/                   # Standalone Dockerfiles for x86_64 GPUs and NVIDIA Jetson (JetPack 6)
 ├── tests/                    # Unit and contract test suite
@@ -60,7 +60,7 @@ pip install -r requirements.txt
 pip install -e .
 
 # Optional: verify GPU visibility and compile custom CUDA kernels for your GPU architecture
-python3 scripts/check_gpu.py
+python3 -c "import torch; print(torch.__version__, 'CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
 python3 -m thermal_geoloc.kernels.build
 ```
 
@@ -85,11 +85,10 @@ Point the runtime to your model directory via `GEOLOC_MODELS=/path/to/models` (d
 Index raw satellite GeoTIFFs and DEM tiles into a memory-mapped reference store:
 
 ```bash
-python3 scripts/preprocess.py \
+thermal-geoloc-preprocess \
   --map-dir /path/to/satellite_geotiffs \
   --dem-dir /path/to/copernicus_dem \
   --out-dir /path/to/ref_store
-# Equivalent console script: thermal-geoloc-preprocess --map-dir ... --dem-dir ... --out-dir ...
 ```
 
 ### 4. Batch Inference
@@ -97,22 +96,20 @@ python3 scripts/preprocess.py \
 Run single-frame geo-localization over a directory of thermal frames and metadata:
 
 ```bash
-python3 scripts/infer.py \
+thermal-geoloc-infer \
   --ref-dir /path/to/ref_store \
   --input-dir /path/to/thermal_frames \
-  --output /path/to/predictions.json
-# Equivalent console script: thermal-geoloc-infer --ref-dir ... --input-dir ... --output ...
+  --output /path/to/predictions.csv
 ```
 
-Pass `--overrides configs/default.json` (or set `GEOLOC_OVERRIDES`) to customize pipeline parameters.
+Pass `--overrides /path/to/overrides.json` (or set `GEOLOC_OVERRIDES`) to customize pipeline parameters.
 
 ### 5. Streaming Server
 
-For flight-computer integration, launch the supervised stdin/stdout JSONL localization server (automatically isolates GPU worker state and enforces per-frame timeouts):
+For flight-computer integration, launch the supervised stdin/stdout localization server (automatically isolates GPU worker state and enforces per-frame timeouts):
 
 ```bash
-GEOLOC_PREPROCESS=/path/to/ref_store GEOLOC_MODELS=/path/to/models python3 scripts/serve.py
-# Equivalent console script: thermal-geoloc-serve
+GEOLOC_PREPROCESS=/path/to/ref_store GEOLOC_MODELS=/path/to/models thermal-geoloc-serve
 ```
 
 ### 6. Optional Fine-Tuning
@@ -139,15 +136,15 @@ pytest
 
 ## Optional Backends & Configuration
 
-Every runtime parameter in `src/thermal_geoloc/settings.py` can be overridden without editing code by setting the `GEOLOC_OVERRIDES` environment variable to a JSON file path (or passing `--overrides` to `scripts/infer.py`). Nested dictionaries support dotted keys (for example, `CASCADE_CONFIG.s1_k` or `KERNELS.render`).
+Every runtime parameter in `src/thermal_geoloc/settings.py` can be overridden without editing code by setting the `GEOLOC_OVERRIDES` environment variable to a JSON file path (or passing `--overrides` to `thermal-geoloc-infer`). Nested dictionaries support dotted keys (for example, `CASCADE_CONFIG.s1_k` or `KERNELS.render`).
 
 - **Coarse retrieval encoders** (`RETRIEVAL_ENCODER`): `caevl` (default, CAEVL-MixVPR on Canny edges), `mixvpr`, `dinov3`, or `dinov3_canny`.
 - **Fine matchers** (`MATCHER` / `MATCHER2` with `FINE_SCHEDULE`: `cascade`, `two_pass`, or `interleave`): `disk_lg` (default epipolar DISK + LightGlue), `xoftr`, `minima_xoftr`, `sp_lg`, `loftr`, or `roma`.
-- Ready-to-use presets live in [configs/](configs/) (`default.json`, `mixvpr_coarse.json`, `xoftr_fallback.json`).
+- Ready-to-use presets live in [configs/](configs/) (`mixvpr_coarse.json`, `xoftr_fallback.json`).
 
 ```bash
-GEOLOC_OVERRIDES=configs/xoftr_fallback.json python3 scripts/infer.py \
-  --ref-dir /path/to/ref_store --input-dir /path/to/thermal_frames --output predictions.json
+GEOLOC_OVERRIDES=configs/xoftr_fallback.json thermal-geoloc-infer \
+  --ref-dir /path/to/ref_store --input-dir /path/to/thermal_frames --output predictions.csv
 ```
 
 ## Benchmarks

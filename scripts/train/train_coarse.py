@@ -34,14 +34,12 @@ for _env_k in (
     os.environ.setdefault(_env_k, "1")
 
 import argparse
-import contextlib
 import copy
 import dataclasses
 import datetime as _dt
 import json
 import math
 import multiprocessing as mp
-import random
 import sys
 import time
 from pathlib import Path
@@ -78,6 +76,19 @@ from scripts.train.settings import (  # noqa: E402
     PhysicsConfig,
     RunConfig,
     StopSignal,
+    _all_reduce_sum,
+    _amp_context,
+    _append_jsonl,
+    _broadcast_flag,
+    _broadcast_object,
+    _capture_rng_state,
+    _cleanup_distributed,
+    _cosine_warmup_lr,
+    _init_distributed,
+    _resolve_amp,
+    _restore_rng_state,
+    _seed_everything,
+    _worker_init_fn,
     atomic_torch_save,
     atomic_write_json,
     config_sha256,
@@ -86,133 +97,7 @@ from scripts.train.settings import (  # noqa: E402
 from scripts.train.sim_physics import generate_coarse_ae_sample, generate_coarse_pair  # noqa: E402
 
 
-# ---- Distributed & runtime helpers ---------------------------------------------------------------
-
-def _init_distributed() -> Tuple[int, int, int, torch.device]:
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    rank = int(os.environ.get("RANK", "0"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if world_size > 1:
-        use_cuda = torch.cuda.is_available()
-        backend = "nccl" if use_cuda else "gloo"
-        if use_cuda:
-            torch.cuda.set_device(local_rank)
-            device = torch.device("cuda", local_rank)
-        else:
-            device = torch.device("cpu")
-        if not dist.is_initialized():
-            dist.init_process_group(backend=backend)
-        return rank, local_rank, world_size, device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return 0, 0, 1, device
-
-
-def _cleanup_distributed() -> None:
-    if dist.is_available() and dist.is_initialized():
-        try:
-            dist.barrier()
-        except Exception:
-            pass
-        try:
-            dist.destroy_process_group()
-        except Exception:
-            pass
-
-
-def _broadcast_flag(flag: bool, device: torch.device) -> bool:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return bool(flag)
-    t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
-    dist.broadcast(t, src=0)
-    return bool(t.item())
-
-
-def _broadcast_object(obj: Any) -> Any:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return obj
-    box = [obj]
-    dist.broadcast_object_list(box, src=0)
-    return box[0]
-
-
-def _all_reduce_sum(vals: Sequence[float], device: torch.device) -> List[float]:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return [float(v) for v in vals]
-    t = torch.tensor([float(v) for v in vals], dtype=torch.float64, device=device)
-    dist.all_reduce(t, op=dist.ReduceOp.SUM)
-    return [float(x) for x in t.cpu().tolist()]
-
-
-def _resolve_amp(amp_dtype_str: str, device: torch.device) -> Tuple[bool, torch.dtype, bool]:
-    """Return (amp_enabled, autocast_dtype, use_grad_scaler)."""
-    if device.type != "cuda":
-        return False, torch.float32, False
-    mode = str(amp_dtype_str).strip().lower()
-    if mode in ("fp32", "float32", "off", "none"):
-        return False, torch.float32, False
-    if mode in ("bf16", "bfloat16"):
-        if torch.cuda.is_bf16_supported():
-            return True, torch.bfloat16, False
-        return True, torch.float16, True
-    if mode in ("fp16", "float16"):
-        return True, torch.float16, True
-    return False, torch.float32, False
-
-
-def _amp_context(enabled: bool, dtype: torch.dtype, device: torch.device):
-    if enabled and device.type == "cuda":
-        return torch.amp.autocast(device_type="cuda", dtype=dtype)
-    return contextlib.nullcontext()
-
-
-def _capture_rng_state() -> Dict[str, Any]:
-    state: Dict[str, Any] = {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch_cpu": torch.get_rng_state(),
-    }
-    if torch.cuda.is_available():
-        try:
-            state["torch_cuda"] = torch.cuda.get_rng_state()
-        except Exception:
-            pass
-    return state
-
-
-def _restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
-    if not state:
-        return
-    try:
-        if "python" in state:
-            random.setstate(state["python"])
-        if "numpy" in state:
-            np.random.set_state(state["numpy"])
-        if "torch_cpu" in state:
-            torch.set_rng_state(state["torch_cpu"])
-        if "torch_cuda" in state and torch.cuda.is_available():
-            torch.cuda.set_rng_state(state["torch_cuda"])
-    except Exception:
-        pass
-
-
-def _seed_everything(seed: int) -> None:
-    random.seed(int(seed))
-    np.random.seed(int(seed) % (2**32 - 1))
-    torch.manual_seed(int(seed))
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(int(seed))
-
-
-def _cosine_warmup_lr(step: int, total_steps: int, base_lr: float, warmup_steps: int) -> float:
-    total = max(1, int(total_steps))
-    wu = max(0, min(int(warmup_steps), total // 2))
-    if wu > 0 and step < wu:
-        return float(base_lr) * float(step + 1) / float(wu)
-    denom = max(1, total - wu)
-    prog = min(1.0, max(0.0, float(step - wu) / float(denom)))
-    min_lr = float(base_lr) * 0.01
-    return min_lr + 0.5 * (float(base_lr) - min_lr) * (1.0 + math.cos(math.pi * prog))
-
+# ---- Optimizer & backbone helpers ----------------------------------------------------------------
 
 def _build_adamw_param_groups(
     modules: Sequence[nn.Module],
@@ -268,13 +153,6 @@ def _enforce_frozen_eval(enc: nn.Module) -> None:
             for m in (raw.stem, raw.layer1, raw.layer2)[: frozen_n + 1]:
                 m.requires_grad_(False)
                 m.eval()
-
-
-def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
-    rec = {"utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), **record}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, default=str) + "\n")
 
 
 # ---- Models: Encoders, Decoders, Perceptual Loss, Fixed VICRegL ----------------------------------
@@ -836,10 +714,6 @@ def _corrupt_edge_for_ae(
 
 
 # ---- Deterministic multi-rank Dataset ------------------------------------------------------------
-
-def _worker_init_fn(worker_id: int) -> None:
-    set_single_thread_env(128)
-
 
 class CoarsePairDataset(Dataset):
     """Deterministic coarse pair stream over ShardPatchStore or StreamingMapStore.

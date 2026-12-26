@@ -543,8 +543,6 @@ class Localiser:
                   "refused": out.get("refused"), "s1": out.get("s1"), "cost": budget.cost}
         if "orient_rescue_s" in out:
             c_info["orient_rescue_s"] = out["orient_rescue_s"]
-        if "dem_patch" in out:
-            c_info["dem_patch"] = out["dem_patch"]
         info["cascade"] = c_info
         info["schedule"] = settings.FINE_SCHEDULE
         if out["answered"]:

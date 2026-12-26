@@ -26,7 +26,6 @@ RUNTIME_SETTINGS_OFF = {
     "CUDA_EMPTY_CACHE_MB": None,
     "PYRAMID_IN_RAM": False,
     "DIAG": False,
-    "DIAG_STDERR_TEE": False,
 }
 
 
@@ -69,7 +68,7 @@ def test_diag_frame_record_without_cuda():
     diag.frame_end(info)
     diag.frame_idle()
     d = info["diag"]
-    assert d["reads"] >= 1 and "vm" in d and "host_mb" in d
+    assert d["reads"] >= 1 and "read_s" in d and "slow_reads" in d and "frame_s" in d
 
 
 def test_pyramid_in_ram_renders_identically(tmp_path):
