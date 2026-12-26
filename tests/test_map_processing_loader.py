@@ -17,7 +17,7 @@ import pytest
 pytest.importorskip("cv2")
 pytest.importorskip("rasterio")
 
-from thermal_geoloc import centring, dem as D, localise as L, mapsrc, pnp, settings  # noqa: E402
+from thermal_geoloc import centring, dem as D, localise as L, mapsrc, settings  # noqa: E402
 
 
 def _write_query_mean(path, dim, encoder="caevl"):
@@ -200,8 +200,8 @@ def _write_dem_tif(path, lon_min, lat_max, elev_m, w=20, h=20, deg=0.05):
         ds.write(np.full((1, h, w), elev_m, dtype=np.float32))
 
 
-def test_multitile_dem_from_index_for_cascade_and_pnp(monkeypatch, tmp_path):
-    """Both Localiser._load_dem() and PnPRefiner load multi-tile DEMs from index['dem'] with exact tile routing."""
+def test_multitile_dem_from_index(monkeypatch, tmp_path):
+    """Localiser._load_dem() loads multi-tile DEMs from index['dem'] with exact tile routing."""
     dem_dir = tmp_path / "dem"
     dem_dir.mkdir()
     # Two adjacent 1x1 deg tiles: tile A lon=[75,76], lat=[33,34] (elev 200 m); tile B lon=[76,77], lat=[33,34] (350 m)
@@ -231,22 +231,15 @@ def test_multitile_dem_from_index_for_cascade_and_pnp(monkeypatch, tmp_path):
     assert loc._dem_for(33.5, 76.5)[1:] == (True, "ok")
     assert loc._dem_for(27.1, 71.45)[1:] == (False, "out_of_bounds")
 
-    # 2. PnPRefiner multi-tile DEM (ignores static PNP_DEM_BBOX when loaded from index['dem'])
-    refiner = pnp.PnPRefiner(log=lambda *a: None, index=index, preprocess_dir=str(tmp_path))
-    assert isinstance(refiner.dem, D.MultiDemSampler)
-    assert refiner.dem_for(33.5, 75.5) is refiner.dem
-    assert refiner.dem_for(33.5, 76.5) is refiner.dem
-    assert refiner.dem_for(27.1, 71.45) is None
-
 
 def test_build_run_end_to_end_feeds_localiser_mmap_and_dem(monkeypatch, tmp_path):
     """thermal_geoloc.build.run builds newest-first maps, dem/, pre-centred mmap tokens, and passes
-    verification, then loads cleanly into Localiser & PnPRefiner with pure mmap views and auto DEM."""
+    verification, then loads cleanly into Localiser with pure mmap views and auto DEM."""
     import rasterio
     from rasterio.transform import from_origin
     torch = pytest.importorskip("torch")
     from thermal_geoloc import build
-    from thermal_geoloc.map_proc.encoders import CaevlCNN
+    from thermal_geoloc.caevl import CAEVLEncoder
 
     raw_dir = tmp_path / "raw"
     raw_dir.mkdir()
@@ -266,9 +259,9 @@ def test_build_run_end_to_end_feeds_localiser_mmap_and_dem(monkeypatch, tmp_path
     # One DEM tile covering the UTM 43N scene (~lat 33.43, lon 75.0)
     _write_dem_tif(raw_dir / "Copernicus_DSM_N33_E075_DEM.tif", 74.5, 34.0, 425.0, w=20, h=20, deg=0.05)
 
-    # Tiny valid CaevlCNN checkpoint
+    # Tiny valid CAEVLEncoder checkpoint
     ckpt_path = tmp_path / "caevl.pt"
-    net = CaevlCNN(size=256, width=8, latent=32)
+    net = CAEVLEncoder(size=256, width=8, latent=32)
     torch.save({"config": net.config(), "encoder": net.state_dict()}, ckpt_path)
     qm_path = tmp_path / "caevl_qmean.json"
     _write_query_mean(qm_path, 32, "caevl")
@@ -308,9 +301,6 @@ def test_build_run_end_to_end_feeds_localiser_mmap_and_dem(monkeypatch, tmp_path
     loc._dem_oob_warned = False
     assert loc._dem_for(33.43, 75.0)[1:] == (True, "ok")
     assert loc.dem.sample(33.43, 75.0) == pytest.approx(425.0)
-
-    refiner = pnp.PnPRefiner(log=lambda *a: None, index=idx, preprocess_dir=str(out_dir))
-    assert refiner.dem_for(33.43, 75.0) is not None
 
 
 def test_large_region_safe_defaults_and_scenes_index_date_sort(tmp_path):

@@ -22,7 +22,6 @@ Satellite GeoTIFFs + Copernicus DEM
 | `prepare_data.py` | Parallel raster pyramids, shared memory-mapped DEM mosaics, spatial anchor filtering, and zero-GeoTIFF patch shards |
 | `sim_physics.py` | Vectorized 3D DEM perspective raymarching and procedural LWIR thermal, cloud, and sensor synthesis |
 | `train_coarse.py` | Unified Stage-1 denoising edge autoencoder + Stage-2 spatially equivariant VICRegL trainer for CAEVL and MixVPR |
-| `train_caevl.py` | Standalone tile-based CAEVL / MixVPR / DINOv3-LoRA coarse encoder trainer |
 | `train_disk.py` | Stage-1 fine local descriptor adaptation for DISK (`path_up` decoder-only default or `full` U-Net) |
 | `train_lightglue.py` | Stage-2 9-layer cross-modal LightGlue fine-tuning on frozen DISK with hard-distractor & cloud-negative suppression |
 | `run_finetune.py` | End-to-end orchestrator enforcing the `DISK -> LightGlue` DAG, multi-GPU `torchrun` launch, and SHA-256 export manifests |
@@ -87,14 +86,6 @@ python3 scripts/train/train_disk.py \
 python3 scripts/train/train_lightglue.py \
   --work-dir /path/to/work_dir --run-dir /path/to/runs/lightglue \
   --disk-weights /path/to/runs/disk/exports/disk.pt --config config.toml
-```
-
-For standalone tile-based CAEVL training (pre-rendered `tiles.npy` + `meta.npz`), use `scripts/train/train_caevl.py`:
-
-```bash
-python3 scripts/train/train_caevl.py selftest
-python3 scripts/train/train_caevl.py ae      /path/to/tiles /path/to/out
-python3 scripts/train/train_caevl.py vicregl /path/to/tiles /path/to/out --init /path/to/out/ae.pt
 ```
 
 All unified trainers support `--resume` from rolling checkpoints saved in `<run-dir>/checkpoints/` and handle `SIGTERM`/`SIGINT` by saving an emergency checkpoint before exiting.

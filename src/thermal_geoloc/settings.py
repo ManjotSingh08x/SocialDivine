@@ -250,9 +250,9 @@ SEARCH_RADIUS_M = 5000.0             # search disc radius around prior (lat_sc, 
 SEARCH_MARGIN_M = 500.0
 TOP_K = 24                           # coarse candidates passed to fine matching
 CENTRE_DESCRIPTORS = True
-THERMAL_MEAN = os.path.join(PACKAGE_DIR, "thermal_mean.json")
-CAEVL_QUERY_MEAN = os.path.join(PACKAGE_DIR, "caevl_query_mean.json")
-MIXVPR_QUERY_MEAN = os.path.join(PACKAGE_DIR, "mixvpr_query_mean.json")
+THERMAL_MEAN = os.path.join(PACKAGE_DIR, "data", "thermal_mean.json")
+CAEVL_QUERY_MEAN = os.path.join(PACKAGE_DIR, "data", "caevl_query_mean.json")
+MIXVPR_QUERY_MEAN = os.path.join(PACKAGE_DIR, "data", "mixvpr_query_mean.json")
 NMS_RADIUS_TILES = 0.5               # suppress candidates closer than this many tile widths
 TOKENS_DTYPE = "float16"             # in-memory tile descriptor dtype
 

@@ -42,7 +42,7 @@ include = ["thermal_geoloc*"]
 
 [tool.setuptools.package-data]
 thermal_geoloc = [
-    "*.json",
+    "data/*.json",
     "disklg/LICENSE.*",
     "minima/LICENSE",
     "minima/third_party/*/LICENSE",
