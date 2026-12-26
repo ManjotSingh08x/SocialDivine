@@ -544,7 +544,7 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
 
     def _match_quad_bigpatch_batch(crop_tag, mode_k, up, la, lo, sh_frac, ft):
         """Single-pass Big-Patch 1x DISK extraction + batched B=4 standard LightGlue."""
-        from . import settings as _sd_settings
+        from . import settings as _settings
         bimg, bmask, sh_px, wc_hi, hc_hi, g_hi, _ = _ensure_quad_patch(la, lo, up, sh_frac)
         qp, q_feat = _ensure_qprep(mode_k, up)
         qmask, gd_t = qp["qmask"], qp["geo_d"]
@@ -575,14 +575,14 @@ def run_on_list(env, q, meta, g, lat_sc, lon_sc, cands_latlon, cfg, fcache, budg
             corner_masks.append(bmask_s[y0: y0 + hc_t, x0: x0 + wc_t])
 
         t = time.time()
-        s_feats = matcher.extract_bigpatch_corners(bimg_s, bmask_s, corners, amp=_sd_settings.CASCADE_DISK_AMP)
+        s_feats = matcher.extract_bigpatch_corners(bimg_s, bmask_s, corners, amp=_settings.CASCADE_DISK_AMP)
         if s_feats is None:
             return None  # signal caller to fall back to per-corner loop
         for ci, cm in enumerate(corner_masks):
             if cm.mean() < MIN_CROP_VALID:
                 s_feats[ci] = None
         try:
-            m_outs = matcher.match_feats_batch(q_feat, s_feats, filter_threshold=ft, amp=_sd_settings.CASCADE_DISK_AMP)
+            m_outs = matcher.match_feats_batch(q_feat, s_feats, filter_threshold=ft, amp=_settings.CASCADE_DISK_AMP)
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
                 import torch

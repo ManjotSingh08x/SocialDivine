@@ -1,9 +1,0 @@
-{"name": "mnn_squash",
- "base": {"aspect": "squash", "scorer": {"type": "cls", "layer": 24, "centre": true},
-          "reranker": {"type": "mnn", "store": "patch_L24_pca64_g16", "params": {}}},
- "grid": {
-  "fuse_alpha": [0.25, 0.5, 0.75],
-  "shortlist_n": [50, 100, 200],
-  "reranker.params.tau": [0.0, 0.3],
-  "reranker.params.weighted": [false, true],
-  "reranker.store": ["patch_L24_pca64_g16", "patch_L24_pca128_g8"]}}

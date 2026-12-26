@@ -232,9 +232,9 @@ def run(map_dir=None, out_dir=None, device="auto", copy_map=False, dem_dir=None)
         log(f"preprocess (thermal_geoloc/map_proc): raw={raw_dir} -> artefacts={out_dir} (copy_map={copy_map})")
         seed_all(settings.SEED)
 
-        t12 = time.time()
+        t_maps = time.time()
         index, raw_index = build_maps(raw_dir, out_dir, log=log, copy_map=copy_map, dem_dir=dem_dir)
-        dt_maps = time.time() - t12
+        dt_maps = time.time() - t_maps
 
         enc_kind, weights_path, dinov3_dir = _encoder_args_from_settings(out_dir=out_dir, log=log)
         weights_sha256 = file_sha256(weights_path) if (weights_path and os.path.isfile(weights_path)) else None

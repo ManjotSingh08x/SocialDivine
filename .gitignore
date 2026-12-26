@@ -93,7 +93,6 @@ dist/
 htmlcov/
 
 # Local tooling, IDE & OS files
-.claude/
 .cursor/
 .vscode/
 .idea/

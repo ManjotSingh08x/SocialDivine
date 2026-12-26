@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 import torch
 
-from . import dsmac as sd_dsmac
+from . import dsmac as dsmac_mod
 from . import geo, kernels, settings
 from .dem import dem_contains
 from .pnp_pose import R_BODY_FROM_CAM, body_to_ned
@@ -116,16 +116,16 @@ def orient_scores_sweep_opt(
     n_m = M.sum().clamp_min(1.0)
     Mf = torch.conj(torch.fft.rfft2(M, s=shape))
     Vi_c = Vi.float().contiguous()
-    valid_frac = (sd_dsmac._rcorr(Vi_c, Mf, shape)[:oh, :ow] / n_m).contiguous()
+    valid_frac = (dsmac_mod._rcorr(Vi_c, Mf, shape)[:oh, :ow] / n_m).contiguous()
 
     use_grad_kernel = bool(I.is_cuda and kernels.enabled("dsmac_grad"))
     if use_grad_kernel:
         ops = kernels.load()
-        g_k = torch.from_numpy(sd_dsmac._GAUSS).to(I)
+        g_k = torch.from_numpy(dsmac_mod._GAUSS).to(I)
         g_mode = int(getattr(sd_dsmac, "GRAD_MODE", 0))
         xb = ops.gauss7(I.contiguous(), g_k, g_mode)
         mag2 = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 2)[1]
-        e_i = sd_dsmac._rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+        e_i = dsmac_mod._rcorr(mag2, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
         del mag2, Mf
         Gi = ops.sobel_orient(xb, Vi_c, shape[0], shape[1], g_mode, False, 1)[0]
         del xb, Vi_c
@@ -135,12 +135,12 @@ def orient_scores_sweep_opt(
         ops = None
         g_k = None
         g_mode = 0
-        gx, gy = sd_dsmac._grad(I)
+        gx, gy = dsmac_mod._grad(I)
         mag = torch.sqrt(gx * gx + gy * gy) * Vi_c
         del Vi_c
         ang2 = 2.0 * torch.atan2(gy, gx)
         del gx, gy
-        e_i = sd_dsmac._rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
+        e_i = dsmac_mod._rcorr(mag * mag, Mf, shape)[:oh, :ow].clamp_min(1e-8).contiguous()
         del Mf
         Gi = torch.zeros(shape, dtype=torch.complex64, device=I.device)
         Gi[:H, :W] = torch.polar(mag, ang2)
@@ -168,7 +168,7 @@ def orient_scores_sweep_opt(
             num = torch.fft.ifft2(Gt_k).real[:oh, :ow]
             del Gt_k
         else:
-            tx, ty = sd_dsmac._grad(T)
+            tx, ty = dsmac_mod._grad(T)
             tmag = torch.sqrt(tx * tx + ty * ty) * M
             e_t = (tmag * tmag).sum().clamp_min(1e-8)
             Gt.zero_()
@@ -690,7 +690,7 @@ def run_orient_rescue(
     q_ff = ensure_shared_flatfield(q, meta)
     ce, cn = q_ff["centre_offset_m"]
     gsd_c = max(float(g), float(settings.DSMAC_MIN_GSD))
-    T_img, Vt = sd_dsmac.template(q_ff, gsd_c)
+    T_img, Vt = dsmac_mod.template(q_ff, gsd_c)
     th, tw = T_img.shape
     if not Vt.any() or th < 8 or tw < 8:
         return None
@@ -740,7 +740,7 @@ def run_orient_rescue(
             continue
         if S_map is None or vf is None:
             break
-        ok_m = vf >= sd_dsmac.MIN_VALID
+        ok_m = vf >= dsmac_mod.MIN_VALID
         if not ok_m.any():
             continue
         S_valid = torch.where(ok_m, S_map, torch.full_like(S_map, -1e9))

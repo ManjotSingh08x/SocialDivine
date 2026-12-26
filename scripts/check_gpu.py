@@ -14,8 +14,6 @@ import site
 import subprocess
 import sys
 
-import torch
-
 SKIP_SCAN = ("torch", "nvidia", "triton")
 
 
@@ -40,6 +38,8 @@ def covers(arches, cap):
 
 def check_torch_arch(target=None):
     """Check PyTorch CUDA architecture support for the active (and optional target) GPU."""
+    import torch
+
     arches = torch.cuda.get_arch_list()
     print("torch GPU code:", " ".join(arches))
     problems = []
@@ -95,6 +95,8 @@ def main():
     ap.add_argument("--scan", action="store_true", help="Also scan installed .so packages with cuobjdump.")
     ap.add_argument("--target-arch", default=None, help="Optional target compute capability (e.g. 8.7 or sm_87).")
     args = ap.parse_args()
+
+    import torch
 
     print("torch", torch.__version__, "| cuda", torch.version.cuda, "| cudnn", torch.backends.cudnn.version())
     if not torch.cuda.is_available():

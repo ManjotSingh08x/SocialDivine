@@ -1,6 +1,0 @@
-results/
-.cache/
-bench/weights.env
-analysis/data/
-analysis/out/
-__pycache__/
