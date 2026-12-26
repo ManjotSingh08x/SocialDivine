@@ -43,7 +43,6 @@ def test_cascade_settings_and_dotted_override(tmp_path, monkeypatch):
         "dsmac_border_erode",
         "dsmac_sweep_k",
         "orient_rescue_enabled",
-        "dem_patch_polish",
         "low_alt_max_agl_m",
     ):
         assert key in settings.CASCADE_CONFIG
@@ -462,7 +461,6 @@ def _random_cfg(rng, base):
     d = copy.deepcopy(base)
     d["opt_shared_flatfield_cache"] = False
     d["orient_rescue_enabled"] = False
-    d["dem_patch_polish"] = False
     for k in (
         "s1_thr",
         "s2_up15_thr",

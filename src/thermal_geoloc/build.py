@@ -23,14 +23,12 @@ import os
 import time
 
 import numpy as np
-import rasterio
 
 from . import geo, settings
-from .centring import SAT_MEANS_FILE, file_sha256, write_sat_means
+from .centring import file_sha256
 from .map_proc import embed as mp_embed
 from .map_proc import raster_ops as mp_raster
 from .map_proc import verify as mp_verify
-from .mapsrc import MapSet, grey_bands
 
 MAP_EXTS = mp_raster.MAP_EXTS
 
@@ -168,49 +166,6 @@ def build_maps(map_dir, out_dir, log=print, copy_map=False, dem_dir=None):
         json.dump(index, f, indent=1)
     os.replace(os.path.join(out_dir, "index.json") + ".part", os.path.join(out_dir, "index.json"))
     return index, raw_index
-
-
-def embed_tiles(index, maps, enc, out_dir, log=print):
-    """Serial tile embedder for direct callers with a preloaded encoder."""
-    rows, toks = [], []
-    T = settings.TILE_PX
-    for g in settings.TILE_GSD_LEVELS:
-        t = time.time()
-        centres = tile_centres(maps.sources, g)
-        kept, t_render, t_embed = 0, 0.0, 0.0
-        log(f"level {g} m/px: {len(centres)} candidate centres")
-        for b in range(0, len(centres), settings.EMBED_BATCH):
-            if b and b % (settings.EMBED_BATCH * 64) == 0:
-                log(f"  {b}/{len(centres)} ({kept} kept; render {t_render:.0f} s, embed {t_embed:.0f} s)")
-            t1 = time.time()
-            sel = []
-            for la, lo in centres[b:b + settings.EMBED_BATCH]:
-                im, m = maps.render(la, lo, g, T, T)
-                if m.mean() >= settings.TILE_MIN_VALID:
-                    sel.append((la, lo, float(m.mean()), np.rint(im * 255).astype(np.uint8), m))
-            t_render += time.time() - t1
-            if not sel:
-                continue
-            t1 = time.time()
-            if enc is not None:
-                toks.append(enc(np.stack([s[3] for s in sel]), np.stack([s[4] for s in sel])).astype(np.float16))
-            t_embed += time.time() - t1
-            rows += [(g, la, lo, fr) for la, lo, fr, _, _ in sel]
-            kept += len(sel)
-        log(f"level {g} m/px: {kept}/{len(centres)} tiles ({time.time() - t:.0f} s)")
-    if not rows:
-        raise SystemExit("no tiles with enough valid map")
-    tiles = np.array(rows, np.float64)
-    np.save(os.path.join(out_dir, "tiles.npy"), tiles)
-    if enc is not None:
-        tokens = np.concatenate(toks)
-        np.save(os.path.join(out_dir, "tokens.npy"), tokens)
-        levels, _ = write_sat_means(out_dir, tiles, tokens)
-        log(f"satellite means for {len(levels)} levels -> {SAT_MEANS_FILE}")
-    with open(os.path.join(out_dir, "index.json") + ".part", "w") as f:
-        json.dump(index, f, indent=1)
-    os.replace(os.path.join(out_dir, "index.json") + ".part", os.path.join(out_dir, "index.json"))
-    log(f"{len(rows)} tiles")
 
 
 def run(map_dir=None, out_dir=None, device="auto", copy_map=False, dem_dir=None):

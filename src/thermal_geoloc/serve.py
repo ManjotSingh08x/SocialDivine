@@ -140,10 +140,7 @@ def serve(loc, stdin, stdout, log, exit_fn=None):
 
 def worker_main():
     """Load index/models, print READY, and serve CSV metadata rows from stdin."""
-    from . import diag, settings
     from .localise import Localiser, log
-    if settings.DIAG and settings.DIAG_STDERR_TEE:
-        diag.tee_stderr()
     loc = Localiser()
     print("READY", flush=True)
     serve(loc, sys.stdin, sys.stdout, log)

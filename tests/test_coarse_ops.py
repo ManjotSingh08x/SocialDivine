@@ -39,7 +39,6 @@ def test_default_cascade_config_and_kernels():
     assert cfg["orient_rescue_global_min_inl"] == 200
     assert cfg["orient_rescue_global_min_occ"] == pytest.approx(0.4375)
     assert cfg["orient_rescue_max_global_peaks"] == 2
-    assert cfg["dem_patch_polish"] is False
     assert cfg["polish_view_carryover"] is True
     assert cfg["opt_shared_flatfield_cache"] is True
     assert cfg["opt_rc_qfeat_cache"] is True
@@ -49,13 +48,13 @@ def test_default_cascade_config_and_kernels():
 
     # Per-call overrides return a fresh dict without mutating CASCADE_CONFIG
     custom = settings.resolve_cascade_config(
-        {"s1_k": 16, "dem_patch_polish": True, "verify_max_yaw_deg": -1.0}
+        {"s1_k": 16, "dsmac_border_erode": False, "verify_max_yaw_deg": -1.0}
     )
     assert custom["s1_k"] == 16
-    assert custom["dem_patch_polish"] is True
+    assert custom["dsmac_border_erode"] is False
     assert custom["verify_max_yaw_deg"] is None
     assert settings.CASCADE_CONFIG["s1_k"] == 24
-    assert settings.CASCADE_CONFIG["dem_patch_polish"] is False
+    assert settings.CASCADE_CONFIG["dsmac_border_erode"] is True
 
 
 def test_geoloc_overrides_composes_cascade_and_kernel_toggles(tmp_path, monkeypatch):
@@ -66,7 +65,6 @@ def test_geoloc_overrides_composes_cascade_and_kernel_toggles(tmp_path, monkeypa
                 "CASCADE_CONFIG.dsmac_border_erode": False,
                 "CASCADE_CONFIG.dsmac_sweep_k": 5,
                 "CASCADE_CONFIG.orient_rescue_enabled": False,
-                "CASCADE_CONFIG.dem_patch_polish": True,
                 "CASCADE_CONFIG.s1_k": 20,
             }
         )
@@ -79,7 +77,6 @@ def test_geoloc_overrides_composes_cascade_and_kernel_toggles(tmp_path, monkeypa
         assert cfg["dsmac_border_erode"] is False
         assert cfg["dsmac_sweep_k"] == 5
         assert cfg["orient_rescue_enabled"] is False
-        assert cfg["dem_patch_polish"] is True
 
         # Unknown nested key fails loudly
         ov.write_text(json.dumps({"CASCADE_CONFIG.no_such_option": True}))
@@ -290,11 +287,11 @@ def test_qfeat_cache_avoids_duplicate_disk_extracts(monkeypatch):
     assert len(extract_calls) == 4
 
 
-# ---- 3. Budget & Hard-Deadline Cancellation Guards in Orient Rescue & DEM Patch Polish -------------
+# ---- 3. Budget & Hard-Deadline Cancellation Guards in Orient Rescue --------------------------------
 
-def test_orient_rescue_and_dem_patch_respect_budget_and_cancel():
+def test_orient_rescue_respects_budget_and_cancel():
     cfg = cascade.cascade_cfg(settings.resolve_cascade_config())
-    # Expired budget (t0=0.0): both ops must abort immediately without touching maps/matcher
+    # Expired budget (t0=0.0): must abort immediately without touching maps/matcher
     expired = cascade.Budget(0.0, 29.0, settings.CASCADE_COST_PRIOR_S)
     res_rescue = coarse_ops.run_orient_rescue(
         {"matcher": None, "maps": None, "dem": None},
@@ -312,27 +309,7 @@ def test_orient_rescue_and_dem_patch_respect_budget_and_cancel():
     assert res_rescue is None
     assert any(r[0] == "stage2e_orient_rc" for r in expired.refused)
 
-    pose = types.SimpleNamespace(est_lat=45.1, est_lon=10.45, used_pnp=False)
-    p_out, patch_info = coarse_ops.run_dem_patch_polish(
-        None,
-        None,
-        np.zeros((64, 80), np.float32),
-        np.ones((64, 80), bool),
-        np.eye(3),
-        0.0,
-        0.0,
-        0.0,
-        500.0,
-        45.1,
-        10.45,
-        pose,
-        cfg,
-        budget=expired,
-    )
-    assert p_out is pose
-    assert patch_info["dem_patch_applied"] is False and patch_info["reason"] == "budget_refused"
-
-    # Cancelled event: both ops must abort immediately
+    # Cancelled event: must abort immediately
     ev = threading.Event()
     ev.set()
     b_cancel = cascade.Budget(1e18, 29.0, settings.CASCADE_COST_PRIOR_S, cancel=ev)
@@ -350,23 +327,6 @@ def test_orient_rescue_and_dem_patch_respect_budget_and_cancel():
         budget=b_cancel,
     )
     assert res_rescue_c is None
-    p_out2, patch_info2 = coarse_ops.run_dem_patch_polish(
-        None,
-        None,
-        np.zeros((64, 80), np.float32),
-        np.ones((64, 80), bool),
-        np.eye(3),
-        0.0,
-        0.0,
-        0.0,
-        500.0,
-        45.1,
-        10.45,
-        pose,
-        cfg,
-        budget=b_cancel,
-    )
-    assert p_out2 is pose and patch_info2["dem_patch_applied"] is False
 
 
 # ---- 4. Localiser Coarse/Fine Dispatch Wiring (CAEVL Raw vs Shared Flat-Field) ---------------------

@@ -1,4 +1,4 @@
-"""Coarse query preparation, DSMAC sweep, DEM AGL correction, orientation rescue, and dense pose polish.
+"""Coarse query preparation, DSMAC sweep, DEM AGL correction, and orientation rescue.
 
 Provides Jetson Orin NX 15W budget-guarded implementations of:
   - Scale-adaptive DSMAC template border erosion.
@@ -8,13 +8,11 @@ Provides Jetson Orin NX 15W budget-guarded implementations of:
     and fine-matching views (CAEVL retrieval stays on raw images).
   - Flyable-ground median-DEM AGL datum correction with deadband & missing-takeoff fallback.
   - Stage 2e polarity-invariant gradient-orientation alignment -> 3D Satellite-on-DEM Double-Lock.
-  - Optional rollback-guarded 3D-DEM dense sub-patch pose polish.
 """
 from __future__ import annotations
 
 import math
 import time
-from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -26,13 +24,7 @@ from . import geo, kernels, settings
 from .dem import dem_contains
 from .pnp_pose import R_BODY_FROM_CAM, body_to_ned
 from .query import fnum, north_up
-from .render_compare_pnp import (
-    bilinear_sample_3d,
-    render_dem_perspective,
-    solve_dem_map_pnp,
-    wgs84_latlon_to_local,
-    wgs84_local_to_latlon,
-)
+from .render_compare_pnp import wgs84_local_to_latlon
 from .thermal_preproc import huber_flatfield_2d, restore_thermal_frame
 
 
@@ -359,278 +351,6 @@ def apply_dem_agl_correction(
     }
 
 
-# ---- Rollback-Guarded 3D-DEM Dense Sub-Patch Pose Polish ----------------------------------------
-
-def _complex_grad_orient(img: np.ndarray, valid: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    blur = cv2.GaussianBlur(img.astype(np.float32), (5, 5), 1.0)
-    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3) * 0.125
-    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3) * 0.125
-    v = erode_template_mask(valid)
-    mag = np.hypot(gx, gy) * v.astype(np.float32)
-    ang2 = 2.0 * np.arctan2(gy, gx)
-    cpx = (mag * np.cos(ang2) + 1j * (mag * np.sin(ang2))).astype(np.complex64)
-    return cpx, (mag * mag).astype(np.float32)
-
-
-def _subpixel_peak_2d(S: np.ndarray) -> Tuple[float, float, float]:
-    h, w = S.shape
-    flat = int(np.argmax(S))
-    py, px = divmod(flat, w)
-    pk = float(S[py, px])
-    dx = dy = 0.0
-    if 0 < px < w - 1:
-        a, b, c = float(S[py, px - 1]), pk, float(S[py, px + 1])
-        denom = a - 2.0 * b + c
-        if abs(denom) > 1e-8:
-            dx = max(-0.5, min(0.5, 0.5 * (a - c) / denom))
-    if 0 < py < h - 1:
-        a, b, c = float(S[py - 1, px]), pk, float(S[py + 1, px])
-        denom = a - 2.0 * b + c
-        if abs(denom) > 1e-8:
-            dy = max(-0.5, min(0.5, 0.5 * (a - c) / denom))
-    return float(px) + dx, float(py) + dy, pk
-
-
-def run_dem_patch_polish(
-    maps: Any,
-    dem: Any,
-    q_view: np.ndarray,
-    q_valid: np.ndarray,
-    K: np.ndarray,
-    yaw_i: float,
-    pitch_i: float,
-    roll_i: float,
-    alt_i: float,
-    lat_sc: float,
-    lon_sc: float,
-    init_pose: Any,
-    cfg: Any,
-    *,
-    render_bundle: Optional[Dict[str, Any]] = None,
-    budget: Any = None,
-    mark: Any = None,
-    up: float = 1.5,
-    grid_n: int = 4,
-    patch_frac: float = 0.22,
-    search_px_base: float = 14.0,
-    min_patch_score: float = 0.25,
-    min_valid_patches: int = 12,
-    min_inlier_frac: float = 0.50,
-    max_reproj_base_px: float = 1.8,
-    min_occ: float = 0.50,
-    max_shift_rel_alt: float = 0.08,
-) -> Tuple[Any, Dict[str, Any]]:
-    """Rollback-guarded 3D-DEM dense sub-patch pose polish with Budget/cancel checks."""
-    from . import cascade
-
-    t0 = time.perf_counter()
-    t_wall = time.time()
-    h_s, w_s = q_valid.shape
-    s_cam = max(1.0, float(max(w_s, h_s)) / 320.0)
-
-    def _keep(reason: str, extra: Optional[Dict[str, Any]] = None):
-        d = {"dem_patch_applied": False, "reason": reason, "dem_patch_s": round(time.perf_counter() - t0, 4)}
-        if extra:
-            d.update(extra)
-        return init_pose, d
-
-    if budget is not None and (
-        budget.late("dem_patch_polish", "dem_patch") if render_bundle is not None else budget.late("dem_patch_polish", "rc", "dem_patch")
-    ):
-        return _keep("budget_refused")
-
-    init_lat = float(init_pose.est_lat)
-    init_lon = float(init_pose.est_lon)
-    if getattr(init_pose, "used_pnp", False) and math.isfinite(getattr(init_pose, "z_cam_asl_m", float("nan"))):
-        R_init = body_to_ned(init_pose.yaw_pnp_deg, init_pose.pitch_pnp_deg, init_pose.roll_pnp_deg) @ R_BODY_FROM_CAM
-        z_cam_asl = float(init_pose.z_cam_asl_m)
-    else:
-        R_init = body_to_ned(yaw_i, pitch_i + cfg.boresight_pitch_deg, roll_i + cfg.boresight_roll_deg) @ R_BODY_FROM_CAM
-        z_cam_asl = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(init_lat, init_lon))) + float(alt_i)
-
-    if render_bundle is not None:
-        I_r = render_bundle["I_r"]
-        M_r = render_bundle["M_r"]
-        P_ned = render_bundle["P_ned"]
-        lat_fp = render_bundle["lat_fp"]
-        lon_fp = render_bundle["lon_fp"]
-        z_fp = render_bundle["z_fp"]
-        K_cal = render_bundle["K_cal"]
-        C_fp = render_bundle["C_fp"]
-        R_render = render_bundle["R_init"]
-        sx, sy = render_bundle["sx"], render_bundle["sy"]
-        W_r, H_r = render_bundle["W_r"], render_bundle["H_r"]
-    else:
-        K_cal = np.array(K, dtype=np.float64).copy()
-        K_cal[0, 0] *= float(cfg.focal_scale)
-        K_cal[1, 1] *= float(cfg.focal_scale)
-        z_g = float(dem.sample(init_lat, init_lon))
-        agl_est = max(40.0, z_cam_asl - z_g)
-        d_ax = R_init[:, 2]
-        lam_ax = agl_est / max(float(d_ax[2]), 0.3)
-        lat_fp, lon_fp = wgs84_local_to_latlon(float(lam_ax * d_ax[1]), float(lam_ax * d_ax[0]), init_lat, init_lon)
-        z_fp = float(dem.sample(lat_fp, lon_fp))
-        e_c, n_c = wgs84_latlon_to_local(init_lat, init_lon, lat_fp, lon_fp)
-        C_fp = np.array([n_c, e_c, -(z_cam_asl - z_fp)], dtype=np.float64)
-        fov_m = 3.0 * agl_est * math.hypot(w_s * 0.5, h_s * 0.5) / float(K_cal[0, 0])
-        g_nat = max(0.30, agl_est / max(float(K_cal[0, 0]), 200.0) / max(1.0, float(up) * 0.85), fov_m / 1800.0)
-        cpx = int(min(1800, max(512, round(fov_m / g_nat))))
-        sat_c, sat_v = maps.render(float(lat_fp), float(lon_fp), float(g_nat), cpx, cpx)
-        if budget is not None and budget.cancel is not None and budget.cancel.is_set():
-            return _keep("cancelled")
-        if sat_c is None or sat_v.mean() < 0.2:
-            return _keep("empty_sat_crop")
-        I_r, M_r, P_ned = render_dem_perspective(
-            sat_c, sat_v, g_nat, lat_fp, lon_fp, K_cal, w_s, h_s, R_init, C_fp, dem, z_fp,
-            up=float(up), n_iters=5, max_render_px=int(getattr(settings, "CASCADE_PASS2_MAX_RENDER_PX", 960)),
-        )
-        W_r, H_r = I_r.shape[1], I_r.shape[0]
-        sx, sy = float(W_r) / float(max(1, w_s)), float(H_r) / float(max(1, h_s))
-        R_render = R_init
-
-    interp = (cv2.INTER_AREA if W_r < w_s else cv2.INTER_LINEAR) if (W_r, H_r) != (w_s, h_s) else None
-    q_up = cv2.resize(q_view.astype(np.float32), (W_r, H_r), interpolation=interp) if interp is not None else q_view.astype(np.float32)
-    qm_up = cv2.resize(q_valid.astype(np.uint8), (W_r, H_r), interpolation=cv2.INTER_NEAREST) > 0 if interp is not None else q_valid
-
-    Cq, Eq = _complex_grad_orient(q_up, qm_up)
-    Cs, Es = _complex_grad_orient(I_r, M_r)
-
-    pw = max(24, int(round(W_r * float(patch_frac))))
-    ph = max(24, int(round(H_r * float(patch_frac))))
-    sr = max(6, int(round(float(search_px_base) * sx * s_cam)))
-    half_w, half_h = pw // 2, ph // 2
-
-    xs_c = np.linspace(half_w + sr + 2, W_r - half_w - sr - 3, int(grid_n))
-    ys_c = np.linspace(half_h + sr + 2, H_r - half_h - sr - 3, int(grid_n))
-    if len(xs_c) == 0 or len(ys_c) == 0 or xs_c[0] >= xs_c[-1] or ys_c[0] >= ys_c[-1]:
-        return _keep("grid_too_small")
-
-    uv_pts, obj_pts, sc_pts = [], [], []
-    n_tried = 0
-    for yc in ys_c:
-        if budget is not None and budget.cancel is not None and budget.cancel.is_set():
-            return _keep("cancelled")
-        cy = int(round(yc))
-        for xc in xs_c:
-            cx = int(round(xc))
-            y0, y1 = cy - half_h, cy - half_h + ph
-            x0, x1 = cx - half_w, cx - half_w + pw
-            sy0, sy1 = y0 - sr, y1 + sr
-            sx0, sx1 = x0 - sr, x1 + sr
-            if sy0 < 0 or sx0 < 0 or sy1 > H_r or sx1 > W_r:
-                continue
-            vm_q = qm_up[y0:y1, x0:x1]
-            vm_s = M_r[sy0:sy1, sx0:sx1]
-            if vm_q.mean() < 0.75 or vm_s.mean() < 0.75:
-                continue
-            tq = Cq[y0:y1, x0:x1]
-            eq_sum = float(Eq[y0:y1, x0:x1].sum())
-            if eq_sum < 1e-4:
-                continue
-            n_tried += 1
-            ws = Cs[sy0:sy1, sx0:sx1]
-            es_w = Es[sy0:sy1, sx0:sx1]
-            num = (
-                cv2.matchTemplate(ws.real, tq.real, cv2.TM_CCORR)
-                + cv2.matchTemplate(ws.imag, tq.imag, cv2.TM_CCORR)
-            )
-            e_loc = cv2.matchTemplate(es_w, np.ones((ph, pw), dtype=np.float32), cv2.TM_CCORR)
-            S_cc = num / np.sqrt(np.maximum(e_loc * eq_sum, 1e-8))
-            px_p, py_p, pk = _subpixel_peak_2d(S_cc)
-            if not (pk >= float(min_patch_score)):
-                continue
-            du = px_p - float(sr)
-            dv = py_p - float(sr)
-            if abs(du) >= float(sr) - 0.75 or abs(dv) >= float(sr) - 0.75:
-                continue
-            sat_x = float(cx) + du
-            sat_y = float(cy) + dv
-            if not (1.0 <= sat_x < W_r - 1.0 and 1.0 <= sat_y < H_r - 1.0):
-                continue
-            if not M_r[int(round(sat_y)), int(round(sat_x))]:
-                continue
-            uv_pts.append([(float(cx) + 0.5) / sx - 0.5, (float(cy) + 0.5) / sy - 0.5])
-            obj_pts.append(bilinear_sample_3d(P_ned, np.array([[sat_x, sat_y]], dtype=np.float64))[0])
-            sc_pts.append(pk)
-
-    n_valid = len(uv_pts)
-    if n_valid < int(min_valid_patches):
-        if mark is not None:
-            mark("dem_patch_polish", t_wall)
-        return _keep("too_few_valid_patches", {"n_tried": n_tried, "n_valid": n_valid})
-
-    if budget is not None and budget.cancel is not None and budget.cancel.is_set():
-        return _keep("cancelled")
-
-    uv_arr = np.asarray(uv_pts, dtype=np.float64)
-    obj_arr = np.asarray(obj_pts, dtype=np.float64)
-    min_inl = max(8, int(math.ceil(float(min_inlier_frac) * n_valid)))
-    max_shift_patch = 15.0 + float(max_shift_rel_alt) * float(alt_i)
-
-    p_pol, uv_in = solve_dem_map_pnp(
-        obj_arr, uv_arr, K_cal, lat_fp, lon_fp, z_fp,
-        init_lat, init_lon, yaw_i, pitch_i, roll_i, alt_i,
-        takeoff_dem_m=cfg.takeoff_dem_m,
-        boresight_pitch_deg=cfg.boresight_pitch_deg,
-        boresight_roll_deg=cfg.boresight_roll_deg,
-        inv_sigma_tilt_px_per_rad=float(cfg.rc_inv_st) * s_cam,
-        ransac_reproj_px=2.2 * s_cam,
-        loss_f_scale=1.0 * s_cam,
-        max_reproj_med_px=float(max_reproj_base_px) * s_cam,
-        max_alt_rel_diff=cfg.rc_max_alt_rel,
-        max_rot_diff_deg=cfg.verify_max_rot_deg,
-        max_yaw_diff_deg=getattr(cfg, "verify_max_yaw_deg", None),
-        max_shift_m=max_shift_patch,
-        max_shift_rel_alt=0.0,
-        min_inliers=min_inl,
-        init_R_cam2ned=R_render,
-        init_C_ned=C_fp,
-        return_inliers_uv=True,
-    )
-
-    if budget is not None:
-        budget.took("dem_patch", time.time() - t_wall)
-    if mark is not None:
-        mark("dem_patch_polish", t_wall)
-
-    if not p_pol.used_pnp:
-        return _keep(f"pnp_{p_pol.reason}", {"n_valid": n_valid})
-
-    occ = cascade._grid_occupancy_4x4(uv_in, w_s, h_s)
-    inl_frac = float(p_pol.n_pnp_inliers) / float(max(1, n_valid))
-    shift_m = cascade.geodesic_m(p_pol.est_lat, p_pol.est_lon, init_lat, init_lon)
-    dist_sc = cascade.geodesic_m(p_pol.est_lat, p_pol.est_lon, lat_sc, lon_sc)
-    agl_exp = (
-        max(20.0, float(alt_i) + float(cfg.takeoff_dem_m) - float(z_fp))
-        if cfg.takeoff_dem_m is not None
-        else max(20.0, float(alt_i))
-    )
-    alt_tol_m = cfg.verify_alt_abs_tol_m + cfg.verify_alt_rel_tol * float(alt_i)
-
-    if not (occ >= float(min_occ)):
-        return _keep("low_occ", {"occ": round(occ, 3), "n_valid": n_valid})
-    if not (inl_frac >= float(min_inlier_frac)):
-        return _keep("low_inl_frac", {"inl_frac": round(inl_frac, 3), "n_valid": n_valid})
-    if not (shift_m <= max_shift_patch):
-        return _keep("shift_exceeded", {"shift_m": round(shift_m, 2), "lim_m": round(max_shift_patch, 2)})
-    if not (dist_sc <= float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M)):
-        return _keep("outside_search_disc", {"dist_sc": round(dist_sc, 1)})
-    if not (abs(p_pol.cam_agl_m - agl_exp) <= alt_tol_m):
-        return _keep("alt_mismatch", {"cam_agl": round(p_pol.cam_agl_m, 1), "agl_exp": round(agl_exp, 1)})
-
-    return p_pol, {
-        "dem_patch_applied": True,
-        "n_tried": n_tried,
-        "n_valid": n_valid,
-        "n_inl": int(p_pol.n_pnp_inliers),
-        "inl_frac": round(inl_frac, 3),
-        "occ": round(occ, 3),
-        "reproj_px": round(float(p_pol.reproj_med_px), 3),
-        "shift_m": round(shift_m, 2),
-        "dem_patch_s": round(time.perf_counter() - t0, 4),
-    }
-
-
 # ---- Stage 2e: Polarity-Invariant Gradient-Orientation Alignment -> 3D Double-Lock --------------
 
 def run_orient_rescue(
@@ -648,8 +368,7 @@ def run_orient_rescue(
     global_peaks_uav: Optional[List[Dict[str, Any]]] = None,
     budget: Any = None,
     mark: Any = None,
-    return_render_bundle: bool = False,
-) -> Optional[Tuple[Dict[str, Any], Any, Optional[Dict[str, Any]]]]:
+) -> Optional[Dict[str, Any]]:
     """Stage 2e gradient-orientation alignment -> direct 3D Sat-on-DEM Double-Lock (Budget-guarded)."""
     from . import cascade
 
@@ -818,7 +537,6 @@ def run_orient_rescue(
         z_asl = (float(cfg.takeoff_dem_m) if cfg.takeoff_dem_m is not None else float(dem.sample(ula, ulo))) + float(alt_i)
         R_init = body_to_ned(yaw_i - y_off, pitch_i + cfg.boresight_pitch_deg, roll_i + cfg.boresight_roll_deg) @ R_BODY_FROM_CAM
         p_ver = p_pol = None
-        bundle_last = None
 
         try_ups = (cfg.rc_up,) if abs(float(cfg.rc_up) - 1.0) < 1e-6 else (cfg.rc_up, 1.0)
         for try_up in try_ups:
@@ -826,7 +544,7 @@ def run_orient_rescue(
                 return None
             ops["rc_dual"] = ops.get("rc_dual", 0) + 1
             t_rc = time.time()
-            rc_res = cascade.run_pass2_dual_render_compare(
+            pv_i, pp_i, occ_i, agl_exp_i = cascade.run_pass2_dual_render_compare(
                 matcher, maps, dem, q_views_rescue, q_val, K,
                 yaw_i, pitch_i, roll_i, alt_i,
                 ula, ulo, R_init, z_asl, cfg,
@@ -836,17 +554,11 @@ def run_orient_rescue(
                 view_keys=view_keys,
                 qfeat_cache=qfeat_cache,
                 qmask_cache=qmask_cache,
-                return_render_bundle=return_render_bundle,
             )
             if budget is not None:
                 budget.took("rc", time.time() - t_rc)
             if mark is not None:
                 mark("orient_rc", t_rc)
-            if return_render_bundle:
-                pv_i, pp_i, occ_i, agl_exp_i, bnd = rc_res
-            else:
-                pv_i, pp_i, occ_i, agl_exp_i = rc_res
-                bnd = None
 
             pol_px_ok = bool(pp_i is not None and pp_i.used_pnp and pp_i.reproj_med_px <= max_pol_px)
             is_global_dsmac = idx < 0
@@ -863,7 +575,7 @@ def run_orient_rescue(
                 and _rot_ok(pv_i)
             )
             if ok_i:
-                p_ver, p_pol, bundle_last = pv_i, pp_i, bnd
+                p_ver, p_pol = pv_i, pp_i
                 break
 
         if p_ver is None:
@@ -881,7 +593,7 @@ def run_orient_rescue(
                 if 5.0 < yd <= float(max_yaw or 25.0):
                     R_pol = body_to_ned(p_use.yaw_pnp_deg, pitch_i + cfg.boresight_pitch_deg, roll_i + cfg.boresight_roll_deg) @ R_BODY_FROM_CAM
             t_pol = time.time()
-            pol_res = cascade.run_pass2_dual_render_compare(
+            _, p_clean, _, agl_exp_b = cascade.run_pass2_dual_render_compare(
                 matcher, maps, dem, pol_views, q_val, K,
                 yaw_i, pitch_i, roll_i, alt_i,
                 p_use.est_lat, p_use.est_lon, R_pol, z_cl, cfg,
@@ -890,17 +602,11 @@ def run_orient_rescue(
                 view_keys=pol_keys,
                 qfeat_cache=qfeat_cache,
                 qmask_cache=qmask_cache,
-                return_render_bundle=return_render_bundle,
             )
             if budget is not None:
                 budget.took("rc20", time.time() - t_pol)
             if mark is not None:
                 mark("orient_polish20", t_pol)
-            if return_render_bundle:
-                _, p_clean, _, agl_exp_b, bnd2 = pol_res
-            else:
-                _, p_clean, _, agl_exp_b = pol_res
-                bnd2 = None
             if p_clean is not None and p_clean.used_pnp:
                 sh_m = cascade.geodesic_m(p_clean.est_lat, p_clean.est_lon, p_use.est_lat, p_use.est_lon)
                 if (
@@ -911,12 +617,11 @@ def run_orient_rescue(
                     and sh_m <= (15.0 + 0.05 * float(alt_i))
                 ):
                     p_use = p_clean
-                    bundle_last = bnd2
 
         if not (cascade.geodesic_m(p_use.est_lat, p_use.est_lon, lat_sc, lon_sc) <= float(settings.SEARCH_RADIUS_M + settings.SEARCH_MARGIN_M)):
             continue
 
-        out = {
+        return {
             "answered": True,
             "stage": "stage2e_orient_rc",
             "cand_idx": int(idx),
@@ -928,6 +633,5 @@ def run_orient_rescue(
             "ops": ops,
             "wall_s": time.perf_counter() - t0,
         }
-        return out, p_use, bundle_last
 
     return None

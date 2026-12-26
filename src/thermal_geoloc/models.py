@@ -205,8 +205,8 @@ class XoFTRMatcher:
         self.set_backend(settings.XOFTR_BACKEND)
 
     def set_backend(self, backend):
-        """settings.XOFTR_BACKEND: "torch" | "autocast_bf16" | "autocast_fp16" | "compile" | "compile_bf16" | "trt".
-        A failed "trt"/"compile*" set-up falls back to torch."""
+        """settings.XOFTR_BACKEND: "torch" | "autocast_bf16" | "autocast_fp16" | "compile" | "compile_bf16".
+        A failed "compile*" set-up falls back to torch."""
         self.forward, self.backend, self.backend_info = self.model, "torch", {}
         self.nonfinite = 0  # matches dropped for NaN/inf coordinates (fp16 overflow check)
         if backend == "torch" or self.device.type != "cuda":
@@ -223,17 +223,7 @@ class XoFTRMatcher:
         if backend in ("compile", "compile_bf16"):
             self._set_compiled(backend)
             return
-        if backend != "trt":
-            raise ValueError(f"XOFTR_BACKEND {backend}")
-        try:
-            from .trt_xoftr import TRTForward, get_engine
-
-            log = lambda m: print(m, file=sys.stderr, flush=True)  # noqa: E731
-            path, info = get_engine(log=log)
-            self.forward, self.backend, self.backend_info = TRTForward(self.model, path), "trt", info
-        except Exception as e:  # no TensorRT, no ONNX, build failure: keep the validated PyTorch path
-            print(f"XoFTR TensorRT unavailable, using PyTorch: {e!r}", file=sys.stderr, flush=True)
-            self.backend_info = {"trt_error": repr(e)}
+        raise ValueError(f"XOFTR_BACKEND {backend}")
 
     def _set_compiled(self, backend):
         """torch.compile of the static part (backbone + coarse transformer), dynamic shapes; matching stays eager.
@@ -311,10 +301,8 @@ class XoFTRMatcher:
 
     @torch.inference_mode()
     def match_batch(self, img0, mask0, imgs1, masks1):
-        """One query against several crops of the SAME size in one XoFTR call -> [(p0, p1, conf)] per crop.
-
-        backends torch / autocast_bf16 / compile*: batched; trt (engine profile has batch 1): one at a time."""
-        if self.backend == "trt" or len(imgs1) == 1:
+        """One query against several crops of the SAME size in one XoFTR call -> [(p0, p1, conf)] per crop."""
+        if len(imgs1) == 1:
             return [self(img0, mask0, i1, m1) for i1, m1 in zip(imgs1, masks1)]
         t0 = self._tensor(img0, mask0)
         t1 = torch.cat([self._tensor(i1, m1) for i1, m1 in zip(imgs1, masks1)], 0)

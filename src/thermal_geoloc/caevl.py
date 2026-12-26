@@ -53,6 +53,9 @@ class Encoder(nn.Module):
         return self.features(x)[1]
 
 
+CAEVLEncoder = Encoder
+
+
 def build_encoder(config, pretrained=False):
     """Build encoder from checkpoint config ('cnn', 'mixvpr', or 'dinov3')."""
     cfg = dict(config)

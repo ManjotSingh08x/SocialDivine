@@ -15,18 +15,13 @@ dependencies = [
     "opencv-contrib-python-headless>=4.8",
     "rasterio>=1.3",
     "pyproj>=3.6",
-    "transformers>=4.40",
-    "safetensors>=0.4",
-    "einops>=0.7",
-    "yacs>=0.1.8",
-    "loguru>=0.7",
-    "Pillow>=10.0",
 ]
 
 [project.optional-dependencies]
+dinov3 = ["transformers>=4.40", "Pillow>=10.0"]
+xoftr = ["kornia>=0.4.1", "einops>=0.7", "yacs>=0.1.8", "loguru>=0.7"]
+minima = ["kornia>=0.4.1", "einops>=0.7", "yacs>=0.1.8", "loguru>=0.7", "Pillow>=10.0"]
 dev = ["pytest>=7"]
-xoftr = ["kornia>=0.4.1"]
-train = ["scikit-image>=0.22", "PyYAML>=6"]
 
 [project.scripts]
 thermal-geoloc-preprocess = "thermal_geoloc.cli:preprocess_main"

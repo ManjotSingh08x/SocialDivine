@@ -74,4 +74,4 @@ ENV HF_HUB_OFFLINE=1 \
     HF_HOME=/data/models/hf \
     TORCH_HOME=/data/models/torch
 
-CMD ["python3", "scripts/check_gpu.py"]
+CMD ["python3", "-c", "import torch; print(torch.__version__, 'CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"]

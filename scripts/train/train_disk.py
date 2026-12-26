@@ -38,10 +38,8 @@ for _env_k in (
 import argparse
 import contextlib
 import copy
-import datetime as _dt
 import json
 import math
-import random
 import sys
 import time
 from pathlib import Path
@@ -76,9 +74,28 @@ from scripts.train.settings import (  # noqa: E402
     PhysicsConfig,
     RunConfig,
     StopSignal,
+    _all_reduce_sum,
+    _amp_context,
+    _append_jsonl,
+    _broadcast_flag,
+    _broadcast_object,
+    _capture_rng_state,
+    _cleanup_distributed,
+    _collate_identity,
+    _erode_mask_np,
+    _group_spatial_buckets,
+    _init_distributed,
+    _on_valid_torch,
+    _resolve_amp,
+    _restore_rng_state,
+    _seed_everything,
+    _to_rgb3_tensor,
+    _worker_init_fn,
     atomic_torch_save,
     atomic_write_json,
     config_sha256,
+    resolve_disk_weights,
+    sample_corr_map,
     sha256_file,
 )
 from scripts.train.sim_physics import FinePair, generate_fine_pair  # noqa: E402
@@ -91,122 +108,7 @@ ALTITUDE_BANDS: Tuple[Tuple[str, float, float], ...] = (
 )
 
 
-# ---- Distributed & runtime helpers ---------------------------------------------------------------
-
-def _init_distributed() -> Tuple[int, int, int, torch.device]:
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    rank = int(os.environ.get("RANK", "0"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if world_size > 1:
-        use_cuda = torch.cuda.is_available()
-        backend = "nccl" if use_cuda else "gloo"
-        if use_cuda:
-            torch.cuda.set_device(local_rank)
-            device = torch.device("cuda", local_rank)
-        else:
-            device = torch.device("cpu")
-        if not dist.is_initialized():
-            from datetime import timedelta
-            dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
-        return rank, local_rank, world_size, device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return 0, 0, 1, device
-
-
-def _cleanup_distributed() -> None:
-    if dist.is_available() and dist.is_initialized():
-        try:
-            dist.barrier()
-        except Exception:
-            pass
-        try:
-            dist.destroy_process_group()
-        except Exception:
-            pass
-
-
-def _broadcast_flag(flag: bool, device: torch.device) -> bool:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return bool(flag)
-    t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
-    dist.broadcast(t, src=0)
-    return bool(t.item())
-
-
-def _broadcast_object(obj: Any) -> Any:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return obj
-    box = [obj]
-    dist.broadcast_object_list(box, src=0)
-    return box[0]
-
-
-def _all_reduce_sum(vals: Sequence[float], device: torch.device) -> List[float]:
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return [float(v) for v in vals]
-    t = torch.tensor([float(v) for v in vals], dtype=torch.float64, device=device)
-    dist.all_reduce(t, op=dist.ReduceOp.SUM)
-    return [float(x) for x in t.cpu().tolist()]
-
-
-def _resolve_amp(amp_dtype_str: str, device: torch.device) -> Tuple[bool, torch.dtype, bool]:
-    if device.type != "cuda":
-        return False, torch.float32, False
-    mode = str(amp_dtype_str).strip().lower()
-    if mode in ("fp32", "float32", "off", "none"):
-        return False, torch.float32, False
-    if mode in ("bf16", "bfloat16"):
-        if torch.cuda.is_bf16_supported():
-            return True, torch.bfloat16, False
-        return True, torch.float16, True
-    if mode in ("fp16", "float16"):
-        return True, torch.float16, True
-    return False, torch.float32, False
-
-
-def _amp_context(enabled: bool, dtype: torch.dtype, device: torch.device):
-    if enabled and device.type == "cuda":
-        return torch.amp.autocast(device_type="cuda", dtype=dtype)
-    return contextlib.nullcontext()
-
-
-def _capture_rng_state() -> Dict[str, Any]:
-    state: Dict[str, Any] = {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch_cpu": torch.get_rng_state(),
-    }
-    if torch.cuda.is_available():
-        try:
-            state["torch_cuda"] = torch.cuda.get_rng_state()
-        except Exception:
-            pass
-    return state
-
-
-def _restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
-    if not state:
-        return
-    try:
-        if "python" in state:
-            random.setstate(state["python"])
-        if "numpy" in state:
-            np.random.set_state(state["numpy"])
-        if "torch_cpu" in state:
-            torch.set_rng_state(state["torch_cpu"])
-        if "torch_cuda" in state and torch.cuda.is_available():
-            torch.cuda.set_rng_state(state["torch_cuda"])
-    except Exception:
-        pass
-
-
-def _seed_everything(seed: int) -> None:
-    random.seed(int(seed))
-    np.random.seed(int(seed) % (2**32 - 1))
-    torch.manual_seed(int(seed))
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(int(seed))
-
+# ---- LR schedule & DISK model loading / trainable scope ------------------------------------------
 
 def _cosine_warmup_scale(step: int, total_steps: int, warmup_steps: int) -> float:
     total = max(1, int(total_steps))
@@ -216,58 +118,6 @@ def _cosine_warmup_scale(step: int, total_steps: int, warmup_steps: int) -> floa
     denom = max(1, total - wu)
     prog = min(1.0, max(0.0, float(step - wu) / float(denom)))
     return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
-
-
-def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
-    rec = {"utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), **record}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, default=str) + "\n")
-
-
-def _erode_mask_np(mask: np.ndarray, margin_px: int) -> np.ndarray:
-    if margin_px <= 0:
-        return np.asarray(mask, dtype=bool)
-    k = np.ones((2 * int(margin_px) + 1, 2 * int(margin_px) + 1), dtype=np.uint8)
-    return cv2.erode(mask.astype(np.uint8), k, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
-
-
-# ---- DISK weight resolution & trainable scope ----------------------------------------------------
-
-def resolve_disk_weights(spec: Optional[str], cfg: RunConfig) -> Optional[str]:
-    """Resolve DISK initial weight checkpoint path (epipolar default with graceful local search)."""
-    s = str(spec or cfg.disk.init_weights or "epipolar").strip()
-    low = s.lower()
-    if low in ("random", "none", "scratch"):
-        return None
-
-    # Explicit filesystem path
-    if os.path.sep in s or s.endswith((".pt", ".pth")):
-        p = os.path.abspath(os.path.expanduser(s))
-        if not os.path.isfile(p):
-            raise FileNotFoundError(f"DISK --init-weights file not found: {p}")
-        return p
-
-    torch_home = os.environ.get("TORCH_HOME", os.path.expanduser("~/.cache/torch"))
-    geoloc_models = os.environ.get("GEOLOC_MODELS", "")
-    filenames = (
-        ("epipolar-save.pth", "depth-save.pth") if low == "epipolar" else ("depth-save.pth", "epipolar-save.pth")
-    )
-    roots = [
-        os.path.join(cfg.models_dir, "disklg") if cfg.models_dir else "",
-        cfg.models_dir or "",
-        os.path.join(_REPO_ROOT, "models", "disklg"),
-        os.path.join(geoloc_models, "disklg") if geoloc_models else "",
-        os.path.join(torch_home, "hub", "checkpoints"),
-    ]
-    for fname in filenames:
-        for r in roots:
-            if not r:
-                continue
-            cand = os.path.join(os.path.expanduser(r), fname)
-            if os.path.isfile(cand):
-                return os.path.abspath(cand)
-    return None
 
 
 def _load_disk_model(weights_path: Optional[str], device: torch.device) -> Tuple[DISK, str]:
@@ -338,50 +188,6 @@ def _configure_disk_scope(
 
 # ---- Spatial bucket batching (<10% padding) & DISK dense helpers ---------------------------------
 
-def _to_rgb3_tensor(img: np.ndarray, mask: np.ndarray, device: torch.device) -> torch.Tensor:
-    filled = fill_invalid(img, mask)
-    t = torch.from_numpy(np.ascontiguousarray(filled, dtype=np.float32)).to(device, non_blocking=True)
-    return t.unsqueeze(0).expand(3, -1, -1).contiguous()
-
-
-def _group_spatial_buckets(
-    tensors: Sequence[torch.Tensor],
-    max_pad_ratio: float = 1.10,
-    max_batch: int = 4,
-) -> List[List[int]]:
-    """Group `(3, H, W)` tensors so every padded sub-batch has `< 10%` padding and bounded VRAM."""
-    n = len(tensors)
-    if n == 0:
-        return []
-    dims = [(int(t.shape[-2]), int(t.shape[-1])) for t in tensors]
-    order = sorted(range(n), key=lambda i: (dims[i][0] * dims[i][1], dims[i][0], dims[i][1]), reverse=True)
-    groups: List[List[int]] = []
-    for idx in order:
-        h, w = dims[idx]
-        placed = False
-        for grp in groups:
-            if max_batch > 0 and len(grp) >= max_batch:
-                continue
-            gh = max(h, max(dims[j][0] for j in grp))
-            gw = max(w, max(dims[j][1] for j in grp))
-            gh16 = ((gh + 15) // 16) * 16
-            gw16 = ((gw + 15) // 16) * 16
-            padded_area = float(gh16 * gw16)
-            ok = True
-            for j in grp + [idx]:
-                real_area = float(max(1, dims[j][0] * dims[j][1]))
-                if padded_area / real_area > float(max_pad_ratio):
-                    ok = False
-                    break
-            if ok:
-                grp.append(idx)
-                placed = True
-                break
-        if not placed:
-            groups.append([idx])
-    return groups
-
-
 def _forward_unet_bucketed(
     disk_or_ddp: nn.Module,
     tensors: Sequence[torch.Tensor],
@@ -432,64 +238,6 @@ class _DiskUnetRunner(nn.Module):
 
 
 # ---- Exact 3D DEM correspondence sampling & Dense Bidirectional InfoNCE --------------------------
-
-def _on_valid_torch(pts: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    h, w = int(mask.shape[0]), int(mask.shape[1])
-    if pts.numel() == 0:
-        return torch.zeros((0,), dtype=torch.bool, device=pts.device)
-    xy = pts.round().long()
-    ok = (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
-    out = torch.zeros((pts.shape[0],), dtype=torch.bool, device=pts.device)
-    if ok.any():
-        out[ok] = mask[xy[ok, 1], xy[ok, 0]]
-    return out
-
-
-def sample_corr_map(
-    corr_hw2: torch.Tensor,
-    pts: torch.Tensor,
-    max_corner_jump_px: float = 4.0,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Bilinearly sample exact 3D correspondence map `corr_hw2 (H, W, 2)` at `pts (N, 2)`.
-
-    Returns `(proj (N, 2), valid (N,) bool)` where `valid` enforces all 4 bilinear corners are
-    in-bounds, finite, and continuous (no interpolation across DEM occlusion discontinuities).
-    """
-    n = int(pts.shape[0])
-    dev = pts.device
-    if n == 0:
-        return torch.zeros((0, 2), dtype=torch.float32, device=dev), torch.zeros((0,), dtype=torch.bool, device=dev)
-
-    h, w = int(corr_hw2.shape[0]), int(corr_hw2.shape[1])
-    x = pts[:, 0].float()
-    y = pts[:, 1].float()
-    in_bounds = (x >= 0.0) & (x <= float(w - 1)) & (y >= 0.0) & (y <= float(h - 1))
-
-    x0 = x.floor().long().clamp(0, w - 1)
-    y0 = y.floor().long().clamp(0, h - 1)
-    x1 = (x0 + 1).clamp(0, w - 1)
-    y1 = (y0 + 1).clamp(0, h - 1)
-    wx = (x - x0.float()).clamp(0.0, 1.0).unsqueeze(-1)
-    wy = (y - y0.float()).clamp(0.0, 1.0).unsqueeze(-1)
-
-    c00 = corr_hw2[y0, x0]
-    c01 = corr_hw2[y0, x1]
-    c10 = corr_hw2[y1, x0]
-    c11 = corr_hw2[y1, x1]
-
-    corners = torch.stack([c00, c01, c10, c11], dim=1)  # (N, 4, 2)
-    all_fin = torch.isfinite(corners).all(dim=(1, 2))
-    c_safe = torch.where(all_fin[:, None, None], corners, torch.zeros_like(corners))
-    span = c_safe.max(dim=1).values - c_safe.min(dim=1).values  # (N, 2)
-    smooth = (span[:, 0] <= float(max_corner_jump_px)) & (span[:, 1] <= float(max_corner_jump_px))
-    valid = in_bounds & all_fin & smooth
-
-    top = (1.0 - wx) * c_safe[:, 0] + wx * c_safe[:, 1]
-    bot = (1.0 - wx) * c_safe[:, 2] + wx * c_safe[:, 3]
-    proj = (1.0 - wy) * top + wy * bot
-    proj = torch.where(valid.unsqueeze(-1), proj, torch.full_like(proj, float("nan")))
-    return proj, valid
-
 
 def describe_at(dense: Dict[str, Any], kps: torch.Tensor) -> torch.Tensor:
     """Bilinearly sample L2-normalized descriptors `(N, 128)` at continuous `(x, y)` coordinates (with grad)."""
@@ -655,14 +403,6 @@ def dense_3d_infonce_loss(
 
 
 # ---- Deterministic Bucketed Step Dataset ---------------------------------------------------------
-
-def _worker_init_fn(worker_id: int) -> None:
-    set_single_thread_env(128)
-
-
-def _collate_identity(batch: List[FinePair]) -> List[FinePair]:
-    return batch
-
 
 class DiskStepDataset(Dataset):
     """Deterministic step-aligned dataset yielding bucket-grouped FinePair items for exact resume."""
@@ -984,7 +724,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             atomic_write_json(run_dir / "manifest.json", manifest)
 
         # Load official DISK + frozen teacher
-        init_path = resolve_disk_weights(args.init_weights or disk_cfg.init_weights, cfg)
+        init_path = resolve_disk_weights(
+            args.init_weights or disk_cfg.init_weights, cfg, flag_label="DISK --init-weights"
+        )
         disk, init_sha = _load_disk_model(init_path, device)
         teacher = copy.deepcopy(disk).eval().requires_grad_(False).to(device)
 
