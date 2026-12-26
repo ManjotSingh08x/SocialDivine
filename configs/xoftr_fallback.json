@@ -1,0 +1,9 @@
+{
+  "FINE_SCHEDULE": "two_pass",
+  "MATCHER": "xoftr",
+  "MATCHER2": "disk_lg",
+  "XOFTR_BACKEND": "autocast_fp16",
+  "FALLBACK_TOPK": 4,
+  "FALLBACK_MIN_INLIERS": 25,
+  "FALLBACK_MIN_RATIO": 1.4
+}

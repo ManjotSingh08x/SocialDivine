@@ -1,0 +1,8 @@
+{
+  "RETRIEVAL_ENCODER": "mixvpr",
+  "FINE_SCHEDULE": "cascade",
+  "CENTRE_DESCRIPTORS": true,
+  "TOP_K": 24,
+  "DSMAC_INTERLEAVE": 16,
+  "RERANK": "handcrafted"
+}

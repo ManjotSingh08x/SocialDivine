@@ -1,0 +1,77 @@
+# Standalone x86_64 GPU Docker image for Thermal-GeoLoc (CUDA 12.8 / PyTorch 2.8).
+#
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.x86 -t thermal-geoloc:x86 .
+#
+# Optional: compile native CUDA extensions during build:
+#   docker build -f docker/Dockerfile.x86 --build-arg BUILD_CUDA_KERNELS=1 -t thermal-geoloc:x86 .
+#
+# Run GPU sanity check:
+#   docker run --rm --gpus all thermal-geoloc:x86 python3 scripts/check_gpu.py
+
+ARG BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
+FROM ${BASE_IMAGE}
+
+ARG BUILD_CUDA_KERNELS=0
+ENV DEBIAN_FRONTEND=noninteractive \
+    TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0;12.0" \
+    PIP_NO_CACHE_DIR=1
+
+# System libraries for rasterio/GDAL, OpenCV/OpenGL, OpenBLAS, and optional C++/CUDA builds
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ninja-build \
+        libgdal-dev \
+        gdal-bin \
+        libgl1 \
+        libglib2.0-0 \
+        libopenblas0 \
+        libgomp1 \
+        libjpeg-turbo8 \
+        libpng16-16 \
+        libexpat1 \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Pin preinstalled PyTorch & torchvision so downstream pip installs keep the CUDA 12.8 build
+RUN mkdir -p /opt/thermal-geoloc && python3 -c "import importlib.metadata as m; \
+lines = []
+for p in ('torch', 'torchvision'):
+    try:
+        lines.append(f'{p}=={m.version(p)}')
+    except m.PackageNotFoundError:
+        pass
+print('\n'.join(lines))" > /opt/thermal-geoloc/constraints.txt
+ENV PIP_CONSTRAINT=/opt/thermal-geoloc/constraints.txt
+
+COPY requirements.txt pyproject.toml ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY configs/ ./configs/
+COPY models/manifest.json models/README.md ./models/
+
+RUN pip install --no-cache-dir --no-deps -e .
+
+# Optional: prebuild custom CUDA kernels into src/thermal_geoloc/kernels/lib/
+RUN if [ "${BUILD_CUDA_KERNELS}" = "1" ]; then \
+        python3 -m thermal_geoloc.kernels.build; \
+    fi
+
+# Offline-safe runtime defaults and deterministic single-thread BLAS/OpenMP caps
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    PYTHONUNBUFFERED=1 \
+    GEOLOC_MODELS=/data/models \
+    HF_HOME=/data/models/hf \
+    TORCH_HOME=/data/models/torch
+
+CMD ["python3", "scripts/check_gpu.py"]

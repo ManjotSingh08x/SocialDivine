@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "description": "Model weight and elevation data manifest for Thermal-GeoLoc thermal-to-satellite localization.",
+  "models": [
+    {
+      "id": "caevl",
+      "name": "CAEVL Coarse Retrieval Encoder",
+      "path": "caevl/caevl.pt",
+      "type": "file",
+      "required": true,
+      "role": "coarse_encoder",
+      "backend": "caevl",
+      "sha256": "23181069705b02123b8e86248829a52ef43d3636742e934dab5d1fec5fa013ef",
+      "license": "Apache-2.0",
+      "notes": "Default edge-based coarse retrieval CNN (CAEVL architecture, Stage-2 VICRegL weights)."
+    },
+    {
+      "id": "disk_epipolar",
+      "name": "DISK Local Feature Extractor (Epipolar)",
+      "path": "disklg/epipolar-save.pth",
+      "type": "file",
+      "required": true,
+      "role": "fine_extractor",
+      "backend": "disk_lg",
+      "sha256": "6e0cf5df4abab1fddbf0b62325647c9a6f387453b28c4b986542b7dabda972ee",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/cvlab-epfl/disk",
+      "notes": "Official frozen DISK epipolar weights used by the default DISK+LightGlue cascade."
+    },
+    {
+      "id": "lightglue_disk",
+      "name": "Cross-Modal LightGlue for DISK",
+      "path": "disklg/lg_disk_epipolar_v1_p100.pt",
+      "type": "file",
+      "required": true,
+      "role": "fine_matcher",
+      "backend": "disk_lg",
+      "sha256": "0cb435eac63a57427c7f31832bc067fe5573b8ace5058872bbad645a825f5d8d",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/cvg/LightGlue",
+      "notes": "9-layer LightGlue matcher trained on simulated thermal-to-satellite pairs with frozen DISK features."
+    },
+    {
+      "id": "copernicus_dem",
+      "name": "Copernicus GLO-30 Digital Elevation Model Tiles",
+      "path": "dem",
+      "type": "directory",
+      "glob": "*.tif*",
+      "required": true,
+      "role": "elevation_model",
+      "backend": "cascade",
+      "license": "Copernicus DEM License",
+      "upstream": "https://copernicus-dem-30m.s3.amazonaws.com/",
+      "notes": "1x1 deg Copernicus GLO-30 30m COG GeoTIFF tiles (Copernicus_DSM_COG_10_<N|S>XX_00_<E|W>XXX_00_DEM.tif) covering the target operating region. Falls back to flat ground if omitted."
+    },
+    {
+      "id": "mixvpr",
+      "name": "MixVPR Coarse Retrieval Encoder",
+      "path": "mixvpr/mixvpr_all_scenes_vicregl.pt",
+      "type": "file",
+      "required": false,
+      "role": "coarse_encoder",
+      "backend": "mixvpr",
+      "sha256": "caebe40c9a81746601e7a3a2c41a156636c9e0ae3221e0805189d2902c34f2d8",
+      "license": "MIT / BSD-3-Clause",
+      "upstream": "https://github.com/amaralibey/MixVPR",
+      "notes": "Optional ResNet-50 + FeatureMixer coarse retrieval encoder (enable with RETRIEVAL_ENCODER=mixvpr)."
+    },
+    {
+      "id": "dinov3",
+      "name": "DINOv3 ViT-L/16 (LVD-1689M)",
+      "path": "dinov3/model.safetensors",
+      "directory": "dinov3",
+      "type": "file",
+      "required": false,
+      "role": "coarse_encoder",
+      "backend": "dinov3",
+      "sha256_prefix": "dcb2e45127cccbf1601e",
+      "license": "DINOv3 License (Meta)",
+      "upstream": "https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m",
+      "notes": "Optional DINOv3 ViT-L/16 Hugging Face directory including config.json and model.safetensors (enable with RETRIEVAL_ENCODER=dinov3)."
+    },
+    {
+      "id": "xoftr_640",
+      "name": "XoFTR 640 Cross-Modal Matcher",
+      "path": "xoftr/weights_xoftr_640.ckpt",
+      "type": "file",
+      "required": false,
+      "role": "fine_matcher",
+      "backend": "xoftr",
+      "sha256_prefix": "6e7f24e553f76746ef49",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/OnderT/XoFTR",
+      "notes": "Optional dense cross-modal fallback matcher for two-pass or legacy schedules (enable with MATCHER=xoftr)."
+    },
+    {
+      "id": "minima_lightglue",
+      "name": "MINIMA LightGlue (SuperPoint)",
+      "path": "minima/minima_lightglue.pth",
+      "type": "file",
+      "required": false,
+      "role": "fine_matcher",
+      "backend": "sp_lg",
+      "sha256_prefix": "bd981be2f5e8",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/LSXI7/MINIMA",
+      "notes": "Optional zero-shot cross-modal LightGlue weights for SuperPoint keypoints (enable with MATCHER2=sp_lg)."
+    },
+    {
+      "id": "superpoint_v1",
+      "name": "SuperPoint v1 Keypoint Extractor",
+      "path": "minima/superpoint_v1.pth",
+      "type": "file",
+      "required": false,
+      "role": "fine_extractor",
+      "backend": "sp_lg",
+      "sha256_prefix": "52b670862964",
+      "license": "Non-Commercial Research Only (Magic Leap)",
+      "upstream": "https://github.com/magicleap/SuperPointPretrainedNetwork",
+      "notes": "Optional keypoint extractor paired with minima_lightglue.pth. Non-commercial research license; not used by the default DISK+LightGlue cascade."
+    }
+  ]
+}

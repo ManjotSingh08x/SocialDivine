@@ -1,179 +1,185 @@
-# SocialDivine
+# Thermal-GeoLoc
 
-> [!WARNING]
-> **Open items (as of `v1_prefinal`, 2026-12-03).** Fixed items are recorded in PR #22 and the `v1_prefinal` release notes.
-> 1. **Orin NVMe read stalls: only partly mitigated.** The Orin's SSD (WD Green SN350) sometimes completes a single
->    read only after 20–24 s. `PYRAMID_IN_RAM` keeps the map pyramid off the disk during frames. Fine-crop reads from
->    the full-resolution GeoTIFF can still stall and push a frame to the hard deadline. A complete fix is outside the
->    code: a different SSD, or NVMe power-saving off (`nvme_core.default_ps_max_latency_us=0`, needs sudo and a reboot).
-> 2. **NvMap ENOMEM retries with `PYRAMID_IN_RAM` on.** One 640 MB stage-2 DISK allocation on high-altitude frames
->    fails once and is retried. It recovers and the answers are identical, but costs 0.2–0.8 s on that frame. That is
->    4 frames per real400 run, and peak memory is about 12.9 of 15.6 GB. With the pyramid memory-mapped there are none.
->    Possible fix: avoid that allocation (for example torch `expandable_segments`), with an identity check.
-> 3. **To test: the `COARSE="h_heldout"` profile (PR #15, opt-in, off by default).** Only a kratos smoke has been run
->    on the dev-area store: 20 frames gave 154 points with 0 wrong, and 10 frames with T9 gave 92 points. Still to do:
->    build the full-map hh store (`code/preprocess` with `COARSE=h_heldout`, about 2.9 GB per weight variant), copy it
->    to the Orin, then run real400 and syn800 on the Orin and on kratos, alone and with T8/T9/T10. Check points, wrong
->    answers, timing and memory against the default coarse stage. Recall on our map is 0.906 for h_heldout vs 0.934
->    for the default.
+Edge visual geo-localization for unmanned aerial vehicles (UAVs) operating in GNSS-denied environments, matching single downward-facing long-wave infrared (LWIR) thermal frames against high-resolution optical satellite imagery. Designed for fully offline, low-power deployment on embedded GPUs (15 W NVIDIA Jetson Orin NX), the pipeline follows a retrieve-then-verify architecture with 3D terrain verification and explicit abstention when geometric certainty is not met.
 
-Thermal UAV image localisation on a satellite map, for a Jetson Orin NX at 15 W. **The submission is
-`submission/`** (code, Docker environment, test scripts). The `geoloc/` prototype further down is the
-early foundation and is not used by the submission.
+## System Architecture
 
-## The submission: what changed since the mid-term (frozen 7 Nov 2026)
+### Online Localization Pipeline
 
-Three changes. Everything else is as at the mid-term.
+![Inference Architecture](docs/assets/architecture.png)
 
-| Change | Setting (`submission/code/sd/settings.py`) | Why |
-|---|---|---|
-| Centred DINOv3 descriptors | `CENTRE_DESCRIPTORS = True` | The query token has the thermal mean of the 60 tuning frames subtracted (`code/sd/thermal_mean.json`, a fixed file). Each tile token has its level's mean subtracted (`preprocess/sat_means.npz`, written by `code/preprocess`). Both are then re-normalised. The right tile reaches the top 8 more often: 27.3 → 33.6 %. |
-| XoFTR in fp16 | `XOFTR_BACKEND = "autocast_fp16"` | Half the time per candidate on the Orin (0.95 vs 1.91 s), and no accuracy loss (868 vs 732 points at K = 8). |
-| 16 candidates per image | `TOP_K = 16` (was 8) | Possible only with fp16. Worst image on the Orin is 23.6 s, under our 24 s deadline. |
-| Accept threshold | `MIN_INLIERS = 40` (**unchanged**) | See "The threshold T" below. |
+Each incoming thermal frame (accompanied by camera intrinsics, IMU attitude, barometric/relative altitude, and a coarse search center) passes through five stages:
 
-**Result.** On the 440 held-out frames (prior moved up to 5 km, GPU workstation, no time limit) this scores
-**1212 points, 130 answered, 0 wrong**. The mid-term pipeline scored 720 on the same frames.
+1. **Query Rectification & Flat-Field Correction**: The raw 16-bit LWIR frame is undistorted, contrast-normalized (2nd–98th percentile stretch), and paired with a flat-fielded view whose smooth radial lens glow and vignetting are removed via a Huber-fitted polynomial surface. Using IMU attitude and a Copernicus GLO-30 DEM altitude correction (whenever takeoff and local terrain elevations diverge by more than 40 m), viewing rays are projected onto a north-up metric ground grid so the thermal image matches the satellite map in orientation and metric scale.
+2. **Altitude-Adaptive Coarse Retrieval**: At altitudes ≥ 200 m AGL, a Canny edge map of the rectified thermal frame is encoded by a self-supervised CAEVL-MixVPR network and compared against memory-mapped map tile descriptors to retrieve the top-128 candidates. Full-disc gradient-orientation correlation (DSMAC) over rotated and scaled templates injects additional correlation peaks, and multimodal reranking (CFOG + RIFT) fuses structural and phase-congruency scores to select the top `K = 24` candidates. Below 200 m AGL—where the small ground footprint weakens global descriptors—the pipeline switches to finer 1.6 m/px full-disc DSMAC (32 peaks) reranked by CFOG + RIFT alone.
+3. **Multi-Stage Fine Matching Cascade & Hard-Frame Rescue**: Candidates are evaluated in reranked order using epipolar DISK keypoints and a LightGlue matcher fine-tuned on synthetic thermal-to-satellite pairs, stopping at the first verified hit. If primary 1.0× matching does not verify, a progressive rescue cascade widens the search using contrast-enhanced/smoothed views (CLAHE and digital detail enhancement), lower-ranked candidates, four-corner shifted crops for large ground footprints, and gradient-orientation realignment—applying progressively stricter geometric thresholds at every fallback stage.
+4. **3D Satellite-on-DEM Verification & Huber MAP-PnP Pose Estimation**: For every candidate passing 2D matching, the satellite orthomosaic is projected onto the local Copernicus GLO-30 elevation surface from the initial pose estimate and re-matched in camera perspective. A 6-DoF MAP-PnP solver with a robust Huber loss and an IMU attitude prior estimates the final camera pose and WGS84 coordinates. Predictions are accepted only if they pass all six geometric checks (inlier count, reprojection error, 4×4 spatial inlier coverage, altitude consistency, IMU tilt/yaw consistency, and search-radius bounds); otherwise the system abstains (`no_match`).
+5. **Edge Memory & Latency Management**: Logical PyTorch batching (running DISK once on a shared crop, integer-index descriptor gathering, and batched LightGlue quad matching) eliminates transient GPU memory spikes. Five optional CUDA kernels accelerate retrieval search, map rendering, DSMAC gradients/peaks, and phase-congruency reranking (with automatic PyTorch fallbacks), while a 29 s internal soft deadline skips late fallback tiers to prevent frame overruns.
 
-On the Orin, in the real container at 15 W, the run was stopped after 335 of the 440 frames. It scored 874
-points with 0 wrong; the same frames on the workstation gave 900, a statistical tie. Time per image: median
-17.6 s, worst 23.7 s, none over 24 s.
+### Offline Map Preprocessing
 
-Evidence for every number: `submission/results/README.md` (git-ignored, because it holds dev-set data).
-Scripts are named after the report section they back: `submission/scripts/README.md`.
+![Offline Map Preprocessing](docs/assets/preprocessing.png)
 
-## The threshold T (`MIN_INLIERS`): 40 or 29-30?
+Before flight, each target region is converted once on a workstation GPU into a compact, read-only searchable store:
 
-A candidate is accepted only if its homography has at least T inliers. A wrong answer costs -20 points and a
-refusal costs 0, so T trades answers against risk.
-- **T = 40 is the frozen default.** It has given 0 wrong answers in every run.
-- **T around 26-30 answers about 15 % more frames.** It risks about one wrong answer per 440-500 frames.
+- **Multi-GSD Map Pyramid**: High-resolution satellite scenes (e.g., 0.28 m/px GeoTIFFs) are contrast-stretched (2–98%), mosaicked newest-on-top, tiled losslessly (256 px DEFLATE), and built into ×4 to ×256 overviews for fast cropping.
+- **Memory-Mapped Descriptor Store**: Overlapping 256×256 tiles (50% overlap) are rendered across 13 ground sampling distances (0.57–36 m/px), converted to Canny edge maps, encoded into 1024-d CAEVL-MixVPR embeddings, centered per GSD level, L2-normalized, and stored as fp16 memory-mapped arrays indexed by level and WGS84 coordinates.
+- **Auxiliary Inputs**: Copernicus GLO-30 DEM tiles provide 3D terrain geometry for pose verification, and a thermal-domain mean descriptor centers incoming query embeddings at runtime.
 
-| Run (points, wrong answers in brackets) | T = 40 | T = 30 | T = 29 | T chosen elsewhere |
-|---|---|---|---|---|
-| Frozen design, 440 held-out, workstation, every candidate scored | 1228 (0) | 1406 (0) | 1422 (0) | T from the 60 tuning frames: **T = 26** (plateau 22-28), 1442 (1) |
-| Same, 2-fold: T chosen on one half, scored on the other, 20 splits | | | | median 1412 (1); chosen T 24-32 |
-| Frozen design, Orin harness, first 335 held-out frames | 874 (0) | 976 (0) | 992 (0) | 2-fold median 972 (1) |
-| Mid-term image, raw dev set (prior = truth), 500 frames | 760 (0) | 854 (0) | 834 (**1**) | |
+## Key Features
 
-Read it this way:
-- 29-30 gains about 100-200 points per 440 frames over 40.
-- The first wrong answers appear between 26 and 29, depending on the run.
-- One wrong answer costs 20 points, and the final data may behave differently from the dev set.
-- The choice is the team's (the final tests are run on the Jetson). Nothing needs rebuilding either way.
+- **Zero Real Paired Thermal Training Data**: Both the coarse retrieval encoder (CAEVL-MixVPR) and fine matcher (DISK + LightGlue) train purely from satellite imagery, 3D elevation maps, and physics-based synthetic thermal renderings.
+- **3D Terrain-Aware Verification**: Projecting the reference satellite map onto a 3D DEM before MAP-PnP refinement cuts median localization error from 11.96 m (planar homography) to 8.58 m.
+- **High-Precision Abstention**: Six-gate geometric verification and stricter fallback thresholds achieve a 96.2% answer rate with near-zero false positives.
+- **Altitude-Adaptive Retrieval (100–3000 m AGL)**: Automatically transitions between descriptor-plus-correlation retrieval at medium/high altitudes and fine-grid DSMAC below 200 m AGL.
+- **Embedded-First Performance**: Runs completely offline on a 15 W NVIDIA Jetson Orin NX (16 GB) in 9.61 s mean / 28.93 s worst-case latency with 9.49 GiB peak RAM and 0.5 MB fine-stage GPU spike.
+- **Modular Backends**: Pluggable coarse encoders (`caevl`, `mixvpr`, `dinov3`) and fine matchers (`disk_lg`, `xoftr`, `minima_xoftr`, `sp_lg`, `loftr`, `roma`) configurable via JSON overrides without modifying code.
 
-**Test another T without changing the frozen code.** In a *test copy* of `submission/code/`, add:
+## Repository Structure
 
-```json
-{"MIN_INLIERS": 29}
+```text
+thermal-geoloc/
+├── src/thermal_geoloc/       # Core localization package (rectification, coarse retrieval, cascade, DEM PnP, CUDA kernels, server)
+├── scripts/                  # CLI entrypoints (preprocess.py, infer.py, serve.py, check_gpu.py, download_models.py)
+│   └── train/                # Self-supervised & synthetic fine-tuning scripts (CAEVL, DISK, LightGlue, optional Modal runner)
+├── configs/                  # Preset JSON override files (default.json, mixvpr_coarse.json, xoftr_fallback.json)
+├── models/                   # Weight manifest (manifest.json) and setup instructions (README.md)
+├── docker/                   # Standalone Dockerfiles for x86_64 GPUs and NVIDIA Jetson (JetPack 6)
+├── tests/                    # Unit and contract test suite
+└── docs/                     # Technical report, presentation slides, and architecture diagrams (docs/assets/)
 ```
 
-as `code/overrides.json`. `settings.py` loads it at start-up, and the container sees it because it mounts
-`code/`. Never leave that file in the frozen submission unless the team decides to change T.
+## Quickstart
 
-**Or replay any T from a run you already have** (exact for T up to 120; no re-run):
+### 1. Installation
+
+Requires Python 3.10+, PyTorch with CUDA, GDAL/Rasterio, and OpenCV.
 
 ```bash
-python3 submission/scripts/4-4_table_9_threshold_repro.py <harness --out folder> --T 40,30,29
-#   also accepts a diagnose_stages.py frames.csv; --tune <run> picks T on the tuning frames
+pip install -r requirements.txt
+pip install -e .
+
+# Optional: verify GPU visibility and compile custom CUDA kernels for your GPU architecture
+python3 scripts/check_gpu.py
+python3 -m thermal_geoloc.kernels.build
 ```
 
-## Docker setup and tests on the Jetson
+If custom CUDA kernels are not built, the pipeline automatically falls back to pure-PyTorch implementations.
 
-The team image holds only the environment. The harness mounts `code/`, `models/` and `preprocess/` at run
-time, so **code and weight changes need no rebuild**. The frozen changes add no dependencies, so the existing
-`team0000:mid1` image runs them.
+### 2. Model Weights & DEM Setup
 
-1. **Base image** (once; from the organisers' kit, `team_kit/` on the Jetson):
-   ```bash
-   sha256sum uav-geoloc-base_jp6-arm64.tar.gz      # compare with base/published.json
-   docker load -i uav-geoloc-base_jp6-arm64.tar.gz
-   python3 tools/freeze.py --check-base             # prints BASE OK
-   ```
-2. **Assets** (code/XoFTR and models/ are not in git), from `submission/`:
-   ```bash
-   ./setup_assets.sh /home/box/SocialDivine         # fills code/XoFTR, models/dinov3, models/xoftr
-   ```
-3. **Team image** (only when `requirements.txt` changes; needs `docker buildx`):
-   ```bash
-   ./build_image.sh team0000:dev                    # build, GPU check, solution imports + model load
-   ```
-4. **Preprocess and test with the organisers' harness** (15 W mode; one GPU job at a time):
-   ```bash
-   python3 <team_kit>/harness/evaluate.py --image team0000:dev \
-       --code submission/code --models submission/models --preprocess submission/preprocess --run-preprocess \
-       --map <map dir> --dataset <folder with images/ and metadata.csv> [--limit 5]
-   ```
-   `--run-preprocess` runs `code/preprocess` inside the container first. That builds the tile index and writes
-   `sat_means.npz`; on the dev map it takes about 3 min on a workstation GPU. Leave the flag out to reuse
-   `preprocess/`. The run folder gets `score.json`, `results.csv`, `timing.csv`, `runtime_profile.csv` and
-   `serve.stderr.log` (every candidate tried, which is what the T replay reads).
-5. **Freeze** (the submission itself; check `code/overrides.json` is absent first):
-   ```bash
-   python3 <team_kit>/tools/freeze.py submission --image team0000:mid1 --team 0000
-   ```
+Required weights (`caevl.pt`, epipolar `DISK`, and fine-tuned `LightGlue`), optional alternative backend checkpoints, and Copernicus GLO-30 DEM tiles are catalogued in [models/README.md](models/README.md) and [models/manifest.json](models/manifest.json).
 
-Smoke-tested on the Orin, 8 Nov 2026: see "Smoke tests" below.
+```bash
+# Populate and verify weights from a local archive or mirror URL
+python3 scripts/download_models.py --source /path/to/weights_or_url --models-dir models
 
-### Smoke tests (Jetson Orin NX, 15 W, committed code `7367b5d`, image `team0000:mid1`, 8 Nov 2026)
-
-| Test | Result |
-|---|---|
-| Harness with `--run-preprocess`, 5 held-out frames | `code/preprocess` ran in the container in 816 s and wrote `sat_means.npz`. Its tiles and tokens are bit-identical to the mid-term index. Serve: READY in 11.5 s, worst image 18.2 s, peak memory 6.9 GB. |
-| Harness, 6 frames chosen to flip between T = 40 and T = 29, default T = 40 | 2 of 6 answered (the 2 controls), 20 points |
-| Same 6 frames with `code/overrides.json` `{"MIN_INLIERS": 29}` | 6 of 6 answered, 56 points, 0 wrong. The replay of the T = 40 run at T = 29 gives the same 56 points, so the override works in the container. |
-| Unit tests (`submission/tests`) in `~/uav_env` | 9 passed, 1 skipped (it needs the team preprocessor folder, not on this branch) |
-| Native profiling chain (`scripts/jetson_ablations/profile_run.py`), 3 frames | 16.4-18.0 s per image: XoFTR 13.7 s for 16 candidates, crop rendering 2.3-4.1 s, DINOv3 0.11 s |
-
-Not run here: the full 440-frame harness run of the frozen code (that is the final test on the Jetson).
-
-## Early prototype (`geoloc/`)
-
-Tiling, descriptor storage, coarse retrieval and fine coordinate mapping. This is the data-independent
-foundation, not an operational thermal localiser, and not part of the submission.
-
-## Setup and checks
-
-Requires Python 3.10 or newer. From the repository root:
-
-```powershell
-python -m pip install -e ".[dev]"
-python -m pytest -q
-python -m geoloc.demo --config config.yaml --output artifacts/demo
+# Verify existing weights against SHA-256 checksums
+python3 scripts/download_models.py --models-dir models --verify-only
 ```
 
-`make test` and `make demo` provide equivalent shortcuts where Make is installed.
-Installation may access the network; the demo itself performs no downloads.
+Point the runtime to your model directory via `GEOLOC_MODELS=/path/to/models` (defaults to `/data/models`).
 
-The demo writes a synthetic north-up map (`synthetic_map.npz` and its JSON
-georeferencing), a per-cell binary descriptor index, and `summary.json` beneath
-the ignored `artifacts/demo/` directory. It uses random descriptors and reuses
-one tile vector as its query. Success verifies storage, ranking and tile IDs;
-it says nothing about real IR-to-EO accuracy. Repeating the same command opens
-the compatible existing index. Use a new output directory after changing config;
-incompatible indexes are rejected instead of overwritten.
+### 3. Offline Map Preprocessing
 
-## Implementation map
+Index raw satellite GeoTIFFs and DEM tiles into a memory-mapped reference store:
 
-| Module | Responsibility |
-|---|---|
-| `geoloc/config.py` | Validated configuration, log-scale level selection and search radius |
-| `geoloc/geometry.py` | Pixel-centre/metric transforms and final WGS84 conversion |
-| `geoloc/tiling.py` | Tile grid, centre ownership and masked/padded windows |
-| `geoloc/store.py` | Batched fp16 descriptor shards, manifest compatibility and radius loading |
-| `geoloc/retrieve.py` | CPU exact cosine ranking and coverage-aware translation NMS |
-| `geoloc/contracts.py` | North-up nadir output contract and satellite encoder interface |
-| `geoloc/score.py` | Reference sigma, inclusive score boundaries and geodesic error |
-| `geoloc/synthetic.py` | Reproducible synthetic map pixels and validity mask |
+```bash
+python3 scripts/preprocess.py \
+  --map-dir /path/to/satellite_geotiffs \
+  --dem-dir /path/to/copernicus_dem \
+  --out-dir /path/to/ref_store
+# Equivalent console script: thermal-geoloc-preprocess --map-dir ... --dem-dir ... --out-dir ...
+```
 
-See [plan.md](plan.md), especially ADR-012, for the design and
-[WORK_LOG.md](WORK_LOG.md) for completed work, assumptions and pending integration.
+### 4. Batch Inference
 
-## Deployment status
+Run single-frame geo-localization over a directory of thermal frames and metadata:
 
-`Dockerfile` is a scaffold with the synthetic demo as its default command.
-It requires the organisers' actual base image through `JETSON_BASE_IMAGE`.
-The base image, Python compatibility, ARM dependency builds and Jetson execution
-have not been validated. This is not yet the competition submission container.
-Orthorectification, production COG pyramids, model adapters, fine matching,
-verification integration and the final batch entry point remain pending.
+```bash
+python3 scripts/infer.py \
+  --ref-dir /path/to/ref_store \
+  --input-dir /path/to/thermal_frames \
+  --output /path/to/predictions.json
+# Equivalent console script: thermal-geoloc-infer --ref-dir ... --input-dir ... --output ...
+```
+
+Pass `--overrides configs/default.json` (or set `GEOLOC_OVERRIDES`) to customize pipeline parameters.
+
+### 5. Streaming Server
+
+For flight-computer integration, launch the supervised stdin/stdout JSONL localization server (automatically isolates GPU worker state and enforces per-frame timeouts):
+
+```bash
+GEOLOC_PREPROCESS=/path/to/ref_store GEOLOC_MODELS=/path/to/models python3 scripts/serve.py
+# Equivalent console script: thermal-geoloc-serve
+```
+
+### 6. Optional Fine-Tuning
+
+Domain-specific adaptation scripts for the CAEVL coarse encoder, DISK keypoint decoder, and LightGlue matcher (using synthetic thermal pairs rendered from satellite + DEM data) are provided under `scripts/train/`. See [scripts/train/README.md](scripts/train/README.md) for data preparation, local PyTorch training, and optional cloud execution.
+
+### 7. Docker
+
+Standalone containers are provided for workstation GPUs (CUDA 12.8 / PyTorch 2.8) and NVIDIA Jetson Orin (JetPack 6 / `r36`):
+
+```bash
+# x86_64 CUDA workstation
+docker build -f docker/Dockerfile.x86 -t thermal-geoloc:x86 .
+
+# NVIDIA Jetson (arm64 / JetPack 6)
+docker build -f docker/Dockerfile.jetson -t thermal-geoloc:jetson .
+```
+
+### 8. Tests
+
+```bash
+pytest
+```
+
+## Optional Backends & Configuration
+
+Every runtime parameter in `src/thermal_geoloc/settings.py` can be overridden without editing code by setting the `GEOLOC_OVERRIDES` environment variable to a JSON file path (or passing `--overrides` to `scripts/infer.py`). Nested dictionaries support dotted keys (for example, `CASCADE_CONFIG.s1_k` or `KERNELS.render`).
+
+- **Coarse retrieval encoders** (`RETRIEVAL_ENCODER`): `caevl` (default, CAEVL-MixVPR on Canny edges), `mixvpr`, `dinov3`, or `dinov3_canny`.
+- **Fine matchers** (`MATCHER` / `MATCHER2` with `FINE_SCHEDULE`: `cascade`, `two_pass`, or `interleave`): `disk_lg` (default epipolar DISK + LightGlue), `xoftr`, `minima_xoftr`, `sp_lg`, `loftr`, or `roma`.
+- Ready-to-use presets live in [configs/](configs/) (`default.json`, `mixvpr_coarse.json`, `xoftr_fallback.json`).
+
+```bash
+GEOLOC_OVERRIDES=configs/xoftr_fallback.json python3 scripts/infer.py \
+  --ref-dir /path/to/ref_store --input-dir /path/to/thermal_frames --output predictions.json
+```
+
+## Benchmarks
+
+Evaluated on a 400-frame held-out thermal UAV benchmark spanning 100–3000 m AGL over arid terrain (78.5 km² search disc per frame, 5 km search radius) running fully offline on a **15 W NVIDIA Jetson Orin NX (16 GB)**.
+
+| Metric / Stage | Baseline | Final Pipeline | Notes |
+| :--- | :--- | :--- | :--- |
+| **Coarse Retrieval Recall (R@1 / R@24)** | 9.4% / 62.6% (DINOv3 ViT-L, centred) | **83.6% / 96.6%** | CAEVL-MixVPR + Full-Disc DSMAC + CFOG/RIFT reranking |
+| **Fine Matcher Oracle Availability** | 62.8% (XoFTR fp16, 709–1270 ms/cand) | **89.5%** (497 med. inliers, 225 ms/cand) | Epipolar DISK + fine-tuned LightGlue on ground-truth tile |
+| **Median Localization Error** | 11.96 m (homography) / 9.88 m (flat PnP) | **8.58 m** | 3D Copernicus GLO-30 DEM projection + Huber MAP-PnP |
+| **Low-Altitude Availability (< 200 m AGL)** | 77.6% (standard branch) | **100.0%** | 1.6 m/px DSMAC (32 peaks) + CFOG/RIFT, 0 false positives |
+| **End-to-End Reliability** | — | **96.2% answer rate** | Near-zero false positives (1 wrong in 500 frames; 0 in edge run) |
+| **Edge Inference Latency (Orin NX 15 W)** | 28.40 s mean / 74.20 s max | **9.61 s mean / 28.93 s max** | 4.67 s coarse + 4.86 s fine; 0 timeouts or restarts |
+| **Edge Memory Footprint (Orin NX 15 W)** | 14.80 GiB peak RAM / 848 MB GPU spike | **9.49 GiB peak RAM / 0.5 MB spike** | Logical PyTorch batching + 5 custom CUDA kernels |
+| **Offline Map Preprocessing (16 GB GPU)** | — | **~10 min / ~4.8 GB store** | 13 GSD levels (0.57–36 m/px), fp16 memory-mapped descriptors |
+
+**Table explanation:** Each row isolates a core subsystem or deployment constraint measured on the same held-out evaluation split (`Baseline` vs `Final Pipeline`). Coarse recall (`R@1`, `R@24`) measures whether the ground-truth map tile ranks in the top 1 or top 24 candidates before fine matching; fine matcher oracle availability measures verified match rate given the true tile at a uniform 30-inlier gate; median localization error compares planar homography, flat-ground PnP, and 3D DEM-backed MAP-PnP; edge latency and memory are end-to-end wall-clock and peak unified-memory figures on a 15 W Jetson Orin NX. Takeaway: combining self-supervised edge retrieval, full-disc correlation, synthetic fine-tuned local matching, and 3D terrain verification delivers sub-9 m median accuracy and 96.2% coverage under a strict 30 s embedded budget.
+
+## Documentation
+
+- [Technical Report](docs/technical_report.pdf) — full methodology, synthetic training procedure, ablation studies, and embedded optimization analysis
+- [Presentation Slides](docs/presentation_slides.pdf) — concise visual overview of the pipeline, design choices, and edge deployment results
+
+## License & Acknowledgments
+
+Released under the [Apache License 2.0](LICENSE).
+
+This project builds on and gratefully acknowledges the following open-source methods and datasets:
+
+- [DISK](https://github.com/cvlab-epfl/disk) (Tyszkiewicz et al., NeurIPS 2020) — local keypoint detection and description
+- [LightGlue](https://github.com/cvlab-epfl/LightGlue) (Lindenberger et al., ICCV 2023) — fast transformer-based feature matching
+- [CAEVL](https://arxiv.org/abs/2512.02737) (Amadei et al., WACV 2026) & [MixVPR](https://github.com/amaralibey/MixVPR) (Ali-bey et al., WACV 2023) — self-supervised visual geo-localization
+- [MINIMA](https://github.com/LSXI7/MINIMA) — cross-modal image matching models (optional backends; see vendored license under `src/thermal_geoloc/minima/`)
+- [Copernicus GLO-30 DEM](https://doi.org/10.5270/ESA-c5d3d65) (European Space Agency) — global 30 m digital elevation model

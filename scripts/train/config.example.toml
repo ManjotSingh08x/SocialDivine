@@ -1,0 +1,215 @@
+# Unified training pipeline configuration example.
+# Copy to config.toml and customize paths/regions for your training run.
+# Merge precedence: settings.py defaults -> hardware preset -> config.toml -> CLI overrides.
+
+[run]
+run_name = "thermal_geoloc_train_v1"
+# Hardware preset: "auto" | "single_gpu" | "multi_gpu_4" | "large_1gpu" | "multi_gpu_8" | "smoke_cpu"
+preset = "auto"
+seed = 42
+map_dir = "/path/to/satellite_map"
+dem_dir = "/path/to/dem"
+work_dir = "/path/to/work_dir"
+models_dir = "/path/to/models"
+
+# ---------------------------------------------------------------------------
+# Geographic include/exclude boundaries and buffered spatial validation split
+# ---------------------------------------------------------------------------
+[geo]
+# Spatial validation block size and fraction (separated by a safety buffer >= crop footprint radius).
+val_block_km = 18.0
+val_fraction = 0.10
+val_seed = 42
+
+# Optional CSV file(s) of held-out frames whose search discs must be excluded:
+# r_m = exclude_frame_base_radius_m + alt_m * tan(exclude_frame_tan_fov_deg) + exclude_frame_margin_m + footprint_radius_m
+exclude_frames_csv = []
+exclude_frame_base_radius_m = 5500.0
+exclude_frame_tan_fov_deg = 45.0
+exclude_frame_margin_m = 500.0
+
+# Optional include regions (leave commented / empty to train across all scenes in map_dir).
+# [[geo.include_bboxes]]
+# name = "region_a"
+# bbox = [10.0, 45.0, 12.0, 47.0]  # [west, south, east, north] WGS84 degrees
+# buffer_km = 0.0
+
+# Optional exclude regions (every exclude bbox is strictly expanded by buffer_km + crop footprint radius).
+# [[geo.exclude_bboxes]]
+# name = "heldout_eval_zone"
+# bbox = [10.5, 45.5, 10.9, 45.9]  # [west, south, east, north] WGS84 degrees
+# buffer_km = 6.0
+
+# ---------------------------------------------------------------------------
+# Data preparation, DEM mosaic, spatial anchors, and zero-GeoTIFF shard cache
+# ---------------------------------------------------------------------------
+[data_prep]
+gsd_levels = [0.57, 0.8, 1.13, 1.6, 2.26, 3.2, 4.5, 6.4, 9.0, 12.8, 18.0, 25.6, 36.0]
+pyramid_factors = [4, 8, 16, 32, 64, 128, 256]
+cell_spacing_m = 250.0
+min_valid_fine = 0.92
+min_valid_coarse = 0.60
+min_edge_density = 0.006
+max_cloud_bright_frac = 0.25
+max_open_files = 32
+gdal_cache_mb = 128
+num_prep_workers = 8
+# "shard_cache" (default): pre-extract raw (sat, valid, dem_rel) patches for zero random GeoTIFF reads on GPU.
+# "streaming": render directly from pyramids/GeoTIFFs on the fly.
+storage_mode = "shard_cache"
+shard_cache_gb = 64.0
+shard_size = 512
+shard_target_count = 40000
+shard_patch_px = 512
+use_shm_if_fits_gb = 8.0
+copy_maps = true
+region_cluster_gap_km = 25.0
+dem_mosaic_res_m = 30.0
+anchor_eval_gsd_m = 6.4
+
+# ---------------------------------------------------------------------------
+# Procedural, hardware-agnostic 3D DEM perspective & LWIR thermal simulation
+# ---------------------------------------------------------------------------
+[physics]
+alt_min_m = 100.0
+alt_max_m = 3000.0
+alt_high_boost_prob = 0.35
+alt_low_boost_prob = 0.20
+roll_nominal_std_deg = 4.0
+pitch_nominal_std_deg = 3.0
+steep_bank_prob = 0.25
+steep_bank_range_deg = [12.0, 22.0]
+yaw_err_coarse_deg = 25.0
+yaw_err_fine_deg = 6.0
+yaw_storm_prob = 0.15
+yaw_storm_deg = 22.0
+# Sensor profiles: [width_px, height_px, hfov_min_deg, hfov_max_deg]
+camera_profiles = [
+  [320, 256, 45.0, 76.0],
+  [640, 512, 45.0, 76.0],
+]
+use_dem_raymarch = true
+dem_solar_heating = true
+dem_lapse_rate = true
+atm_beta_range_km = [0.02, 0.35]
+narcissus_quartic_prob = 0.75
+polarity_flip_prob = 0.45
+local_polarity_prob = 0.35
+prnu_stripe_prob = 0.65
+dead_pixel_frac = 0.0005
+partial_cloud_prob = 0.18
+partial_cloud_area_range = [0.10, 0.45]
+thin_haze_prob = 0.25
+airframe_strut_prob = 0.10
+cloud_pos_max_alpha = 0.15
+cloud_occ_min_alpha = 0.95
+lg_neg_pair_prob = 0.05
+lg_hard_distractor_frac = 1.0
+lg_neg_loss_weight = 0.40
+
+# ---------------------------------------------------------------------------
+# Coarse retrieval: CAEVL CNN (Stage 1 AE -> Stage 2 VICRegL)
+# ---------------------------------------------------------------------------
+[caevl]
+stage1_epochs = 30
+stage2_epochs = 40
+batch_size_ae = 64
+batch_size_vicregl = 64
+lr_ae = 0.001
+lr_vicregl = 0.0003
+warmup_epochs = 3
+weight_decay = 0.01
+exclude_bias_norm_wd = true
+grad_clip = 1.0
+alpha_global = 0.75
+local_proj_dim = 512
+canny_tile = [70, 200]
+canny_query_low_range = [20, 50]
+canny_query_high_range = [70, 140]
+query_blur_range = [0.5, 1.5]
+shift_px = 64
+scale_range = [0.75, 1.35]
+dinov2_local_path = ""
+resnet50_local_path = ""
+num_workers = 6
+
+# ---------------------------------------------------------------------------
+# Coarse retrieval: MixVPR (Stage 1 AE -> Stage 2 VICRegL)
+# ---------------------------------------------------------------------------
+[mixvpr]
+stage1_epochs = 25
+stage2_epochs = 35
+batch_size_ae = 64
+batch_size_vicregl = 64
+lr_ae = 0.0005
+lr_vicregl = 0.0002
+warmup_epochs = 3
+weight_decay = 0.01
+exclude_bias_norm_wd = true
+grad_clip = 1.0
+alpha_global = 0.75
+local_proj_dim = 512
+canny_tile = [70, 200]
+canny_query_low_range = [20, 50]
+canny_query_high_range = [70, 140]
+query_blur_range = [0.5, 1.5]
+shift_px = 64
+scale_range = [0.75, 1.35]
+dinov2_local_path = ""
+resnet50_local_path = ""
+num_workers = 6
+
+# ---------------------------------------------------------------------------
+# Fine local features: DISK (path_up decoder-only default | full)
+# ---------------------------------------------------------------------------
+[disk]
+init_weights = "epipolar"
+trainable_scope = "path_up"
+max_kp_train = 1536
+max_pos = 768
+tau = 0.05
+eps_px = 4.0
+det_distill_weight = 1.0
+batch_size = 8
+lr_decoder = 0.0001
+lr_encoder = 0.00002
+warmup_steps = 500
+steps = 30000
+val_every_steps = 2000
+views = ["raw", "ff_clahe", "ff_dde", "ff"]
+pass2_frac = 0.40
+crop_buckets = [512, 640, 768]
+valid_margin_px = 3
+num_workers = 6
+
+# ---------------------------------------------------------------------------
+# Fine cross-modal matcher: LightGlue
+# ---------------------------------------------------------------------------
+[lightglue]
+init_weights = "disk_lightglue"
+max_kp_train = 1536
+max_kp_val = 2048
+th_pos_px = 3.0
+th_neg_px = 5.0
+conf_weight = 1.0
+batch_size = 16
+lr = 0.0001
+warmup_steps = 1500
+steps = 60000
+val_every_steps = 2500
+val_max_hard_neg_fa = 0.01
+val_max_cloud_neg_fa = 0.01
+pass2_frac = 0.40
+subpixel_pass2 = true
+valid_margin_px = 3
+views = ["raw", "ff_clahe", "ff_dde", "ff"]
+crop_buckets = [512, 640, 768]
+num_workers = 6
+
+# ---------------------------------------------------------------------------
+# Local checkpoint retention
+# ---------------------------------------------------------------------------
+[checkpoint]
+save_every_steps = 1000
+milestone_every_steps = 10000
+keep_last_n = 3

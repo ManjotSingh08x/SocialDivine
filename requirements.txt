@@ -1,17 +1,16 @@
-# Laptop-side Python environment for the whole repo (analysis + tests). Set up once from the repo root:
-#   uv venv --python 3.10 .venv && uv pip install -r requirements.txt
--r pipemon/analysis/requirements.txt
--r random-input-profile/analysis/requirements.txt
--r tile-compression/analysis/requirements.txt
-pytest
-# CFOG / RIFT reference matchers (coarse-retrieval-explore/fusion_sweep/handcrafted_ref.py)
-scipy
-# outlier viewer notebook (coarse-retrieval-explore/fusion_sweep/outliers.ipynb)
-ipywidgets
-# STHN fine-matching baseline (coarse-retrieval-explore/fine_sweep/sthn.py)
-kornia
-scikit-image
-yacs
-einops
-loguru
-modal
+# Runtime Python dependencies for Thermal-GeoLoc.
+# Install platform-appropriate PyTorch / torchvision CUDA wheels separately
+# (e.g. PyTorch cu128 on x86_64 or NVIDIA JetPack 6 PyTorch wheels on Jetson arm64)
+# so pip does not overwrite GPU-accelerated PyTorch builds.
+numpy>=1.24,<2
+opencv-contrib-python-headless>=4.8
+scipy>=1.11
+rasterio>=1.3
+pyproj>=3.6
+transformers>=4.40
+safetensors>=0.4
+einops>=0.7
+yacs>=0.1.8
+loguru>=0.7
+Pillow>=10.0
+kornia>=0.4.1

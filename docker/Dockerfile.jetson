@@ -1,0 +1,77 @@
+# Standalone NVIDIA Jetson arm64 Docker image for Thermal-GeoLoc (JetPack 6 / L4T r36).
+#
+# Build on a Jetson Orin (or arm64 builder) from the repository root:
+#   docker build -f docker/Dockerfile.jetson -t thermal-geoloc:jetson .
+#
+# Build with precompiled sm_87 CUDA extensions:
+#   docker build -f docker/Dockerfile.jetson --build-arg BUILD_CUDA_KERNELS=1 -t thermal-geoloc:jetson .
+#
+# Override the JetPack 6 PyTorch base image if using a different L4T r36 release:
+#   docker build -f docker/Dockerfile.jetson --build-arg BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0 -t thermal-geoloc:jetson .
+
+ARG BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0
+FROM ${BASE_IMAGE}
+
+ARG BUILD_CUDA_KERNELS=0
+ENV DEBIAN_FRONTEND=noninteractive \
+    TORCH_CUDA_ARCH_LIST="8.7" \
+    PIP_NO_CACHE_DIR=1
+
+# System libraries for rasterio/GDAL, OpenCV/OpenGL, OpenBLAS, and CUDA extension builds
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ninja-build \
+        libgdal-dev \
+        gdal-bin \
+        libgl1 \
+        libglib2.0-0 \
+        libopenblas0 \
+        libgomp1 \
+        libjpeg-turbo8 \
+        libpng16-16 \
+        libexpat1 \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Pin preinstalled Jetson PyTorch, torchvision, and NumPy so pip keeps the arm64 GPU wheels
+RUN mkdir -p /opt/thermal-geoloc && python3 -c "import importlib.metadata as m; \
+lines = []
+for p in ('torch', 'torchvision', 'numpy'):
+    try:
+        lines.append(f'{p}=={m.version(p)}')
+    except m.PackageNotFoundError:
+        pass
+print('\n'.join(lines))" > /opt/thermal-geoloc/constraints.txt
+ENV PIP_CONSTRAINT=/opt/thermal-geoloc/constraints.txt
+
+COPY requirements.txt pyproject.toml ./
+RUN pip3 install --no-cache-dir -r requirements.txt
+
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY configs/ ./configs/
+COPY models/manifest.json models/README.md ./models/
+
+RUN pip3 install --no-cache-dir --no-deps -e .
+
+# Optional: compile sm_87 CUDA extensions (can also be run on-device at container start)
+RUN if [ "${BUILD_CUDA_KERNELS}" = "1" ]; then \
+        python3 -m thermal_geoloc.kernels.build; \
+    fi
+
+# Offline-safe runtime defaults and deterministic single-thread BLAS/OpenMP caps for Orin
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    PYTHONUNBUFFERED=1 \
+    GEOLOC_MODELS=/data/models \
+    HF_HOME=/data/models/hf \
+    TORCH_HOME=/data/models/torch
+
+CMD ["python3", "scripts/check_gpu.py"]
