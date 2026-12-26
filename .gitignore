@@ -65,6 +65,7 @@ artifacts/
 engines/
 trt_cache/
 wandb/
+wandb-tests/
 mlruns/
 lightning_logs/
 tensorboard/
