@@ -64,7 +64,6 @@ weights/
 artifacts/
 engines/
 trt_cache/
-wandb/
 mlruns/
 lightning_logs/
 tensorboard/
