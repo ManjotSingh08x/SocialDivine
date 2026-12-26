@@ -75,6 +75,7 @@ for _p in (_REPO_ROOT, _SUBMISSION_CODE):
 from sd.disklg import DiskLG, fill_invalid, refine_keypoints_parabolic  # noqa: E402
 from sd.disklg.detector import heatmap_to_keypoints  # noqa: E402
 from sd.disklg.disk import DISK  # noqa: E402
+from sd.disklg.nms import nms2d  # noqa: E402
 from sd.disklg.lightglue import (  # noqa: E402
     Attention as LGAttention,
     LightGlue,
@@ -276,6 +277,8 @@ def _native_dtype_attention_forward(
         q_c = q.to(dtype=target_dtype).contiguous()
         k_c = k.to(dtype=target_dtype).contiguous()
         v_c = v.to(dtype=target_dtype).contiguous()
+        if mask is not None and mask.stride(-1) != 1:
+            mask = mask.contiguous()
         out = F.scaled_dot_product_attention(q_c, k_c, v_c, attn_mask=mask)
         if out.dtype != v.dtype:
             out = out.to(dtype=v.dtype)
@@ -428,14 +431,14 @@ def _to_rgb3_tensor(img: np.ndarray, mask: np.ndarray, device: torch.device) -> 
 
 
 def _group_spatial_buckets(
-    tensors: Sequence[torch.Tensor],
+    shapes: Sequence[Tuple[int, int]],
     max_pad_ratio: float = 1.10,
     max_batch: int = 8,
 ) -> List[List[int]]:
-    n = len(tensors)
+    n = len(shapes)
     if n == 0:
         return []
-    dims = [(int(t.shape[-2]), int(t.shape[-1])) for t in tensors]
+    dims = [(int(s[0]), int(s[1])) for s in shapes]
     order = sorted(range(n), key=lambda i: (dims[i][0] * dims[i][1], dims[i][0], dims[i][1]), reverse=True)
     groups: List[List[int]] = []
     for idx in order:
@@ -469,6 +472,9 @@ def extract_disk_batch(
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
+    pre_eroded_masks: Optional[Sequence[Optional[np.ndarray]]] = None,
+    max_bucket_batch: int = 8,
+    pre_filled: bool = False,
 ) -> List[Dict[str, torch.Tensor]]:
     """Production-parity frozen DISK extraction with 3 px valid-mask erosion & Pass-2 subpixel refinement.
 
@@ -479,57 +485,90 @@ def extract_disk_batch(
     if n == 0:
         return []
 
-    tensors = [_to_rgb3_tensor(im, mk, device) for im, mk in zip(imgs, masks)]
-    groups = _group_spatial_buckets(tensors, max_pad_ratio=1.10)
+    filled_imgs = (
+        [np.asarray(im, dtype=np.float32) for im in imgs]
+        if pre_filled
+        else [fill_invalid(im, mk) for im, mk in zip(imgs, masks)]
+    )
+    eroded_masks = [
+        pre_eroded_masks[i]
+        if (pre_eroded_masks is not None and pre_eroded_masks[i] is not None)
+        else _erode_mask_np(masks[i], valid_margin_px)
+        for i in range(n)
+    ]
+    shapes = [(int(im.shape[0]), int(im.shape[1])) for im in filled_imgs]
+    groups = _group_spatial_buckets(shapes, max_pad_ratio=1.10, max_batch=int(max_bucket_batch))
     feats: List[Optional[Dict[str, torch.Tensor]]] = [None] * n
+    use_cl = device.type == "cuda"
 
     for grp in groups:
-        max_h = max(int(tensors[i].shape[-2]) for i in grp)
-        max_w = max(int(tensors[i].shape[-1]) for i in grp)
+        b_g = len(grp)
+        max_h = max(shapes[i][0] for i in grp)
+        max_w = max(shapes[i][1] for i in grp)
         ph_tot = ((max_h + 15) // 16) * 16
         pw_tot = ((max_w + 15) // 16) * 16
-        padded = []
-        for i in grp:
-            t = tensors[i]
-            h, w = int(t.shape[-2]), int(t.shape[-1])
-            pr, pb = pw_tot - w, ph_tot - h
-            if pr > 0 or pb > 0:
-                t = F.pad(t, (0, pr, 0, pb), mode="constant", value=0.0)
-            padded.append(t)
-        xb = torch.stack(padded, dim=0)
+
+        # Pack whole spatial bucket into a single contiguous H2D copy
+        canvas = np.zeros((b_g, ph_tot, pw_tot), dtype=np.float32)
+        mcanvas = np.zeros((b_g, ph_tot, pw_tot), dtype=bool)
+        for slot, orig_i in enumerate(grp):
+            h, w = shapes[orig_i]
+            canvas[slot, :h, :w] = filled_imgs[orig_i]
+            mcanvas[slot, :h, :w] = eroded_masks[orig_i]
+
+        xb_1 = torch.from_numpy(canvas).to(device, non_blocking=True)
+        xb = xb_1.unsqueeze(1).expand(-1, 3, -1, -1)
+        xb = xb.contiguous(memory_format=torch.channels_last) if use_cl else xb.contiguous()
+        mb = torch.from_numpy(mcanvas).to(device, non_blocking=True)
+
         with _amp_context(amp_enabled, amp_dtype, device):
             heat_b, desc_b = disk.heatmap_and_dense_descriptors(xb)
 
+        # Mask padded right/bottom margins before single batched 5x5 NMS + topk (zero nonzero syncs)
+        heat_f = heat_b.float()
         for slot, orig_i in enumerate(grp):
-            h, w = int(tensors[orig_i].shape[-2]), int(tensors[orig_i].shape[-1])
-            det = heat_b[slot : slot + 1, :, :h, :w].float()
-            desc = desc_b[slot : slot + 1, :, :h, :w]
-            k = heatmap_to_keypoints(det, n=int(max_kp), window_size=5, score_threshold=0.0)[0]
-            xy = k.xys.float()
-            subpx = bool(subpixel_flags[orig_i])
-            if subpx and len(xy) > 0:
-                xy = refine_keypoints_parabolic(det[0, 0], xy)
-            sc = k.detection_logp.float()
+            h, w = shapes[orig_i]
+            if h < ph_tot:
+                heat_f[slot, :, h:, :] = -1e9
+            if w < pw_tot:
+                heat_f[slot, :, :, w:] = -1e9
 
-            if len(xy) == 0:
+        nms_mask = nms2d(heat_f, (5, 5), mask_only=True).squeeze(1)
+        h2d = heat_f.squeeze(1)
+        neg_fill = torch.full_like(h2d, -1e9)
+        scores_masked = torch.where(nms_mask & (h2d > 0.0), h2d, neg_fill)
+        k_top = min(int(max_kp), ph_tot * pw_tot)
+        vals_b, flat_b = torch.topk(scores_masked.flatten(1), k=k_top, dim=1, sorted=False)
+        xs_b = (flat_b % pw_tot).float()
+        ys_b = torch.div(flat_b, pw_tot, rounding_mode="floor").float()
+        valid_b = vals_b > 0.0
+
+        for slot, orig_i in enumerate(grp):
+            h, w = shapes[orig_i]
+            vk = valid_b[slot]
+            xy = torch.stack([xs_b[slot][vk], ys_b[slot][vk]], dim=-1)
+            sc = vals_b[slot][vk]
+            subpx = bool(subpixel_flags[orig_i])
+            if subpx and xy.shape[0] > 0:
+                xy = refine_keypoints_parabolic(h2d[slot, :h, :w], xy)
+
+            if xy.shape[0] == 0:
                 d = torch.zeros((0, 128), device=device, dtype=torch.float32)
             elif not subpx:
-                ix = k.xys[:, 0].long().clamp(0, w - 1)
-                iy = k.xys[:, 1].long().clamp(0, h - 1)
-                d = F.normalize(desc[0, :, iy, ix].T.float(), dim=-1)
+                ix = xy[:, 0].long().clamp(0, w - 1)
+                iy = xy[:, 1].long().clamp(0, h - 1)
+                d = F.normalize(desc_b[slot, :, iy, ix].T.float(), dim=-1)
             else:
                 wh = torch.tensor([max(1, w - 1), max(1, h - 1)], device=device, dtype=torch.float32)
                 kn = 2.0 * xy / wh - 1.0
-                d_s = F.grid_sample(desc.float(), kn[None, None], mode="bilinear", align_corners=True)
+                d_s = F.grid_sample(desc_b[slot : slot + 1, :, :h, :w].float(), kn[None, None], mode="bilinear", align_corners=True)
                 d = F.normalize(d_s[0, :, 0].T, dim=-1)
 
             # Apply production 3 px eroded valid footprint mask (retaining internal cloud/strut keypoints!)
-            m_er = _erode_mask_np(masks[orig_i], valid_margin_px)
-            m_t = torch.from_numpy(np.ascontiguousarray(m_er)).to(device)
-            if len(xy) > 0:
+            if xy.shape[0] > 0:
                 ix_f = xy[:, 0].round().long().clamp(0, w - 1)
                 iy_f = xy[:, 1].round().long().clamp(0, h - 1)
-                keep = m_t[iy_f, ix_f]
+                keep = mb[slot, iy_f, ix_f]
                 xy = xy[keep]
                 sc = sc[keep]
                 d = d[keep]
@@ -694,6 +733,166 @@ def gt_assignment_3d(
     return m0, m1
 
 
+def _sample_corr_map_np(
+    corr_hw2: np.ndarray,
+    pts_np: np.ndarray,
+    max_corner_jump_px: float = 4.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    n = int(pts_np.shape[0])
+    if n == 0:
+        return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=bool)
+    h, w = int(corr_hw2.shape[0]), int(corr_hw2.shape[1])
+    x = pts_np[:, 0].astype(np.float32, copy=False)
+    y = pts_np[:, 1].astype(np.float32, copy=False)
+    in_bounds = (x >= 0.0) & (x <= float(w - 1)) & (y >= 0.0) & (y <= float(h - 1))
+
+    x0 = np.clip(np.floor(x).astype(np.int64), 0, w - 1)
+    y0 = np.clip(np.floor(y).astype(np.int64), 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    wx = np.clip(x - x0.astype(np.float32), 0.0, 1.0)[:, None]
+    wy = np.clip(y - y0.astype(np.float32), 0.0, 1.0)[:, None]
+
+    c00 = corr_hw2[y0, x0]
+    c01 = corr_hw2[y0, x1]
+    c10 = corr_hw2[y1, x0]
+    c11 = corr_hw2[y1, x1]
+    corners = np.stack([c00, c01, c10, c11], axis=1)
+    all_fin = np.isfinite(corners).all(axis=(1, 2))
+    c_safe = np.where(all_fin[:, None, None], corners, np.float32(0.0))
+    span = c_safe.max(axis=1) - c_safe.min(axis=1)
+    smooth = (span[:, 0] <= float(max_corner_jump_px)) & (span[:, 1] <= float(max_corner_jump_px))
+    valid = in_bounds & all_fin & smooth
+
+    top = (np.float32(1.0) - wx) * c_safe[:, 0] + wx * c_safe[:, 1]
+    bot = (np.float32(1.0) - wx) * c_safe[:, 2] + wx * c_safe[:, 3]
+    proj = ((np.float32(1.0) - wy) * top + wy * bot).astype(np.float32)
+    return proj, valid
+
+
+def _on_valid_np(pts_np: np.ndarray, mask_np: np.ndarray) -> np.ndarray:
+    if len(pts_np) == 0:
+        return np.zeros((0,), dtype=bool)
+    h, w = int(mask_np.shape[0]), int(mask_np.shape[1])
+    xy = np.rint(pts_np).astype(np.int64)
+    ok = (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+    xc = np.clip(xy[:, 0], 0, w - 1)
+    yc = np.clip(xy[:, 1], 0, h - 1)
+    return ok & mask_np[yc, xc]
+
+
+@torch.no_grad()
+def gt_assignment_3d_batch(
+    kp0_pad: torch.Tensor,
+    kp1_pad: torch.Tensor,
+    kp0_cpu_t: torch.Tensor,
+    kp1_cpu_t: torch.Tensor,
+    m_lens: Sequence[int],
+    n_lens: Sequence[int],
+    pairs: Sequence[FinePair],
+    th_pos: float = 3.0,
+    th_neg: float = 5.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact batched 3D GT assignment: CPU keypoint-only corr sampling + single batched GPU cdist."""
+    dev = kp0_pad.device
+    b, m_pad = int(kp0_pad.shape[0]), int(kp0_pad.shape[1])
+    n_pad = int(kp1_pad.shape[1])
+    kp0_cpu = kp0_cpu_t.numpy()
+    kp1_cpu = kp1_cpu_t.numpy()
+
+    p01_b = np.zeros((b, m_pad, 2), dtype=np.float32)
+    p10_b = np.zeros((b, n_pad, 2), dtype=np.float32)
+    ok01_b = np.zeros((b, m_pad), dtype=bool)
+    ok10_b = np.zeros((b, n_pad), dtype=bool)
+    is_pos0_b = np.zeros((b, m_pad), dtype=bool)
+    is_occ0_b = np.zeros((b, m_pad), dtype=bool)
+    p10_occ0_b = np.zeros((b, n_pad), dtype=bool)
+    p10_ign0_b = np.zeros((b, n_pad), dtype=bool)
+    p10_pos0_b = np.zeros((b, n_pad), dtype=bool)
+    is_neg_b = np.zeros((b,), dtype=bool)
+
+    for i, pair in enumerate(pairs):
+        ml, nl = int(m_lens[i]), int(n_lens[i])
+        if bool(pair.meta.get("is_negative", False)) or ml == 0 or nl == 0:
+            is_neg_b[i] = True
+            continue
+        k0n = kp0_cpu[i, :ml]
+        k1n = kp1_cpu[i, :nl]
+        vpos0 = _on_valid_np(k0n, pair.vis_pos0)
+        vocc0 = _on_valid_np(k0n, pair.vis_occ0)
+        is_pos0_b[i, :ml] = vpos0 & (~vocc0)
+        is_occ0_b[i, :ml] = vocc0
+
+        p01, o01_raw = _sample_corr_map_np(pair.corr_0to1, k0n)
+        p01_fin = np.where(o01_raw[:, None], p01, np.float32(0.0))
+        o01 = o01_raw & _on_valid_np(p01_fin, pair.mask1)
+        p01_b[i, :ml] = np.where(o01[:, None], p01_fin, np.float32(0.0))
+        ok01_b[i, :ml] = o01
+
+        p10, o10_raw = _sample_corr_map_np(pair.corr_1to0, k1n)
+        p10_fin = np.where(o10_raw[:, None], p10, np.float32(0.0))
+        o10 = o10_raw & _on_valid_np(p10_fin, pair.mask0)
+        p10_b[i, :nl] = np.where(o10[:, None], p10_fin, np.float32(0.0))
+        ok10_b[i, :nl] = o10
+
+        h_occ = o10 & _on_valid_np(p10_fin, pair.vis_occ0)
+        h_pos = o10 & _on_valid_np(p10_fin, pair.vis_pos0) & (~h_occ)
+        vis_ign0_np = pair.meta.get("vis_ignore0")
+        if vis_ign0_np is not None:
+            h_ign = o10 & _on_valid_np(p10_fin, vis_ign0_np) & (~h_occ)
+        else:
+            h_ign = o10 & _on_valid_np(p10_fin, pair.mask0) & (~h_pos) & (~h_occ)
+        p10_occ0_b[i, :nl] = h_occ
+        p10_pos0_b[i, :nl] = h_pos
+        p10_ign0_b[i, :nl] = h_ign
+
+    p01_t = torch.from_numpy(p01_b).to(dev, non_blocking=True)
+    p10_t = torch.from_numpy(p10_b).to(dev, non_blocking=True)
+    ok01_t = torch.from_numpy(ok01_b).to(dev, non_blocking=True)
+    ok10_t = torch.from_numpy(ok10_b).to(dev, non_blocking=True)
+    is_pos0_t = torch.from_numpy(is_pos0_b).to(dev, non_blocking=True)
+    is_occ0_t = torch.from_numpy(is_occ0_b).to(dev, non_blocking=True)
+    p10_occ0_t = torch.from_numpy(p10_occ0_b).to(dev, non_blocking=True)
+    p10_ign0_t = torch.from_numpy(p10_ign0_b).to(dev, non_blocking=True)
+    p10_pos0_t = torch.from_numpy(p10_pos0_b).to(dev, non_blocking=True)
+    is_neg_t = torch.from_numpy(is_neg_b).to(dev, non_blocking=True)
+
+    v0_len = torch.arange(m_pad, device=dev)[None, :] < torch.tensor(m_lens, device=dev, dtype=torch.long)[:, None]
+    v1_len = torch.arange(n_pad, device=dev)[None, :] < torch.tensor(n_lens, device=dev, dtype=torch.long)[:, None]
+
+    inf_v = torch.tensor(float("inf"), device=dev, dtype=torch.float32)
+    d01 = torch.cdist(p01_t, kp1_pad.float())
+    d01 = torch.where(ok01_t[:, :, None] & v1_len[:, None, :], d01, inf_v)
+    d10 = torch.cdist(kp0_pad.float(), p10_t)
+    d10 = torch.where(v0_len[:, :, None] & ok10_t[:, None, :], d10, inf_v)
+    d = torch.maximum(d01, d10)
+
+    dmin0, nn0 = d.min(dim=2)
+    dmin1, nn1 = d.min(dim=1)
+    ar0 = torch.arange(m_pad, device=dev)[None, :].expand(b, m_pad)
+    mutual = nn1.gather(1, nn0) == ar0
+
+    pos = is_pos0_t & ok01_t & mutual & (dmin0 <= float(th_pos)) & p10_pos0_t.gather(1, nn0) & (~is_neg_t[:, None])
+    g0 = torch.full((b, m_pad), -2, dtype=torch.long, device=dev)
+    g1 = torch.full((b, n_pad), -2, dtype=torch.long, device=dev)
+    g0 = torch.where(pos, nn0, g0)
+    b_idx, m_idx = torch.nonzero(pos, as_tuple=True)
+    g1[b_idx, nn0[b_idx, m_idx]] = m_idx
+
+    neg0_clear = is_pos0_t & (~pos) & ((~ok01_t) | (dmin0 > float(th_neg)))
+    g0 = torch.where(neg0_clear | is_occ0_t, torch.full_like(g0, -1), g0)
+
+    neg1_clear = (g1 < 0) & (~p10_ign0_t) & (~p10_occ0_t) & ((~ok10_t) | (dmin1 > float(th_neg)))
+    g1 = torch.where((neg1_clear | p10_occ0_t) & v1_len, torch.full_like(g1, -1), g1)
+    g1 = torch.where(p10_ign0_t & v1_len, torch.full_like(g1, -2), g1)
+
+    g0 = torch.where(is_neg_t[:, None] & v0_len, torch.full_like(g0, -1), g0)
+    g1 = torch.where(is_neg_t[:, None] & v1_len, torch.full_like(g1, -1), g1)
+    g0 = torch.where(v0_len, g0, torch.full_like(g0, -2))
+    g1 = torch.where(v1_len, g1, torch.full_like(g1, -2))
+    return g0, g1, is_neg_t
+
+
 # ---- Batched 9-Layer Deep-Supervised Forward & Loss (Native bf16/fp16/fp32) ----------------------
 
 def _pad_feats(fs: Sequence[Dict[str, torch.Tensor]], key: str, n: int, fill: float = 0.0) -> torch.Tensor:
@@ -728,9 +927,10 @@ def _masked_assignment(
 ) -> torch.Tensor:
     md0, md1 = la.final_proj(d0), la.final_proj(d1)
     dd = md0.shape[-1]
-    md0 = md0 / (dd**0.25)
-    md1 = md1 / (dd**0.25)
-    sim = torch.einsum("bmd,bnd->bmn", md0, md1).float()
+    scale = dd**-0.25
+    md0 = md0 * scale
+    md1 = md1 * scale
+    sim = torch.bmm(md0, md1.transpose(1, 2)).float()
     valid = m0[:, :, None] & m1[:, None, :]
     sim = sim.masked_fill(~valid, NEG_PAD_LOGIT)
     z0 = la.matchability(d0).float()
@@ -738,18 +938,14 @@ def _masked_assignment(
     b, m, n = sim.shape
     cert = F.logsigmoid(z0) + F.logsigmoid(z1).transpose(1, 2)
     sc = sim.new_zeros((b, m + 1, n + 1))
-    sc[:, :m, :n] = (
-        F.log_softmax(sim, dim=2)
-        + F.log_softmax(sim.transpose(-1, -2).contiguous(), dim=2).transpose(-1, -2)
-        + cert
-    )
+    sc[:, :m, :n] = F.log_softmax(sim, dim=2) + F.log_softmax(sim, dim=1) + cert
     sc[:, :-1, -1] = F.logsigmoid(-z0.squeeze(-1))
     sc[:, -1, :-1] = F.logsigmoid(-z1.squeeze(-1))
     return sc
 
 
 class _LightGlueTrainWrapper(nn.Module):
-    """DDP-compatible wrapper running LightGlue's 9-layer deep-supervised forward in native autocast dtype."""
+    """DDP- & torch.compile-compatible wrapper running LightGlue's 9-layer deep-supervised forward."""
 
     def __init__(self, lg: LightGlue) -> None:
         super().__init__()
@@ -768,15 +964,43 @@ class _LightGlueTrainWrapper(nn.Module):
         d1 = self.lg.input_proj(desc1)
         e0 = self.lg.posenc(k0).to(dtype=d0.dtype)
         e1 = self.lg.posenc(k1).to(dtype=d1.dtype)
-        self0, cross, self1 = _attn_masks(m0, m1)
+        use_1d_key_mask = d0.device.type == "cuda"
+        if use_1d_key_mask:
+            # 1D contiguous key-padding masks (B,1,1,L) guarantee stride(-1)==1 for fused cuDNN/MemEff SDPA
+            km0 = m0[:, None, None, :].contiguous()
+            km1 = m1[:, None, None, :].contiguous()
+            self0 = cross = self1 = None
+        else:
+            km0 = km1 = None
+            self0, cross, self1 = _attn_masks(m0, m1)
+
         scores: List[torch.Tensor] = []
         tokens: List[Tuple[torch.Tensor, torch.Tensor]] = []
         n_layers = int(self.lg.conf.n_layers)
         for i in range(n_layers):
             t = self.lg.transformers[i]
-            d0 = t.self_attn(d0, e0, self0)
-            d1 = t.self_attn(d1, e1, self1)
-            d0, d1 = t.cross_attn(d0, d1, cross)
+            if use_1d_key_mask and t.cross_attn.flash is not None:
+                d0 = t.self_attn(d0, e0, km0)
+                d1 = t.self_attn(d1, e1, km1)
+                cb = t.cross_attn
+                qk0, qk1 = cb.to_qk(d0), cb.to_qk(d1)
+                v0, v1 = cb.to_v(d0), cb.to_v(d1)
+                qk0 = qk0.unflatten(-1, (cb.heads, -1)).transpose(1, 2)
+                qk1 = qk1.unflatten(-1, (cb.heads, -1)).transpose(1, 2)
+                v0 = v0.unflatten(-1, (cb.heads, -1)).transpose(1, 2)
+                v1 = v1.unflatten(-1, (cb.heads, -1)).transpose(1, 2)
+                cm0 = cb.flash(qk0, qk1, v1, km1)
+                cm1 = cb.flash(qk1, qk0, v0, km0)
+                cm0 = cb.to_out(cm0.transpose(1, 2).flatten(start_dim=-2))
+                cm1 = cb.to_out(cm1.transpose(1, 2).flatten(start_dim=-2))
+                d0 = d0 + cb.ffn(torch.cat([d0, cm0], -1))
+                d1 = d1 + cb.ffn(torch.cat([d1, cm1], -1))
+            else:
+                if self0 is None:
+                    self0, cross, self1 = _attn_masks(m0, m1)
+                d0 = t.self_attn(d0, e0, self0)
+                d1 = t.self_attn(d1, e1, self1)
+                d0, d1 = t.cross_attn(d0, d1, cross)
             scores.append(_masked_assignment(self.lg.log_assignment[i], d0, d1, m0, m1))
             if i < n_layers - 1:
                 tokens.append(self.lg.token_confidence[i](d0.detach(), d1.detach()))
@@ -800,19 +1024,33 @@ def compute_lightglue_batch_loss(
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
+    static_pad_len: Optional[int] = None,
 ) -> Tuple[torch.Tensor, List[Dict[str, float]]]:
     """Batched 9-layer deep-supervised NLL + detached token-confidence BCE with weighted negative pairs."""
     b = len(f0s)
-    m_max = max(int(f["keypoints"].shape[1]) for f in f0s) + 1  # +1 sink slot
-    n_max = max(int(f["keypoints"].shape[1]) for f in f1s) + 1
+    m_lens = [int(f["keypoints"].shape[1]) for f in f0s]
+    n_lens = [int(f["keypoints"].shape[1]) for f in f1s]
+    raw_m_max = max(m_lens)
+    raw_n_max = max(n_lens)
+    if device.type == "cuda":
+        # 1D key-padding masks need no +1 sink slot; static pad keeps torch.compile graph fixed (0 recompiles)
+        m_max = max(int(static_pad_len or 0), raw_m_max)
+        n_max = max(int(static_pad_len or 0), raw_n_max)
+    else:
+        m_max = raw_m_max + 1  # +1 sink slot for CPU 4D fallback
+        n_max = raw_n_max + 1
 
-    v0 = torch.stack([torch.arange(m_max, device=device) < int(f["keypoints"].shape[1]) for f in f0s], dim=0)
-    v1 = torch.stack([torch.arange(n_max, device=device) < int(f["keypoints"].shape[1]) for f in f1s], dim=0)
+    v0 = torch.arange(m_max, device=device)[None, :] < torch.tensor(m_lens, device=device, dtype=torch.long)[:, None]
+    v1 = torch.arange(n_max, device=device)[None, :] < torch.tensor(n_lens, device=device, dtype=torch.long)[:, None]
     sz0 = torch.cat([f["image_size"] for f in f0s], dim=0)
     sz1 = torch.cat([f["image_size"] for f in f1s], dim=0)
 
     kp0_pad = _pad_feats(f0s, "keypoints", m_max)
     kp1_pad = _pad_feats(f1s, "keypoints", n_max)
+    # Kick off non-blocking keypoint copy before launching GPU forward so CPU corr sampling overlaps!
+    kp0_cpu_t = kp0_pad.detach().to("cpu", non_blocking=True)
+    kp1_cpu_t = kp1_pad.detach().to("cpu", non_blocking=True)
+
     k0 = normalize_keypoints(kp0_pad, sz0).clone()
     k1 = normalize_keypoints(kp1_pad, sz1).clone()
     desc0 = _pad_feats(f0s, "descriptors", m_max).detach().float().contiguous()
@@ -821,26 +1059,18 @@ def compute_lightglue_batch_loss(
     with _amp_context(amp_enabled, amp_dtype, device):
         scores, tokens = wrapper(k0, k1, desc0, desc1, v0, v1)
 
-    # Exact 3D non-planar GT assignment per pair (supports partial clouds, struts, hard negatives)
-    g0 = torch.full((b, m_max), -2, dtype=torch.long, device=device)
-    g1 = torch.full((b, n_max), -2, dtype=torch.long, device=device)
-    is_neg_list: List[bool] = []
-    with torch.no_grad():
-        for i, pair in enumerate(pairs):
-            mi = int(f0s[i]["keypoints"].shape[1])
-            ni = int(f1s[i]["keypoints"].shape[1])
-            gt0, gt1 = gt_assignment_3d(
-                f0s[i]["keypoints"][0],
-                f1s[i]["keypoints"][0],
-                pair,
-                th_pos=float(lg_cfg.th_pos_px),
-                th_neg=float(lg_cfg.th_neg_px),
-            )
-            g0[i, :mi] = gt0
-            g1[i, :ni] = gt1
-            is_neg_list.append(bool(pair.meta.get("is_negative", False)))
-
-    nm = torch.tensor(is_neg_list, dtype=torch.bool, device=device)
+    # Exact 3D non-planar GT assignment (overlaps CPU keypoint-only corr sampling with GPU forward!)
+    g0, g1, nm = gt_assignment_3d_batch(
+        kp0_pad,
+        kp1_pad,
+        kp0_cpu_t,
+        kp1_cpu_t,
+        m_lens,
+        n_lens,
+        pairs,
+        th_pos=float(lg_cfg.th_pos_px),
+        th_neg=float(lg_cfg.th_neg_px),
+    )
     pos = g0 >= 0
     n0 = g0 == -1
     n1 = g1 == -1
@@ -1014,6 +1244,7 @@ class LightGlueStepDataset(Dataset):
         self.rank = int(rank)
         self.world_size = max(1, int(world_size))
         self._store = None
+        self._perm_cache: Dict[Tuple[int, int], np.ndarray] = {}
 
     def _get_store(self):
         if self._store is None:
@@ -1039,11 +1270,33 @@ class LightGlueStepDataset(Dataset):
 
         cycle = global_idx // n_store
         pos = global_idx % n_store
-        perm_rng = np.random.default_rng(np.random.SeedSequence([self.seed, cycle, 7919]))
-        sample_idx = int(perm_rng.permutation(n_store)[pos])
+        p_key = (cycle, n_store)
+        perm = self._perm_cache.get(p_key)
+        if perm is None:
+            if len(self._perm_cache) >= 4:
+                self._perm_cache.clear()
+            perm_rng = np.random.default_rng(np.random.SeedSequence([self.seed, cycle, 7919]))
+            perm = perm_rng.permutation(n_store)
+            self._perm_cache[p_key] = perm
+        sample_idx = int(perm[pos])
 
         sample_rng = np.random.default_rng(np.random.SeedSequence([self.seed, global_idx, 1291]))
         raw = store.get_sample(sample_idx)
+
+        def _slim_pair(p: FinePair) -> FinePair:
+            p.meta.pop("alpha0", None)
+            p.meta.pop("vis_ignore0", None)
+            ok = int(p.mask0.sum()) >= 64 and int(p.mask1.sum()) >= 64
+            p.meta["_valid"] = ok
+            if ok:
+                p = p._replace(
+                    img0=fill_invalid(p.img0, p.mask0),
+                    img1=fill_invalid(p.img1, p.mask1),
+                )
+                mpx = int(self.lg_cfg.valid_margin_px)
+                p.meta["_mask0_eroded"] = _erode_mask_np(p.mask0, mpx)
+                p.meta["_mask1_eroded"] = _erode_mask_np(p.mask1, mpx)
+            return p
 
         if float(sample_rng.random()) < float(self.phys_cfg.lg_neg_pair_prob):
             hard_frac = float(self.phys_cfg.lg_hard_distractor_frac)
@@ -1051,45 +1304,53 @@ class LightGlueStepDataset(Dataset):
             distractor = store.sample_hard_distractor(sample_idx, sample_rng, min_dist_m=1000.0, max_dist_m=5000.0)
             if want_hard:
                 if distractor is not None:
-                    return generate_negative_fine_pair(
-                        raw,
-                        distractor,
-                        phys_cfg=self.phys_cfg,
-                        train_cfg=self.lg_cfg,
-                        rng=sample_rng,
-                        neg_type="hard_distractor",
-                        regime=regime,
-                        crop_bucket=bucket,
+                    return _slim_pair(
+                        generate_negative_fine_pair(
+                            raw,
+                            distractor,
+                            phys_cfg=self.phys_cfg,
+                            train_cfg=self.lg_cfg,
+                            rng=sample_rng,
+                            neg_type="hard_distractor",
+                            regime=regime,
+                            crop_bucket=bucket,
+                        )
                     )
                 # If configured for hard-distractor-only (hard_frac >= 1.0) and no zero-overlap distractor exists,
                 # cleanly fall through to a positive pair rather than injecting overlapping or cloud negatives!
                 if hard_frac >= 1.0:
-                    return generate_fine_pair(
-                        raw,
-                        phys_cfg=self.phys_cfg,
-                        train_cfg=self.lg_cfg,
-                        rng=sample_rng,
-                        regime=regime,
-                        crop_bucket=bucket,
+                    return _slim_pair(
+                        generate_fine_pair(
+                            raw,
+                            phys_cfg=self.phys_cfg,
+                            train_cfg=self.lg_cfg,
+                            rng=sample_rng,
+                            regime=regime,
+                            crop_bucket=bucket,
+                        )
                     )
-            return generate_negative_fine_pair(
+            return _slim_pair(
+                generate_negative_fine_pair(
+                    raw,
+                    distractor,
+                    phys_cfg=self.phys_cfg,
+                    train_cfg=self.lg_cfg,
+                    rng=sample_rng,
+                    neg_type="cloud_negative",
+                    regime=regime,
+                    crop_bucket=bucket,
+                )
+            )
+
+        return _slim_pair(
+            generate_fine_pair(
                 raw,
-                distractor,
                 phys_cfg=self.phys_cfg,
                 train_cfg=self.lg_cfg,
                 rng=sample_rng,
-                neg_type="cloud_negative",
                 regime=regime,
                 crop_bucket=bucket,
             )
-
-        return generate_fine_pair(
-            raw,
-            phys_cfg=self.phys_cfg,
-            train_cfg=self.lg_cfg,
-            rng=sample_rng,
-            regime=regime,
-            crop_bucket=bucket,
         )
 
 
@@ -1372,6 +1633,15 @@ def val_lg(
 
 # ---- Native Production Export & DiskLG Round-Trip Verification -----------------------------------
 
+def _write_sha256_sidecar(pt_path: Path) -> str:
+    digest = sha256_file(pt_path)
+    sidecar = Path(f"{pt_path}.sha256")
+    tmp = Path(f"{sidecar}.tmp")
+    tmp.write_text(f"{digest}  {pt_path.name}\n", encoding="utf-8")
+    os.replace(tmp, sidecar)
+    return digest
+
+
 def _export_native_lg(
     lg: LightGlue,
     run_dir: Path,
@@ -1379,42 +1649,46 @@ def _export_native_lg(
     disk_weights_sha256: str,
     meta: Dict[str, Any],
     ckpt_mgr: Optional[DriveCheckpointManager] = None,
+    filename: str = "lg_disk.pt",
+    verify_roundtrip: bool = True,
 ) -> Path:
     export_dir = run_dir / "exports"
     export_dir.mkdir(parents=True, exist_ok=True)
-    export_pt = export_dir / "lg_disk.pt"
+    export_pt = export_dir / filename
     payload = {
         "lg": {k: v.detach().cpu() for k, v in lg.state_dict().items()},
         "disk_weights_sha256": str(disk_weights_sha256),
         "meta": dict(meta),
     }
     atomic_torch_save(payload, export_pt)
+    _write_sha256_sidecar(export_pt)
 
     # Round-trip verification via production sd.disklg.DiskLG (strict=True!)
-    if disk_weights_path is not None and os.path.isfile(disk_weights_path):
-        _ = DiskLG(
-            disk_weights_path,
-            str(export_pt),
-            device="cpu",
-            adaptive=False,
-            load_adaptive=True,
-        )
-    else:
-        chk_lg = LightGlue(
-            features=None,
-            input_dim=128,
-            weights=None,
-            depth_confidence=-1,
-            width_confidence=-1,
-            filter_threshold=0.1,
-        )
-        sd_loaded = torch.load(str(export_pt), map_location="cpu", weights_only=False)
-        chk_lg.load_state_dict(sd_loaded["lg"], strict=True)
+    if verify_roundtrip:
+        if disk_weights_path is not None and os.path.isfile(disk_weights_path):
+            _ = DiskLG(
+                disk_weights_path,
+                str(export_pt),
+                device="cpu",
+                adaptive=False,
+                load_adaptive=True,
+            )
+        else:
+            chk_lg = LightGlue(
+                features=None,
+                input_dim=128,
+                weights=None,
+                depth_confidence=-1,
+                width_confidence=-1,
+                filter_threshold=0.1,
+            )
+            sd_loaded = torch.load(str(export_pt), map_location="cpu", weights_only=False)
+            chk_lg.load_state_dict(sd_loaded["lg"], strict=True)
 
     if ckpt_mgr is not None and ckpt_mgr.drive_enabled:
         ckpt_mgr.upload_file_now(
             export_pt,
-            "exports/lg_disk.pt",
+            f"exports/{filename}",
             priority=DriveCheckpointManager.PRIORITY_BEST,
             upload_sha_sidecar=True,
             coalesce=False,
@@ -1446,6 +1720,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--node-id", default=None, help="Explicit cluster node identifier")
     ap.add_argument("--takeover-stale", action="store_true", help="Allow taking over expired track leases")
     ap.add_argument("--steps", type=int, default=None, help="Override total optimizer steps")
+    ap.add_argument("--val-every-steps", type=int, default=None, help="Override validation frequency in steps")
     ap.add_argument("--batch-size", type=int, default=None, help="Override per-rank batch size")
     ap.add_argument("--seed", type=int, default=None, help="Override random seed")
     ap.add_argument(
@@ -1474,6 +1749,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cli_overrides["seed"] = int(args.seed)
     if args.steps is not None:
         cli_overrides["lightglue.steps"] = int(args.steps)
+    if args.val_every_steps is not None:
+        cli_overrides["lightglue.val_every_steps"] = int(args.val_every_steps)
     if args.batch_size is not None:
         cli_overrides["lightglue.batch_size"] = int(args.batch_size)
     if args.disk_weights is not None:
@@ -1573,22 +1850,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 flush=True,
             )
 
-        wrapper: nn.Module = _LightGlueTrainWrapper(lg).to(device)
+        if device.type == "cuda":
+            # Override vendored lightglue.py import-time deterministic=True so cuDNN SDPA & fast convs run.
+            # Keep cudnn.benchmark=False: Pass-1 north-up crops have variable (B,H,W) aspect ratios!
+            torch.backends.cudnn.deterministic = False
+            torch.backends.cudnn.benchmark = False
+            torch.set_float32_matmul_precision("high")
+            disk = disk.to(memory_format=torch.channels_last)
+            if world_size == 1 and hasattr(torch, "compile") and hasattr(disk, "unet"):
+                try:
+                    disk.unet = torch.compile(disk.unet, dynamic=True)
+                except Exception as _ce:
+                    if rank == 0:
+                        print(f"[train_lightglue] disk.unet compile skipped: {_ce}", flush=True)
+
+        wrapper_eager: nn.Module = _LightGlueTrainWrapper(lg).to(device)
+        wrapper: nn.Module = wrapper_eager
+        wrapper_compiled: Optional[nn.Module] = None
+        if device.type == "cuda" and world_size == 1 and hasattr(torch, "compile"):
+            wrapper_compiled = torch.compile(wrapper_eager)
         if world_size > 1:
             ddp_kw: Dict[str, Any] = {"find_unused_parameters": False}
             if device.type == "cuda":
                 ddp_kw["device_ids"] = [device.index]
-            wrapper = DDP(wrapper, **ddp_kw)
+            wrapper = DDP(wrapper_eager, **ddp_kw)
 
         opt = torch.optim.AdamW(
             [p for p in lg.parameters() if p.requires_grad],
             lr=float(lg_cfg.lr),
             weight_decay=float(lg_cfg.weight_decay),
+            fused=(device.type == "cuda"),
         )
 
         step = 0
         seen = 0
         best_score = -1e9
+        best_step = 0
         best_lg_sd: Optional[Dict[str, torch.Tensor]] = None
 
         resume_path_str: Optional[str] = None
@@ -1614,10 +1911,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             step = int(ck.get("step", 0))
             seen = int(ck.get("seen", 0))
             best_score = float(ck.get("best_val", -1e9))
+            best_pt_disk = run_dir / "best.pt"
+            if rank == 0 and best_pt_disk.is_file():
+                try:
+                    _bck = torch.load(best_pt_disk, map_location="cpu", weights_only=False)
+                    if isinstance(_bck, dict) and isinstance(_bck.get("lg"), dict):
+                        best_lg_sd = {k: v.detach().cpu().clone() for k, v in _bck["lg"].items()}
+                        best_step = int(_bck.get("step", 0))
+                        best_score = max(best_score, float(_bck.get("best_val", best_score)))
+                except Exception as _be:
+                    print(f"[train_lightglue] WARNING: could not preload best.pt on resume: {_be}", flush=True)
             _restore_rng_state(ck.get("rng_state"))
             if rank == 0:
                 print(
-                    f"[train_lightglue] resumed from {resume_path_str} at step={step} seen={seen} best={best_score:.4f}",
+                    f"[train_lightglue] resumed from {resume_path_str} at step={step} seen={seen} best={best_score:.4f} (best_step={best_step})",
                     flush=True,
                 )
 
@@ -1666,10 +1973,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rank=rank,
             world_size=world_size,
         )
-        if device.type == "cuda":
-            # Keep cudnn.benchmark=False because frozen DISK extraction buckets have variable (B,H,W) shapes!
-            torch.backends.cudnn.benchmark = False
-            torch.set_float32_matmul_precision("high")
+        vram_gb = (
+            float(torch.cuda.get_device_properties(device).total_memory) / (1024.0 ** 3)
+            if device.type == "cuda"
+            else 0.0
+        )
+        max_lg_micro_bs = 32 if vram_gb >= 80.0 else 8
+        max_disk_bucket_bs = 32 if vram_gb >= 80.0 else 8
         nw = int(lg_cfg.num_workers)
         dl = DataLoader(
             ds,
@@ -1679,7 +1989,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             collate_fn=_collate_identity,
             drop_last=False,
             worker_init_fn=_worker_init_fn if nw > 0 else None,
-            prefetch_factor=4 if nw > 0 else None,
+            prefetch_factor=1 if nw > 0 else None,
         )
 
         drained = False
@@ -1698,7 +2008,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for pg in opt.param_groups:
                 pg["lr"] = cur_lr
 
-            valid_pairs = [p for p in batch_pairs if int(p.mask0.sum()) >= 64 and int(p.mask1.sum()) >= 64]
+            valid_pairs = [
+                p for p in batch_pairs
+                if p.meta.get("_valid", (int(p.mask0.sum()) >= 64 and int(p.mask1.sum()) >= 64))
+            ]
             opt.zero_grad(set_to_none=True)
 
             loss_val = 0.0
@@ -1706,6 +2019,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             if valid_pairs:
                 subpx_flags = [subpx_p2 and (str(p.meta.get("regime", "")) == "pass2_dem_persp") for p in valid_pairs]
+                is_pre_filled = all("_valid" in p.meta for p in valid_pairs)
                 f0s = extract_disk_batch(
                     disk,
                     [p.img0 for p in valid_pairs],
@@ -1716,6 +2030,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     device,
                     amp_enabled,
                     amp_dtype,
+                    pre_eroded_masks=[p.meta.get("_mask0_eroded") for p in valid_pairs],
+                    max_bucket_batch=max_disk_bucket_bs,
+                    pre_filled=is_pre_filled,
                 )
                 f1s = extract_disk_batch(
                     disk,
@@ -1727,6 +2044,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     device,
                     amp_enabled,
                     amp_dtype,
+                    pre_eroded_masks=[p.meta.get("_mask1_eroded") for p in valid_pairs],
+                    max_bucket_batch=max_disk_bucket_bs,
+                    pre_filled=is_pre_filled,
                 )
 
                 keep = [
@@ -1736,8 +2056,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ]
                 if keep:
                     # Micro-batch gradient accumulation (LightGlue uses LayerNorm + strictly per-pair NLL/BCE,
-                    # so chunking keep into lg_micro_bs=8 gives identical gradients with ~35 GB VRAM headroom).
-                    lg_micro_bs = min(8, len(keep))
+                    # so larger micro_bs on >=80 GiB GPUs gives identical gradients with fewer launches).
+                    lg_micro_bs = min(max_lg_micro_bs, len(keep))
                     chunks = [keep[c0 : c0 + lg_micro_bs] for c0 in range(0, len(keep), lg_micro_bs)]
                     total_keep = float(len(keep))
                     weighted_loss_sum = 0.0
@@ -1753,9 +2073,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         kf0 = [f0s[i] for i in ck_idx]
                         kf1 = [f1s[i] for i in ck_idx]
                         kpairs = [valid_pairs[i] for i in ck_idx]
+                        use_comp = (
+                            wrapper_compiled is not None
+                            and len(ck_idx) == min(max_lg_micro_bs, local_bs)
+                        )
+                        active_wrapper = wrapper_compiled if use_comp else wrapper
                         with sync_ctx:
                             c_loss, c_stats = compute_lightglue_batch_loss(
-                                wrapper=wrapper,
+                                wrapper=active_wrapper,
                                 f0s=kf0,
                                 f1s=kf1,
                                 pairs=kpairs,
@@ -1764,6 +2089,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 device=device,
                                 amp_enabled=amp_enabled,
                                 amp_dtype=amp_dtype,
+                                static_pad_len=int(lg_cfg.max_kp_train) if use_comp else None,
                             )
                             step_stats.extend(c_stats)
                             if torch.isfinite(c_loss):
@@ -1790,6 +2116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             step += 1
             global_bs = len(batch_pairs) * world_size
+            del batch_pairs, valid_pairs
             seen += global_bs
             seen_win += global_bs
 
@@ -1848,6 +2175,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     },
                     _ms_path,
                 )
+                _ms_sha = _write_sha256_sidecar(_ms_path)
                 if ckpt_mgr.drive_enabled:
                     ckpt_mgr.upload_file_now(
                         _ms_path,
@@ -1856,7 +2184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         upload_sha_sidecar=True,
                         coalesce=False,
                     )
-                print(f"[train_lightglue] exported 5%-milestone {_ms_tag} -> {_ms_path}", flush=True)
+                print(f"[train_lightglue] exported 5%-milestone {_ms_tag} -> {_ms_path} (sha256={_ms_sha[:12]})", flush=True)
 
             # Safety-constrained validation
             if step % val_every == 0 or step == total_steps:
@@ -1876,6 +2204,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 is_best = sel_score > best_score
                 if is_best:
                     best_score = sel_score
+                    best_step = int(step)
                     best_lg_sd = {k: v.detach().cpu().clone() for k, v in lg.state_dict().items()}
 
                 if rank == 0:
@@ -1885,6 +2214,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "seen": seen,
                         "is_best": is_best,
                         "best_score": best_score,
+                        "best_step": best_step,
                         **val_m,
                     }
                     _append_jsonl(metrics_path, v_rec)
@@ -1892,29 +2222,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if hb is not None:
                         hb.update_metrics(val_score=float(val_m["val_answer_ok"]))
                     if ckpt_mgr is not None:
-                        export_payload = None
-                        if is_best:
-                            export_payload = {
-                                "lg": {k: v.detach().cpu() for k, v in lg.state_dict().items()},
-                                "disk_weights_sha256": disk_sha,
-                                "meta": {
-                                    "disk_weights": disk_path or "random",
-                                    "step": int(step),
-                                    "seen": int(seen),
-                                    "val_metrics": val_m,
-                                    "config_sha256": config_sha256(cfg),
-                                },
-                            }
                         info = ckpt_mgr.save_checkpoint(
                             _build_ckpt_payload(val_m),
                             step=step,
                             seen=seen,
                             is_best=is_best,
                             is_milestone=(_is_5pct or (step % milestone_every == 0)),
-                            export_payload=export_payload,
-                            export_name="exports/lg_disk.pt" if is_best else None,
+                            export_payload=None,
+                            export_name=None,
                             metrics=val_m,
                         )
+                        if is_best:
+                            _best_meta = {
+                                "disk_weights": disk_path or "random",
+                                "step": int(step),
+                                "seen": int(seen),
+                                "best_score": float(best_score),
+                                "val_metrics": val_m,
+                                "config_sha256": config_sha256(cfg),
+                            }
+                            _export_native_lg(
+                                lg=lg,
+                                run_dir=run_dir,
+                                disk_weights_path=disk_path,
+                                disk_weights_sha256=disk_sha,
+                                meta=_best_meta,
+                                ckpt_mgr=ckpt_mgr,
+                                filename="lg_disk_best.pt",
+                                verify_roundtrip=False,
+                            )
+                            _export_native_lg(
+                                lg=lg,
+                                run_dir=run_dir,
+                                disk_weights_path=disk_path,
+                                disk_weights_sha256=disk_sha,
+                                meta=_best_meta,
+                                ckpt_mgr=ckpt_mgr,
+                                filename="lg_disk.pt",
+                                verify_roundtrip=False,
+                            )
+                            print(
+                                f"[train_lightglue] exported rolling BEST -> exports/lg_disk_best.pt & lg_disk.pt "
+                                f"(step={step}, sel={sel_score:.4f})",
+                                flush=True,
+                            )
                         if hb is not None:
                             hb.update_metrics(last_ckpt=info["ckpt_file"])
 
@@ -1966,6 +2317,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if rank == 0:
+            if best_lg_sd is None and (run_dir / "best.pt").is_file():
+                try:
+                    _bck = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=False)
+                    if isinstance(_bck, dict) and isinstance(_bck.get("lg"), dict):
+                        best_lg_sd = _bck["lg"]
+                        best_step = int(_bck.get("step", best_step))
+                        best_score = max(best_score, float(_bck.get("best_val", best_score)))
+                except Exception as _be:
+                    print(f"[train_lightglue] WARNING: fallback load of best.pt failed: {_be}", flush=True)
             if best_lg_sd is not None:
                 lg.load_state_dict(best_lg_sd, strict=True)
             export_pt = _export_native_lg(
@@ -1975,7 +2335,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 disk_weights_sha256=disk_sha,
                 meta={
                     "disk_weights": disk_path or "random",
-                    "step": int(step),
+                    "step": int(best_step if best_lg_sd is not None and best_step > 0 else step),
+                    "final_step": int(step),
                     "seen": int(seen),
                     "best_score": float(best_score),
                     "val_metrics": last_val_metrics,

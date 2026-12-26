@@ -334,6 +334,35 @@ HARDWARE_PRESETS: Dict[str, Dict[str, Any]] = {
             "amp_dtype": "fp16",
         },
     },
+    "b200_1gpu": {
+        "data_prep": {
+            "num_prep_workers": 16,
+            "shard_cache_gb": 64.0,
+            "use_shm_if_fits_gb": 0.0,
+        },
+        "caevl": {
+            "batch_size_ae": 128,
+            "batch_size_vicregl": 128,
+            "num_workers": 24,
+            "amp_dtype": "bf16",
+        },
+        "mixvpr": {
+            "batch_size_ae": 128,
+            "batch_size_vicregl": 128,
+            "num_workers": 24,
+            "amp_dtype": "bf16",
+        },
+        "disk": {
+            "batch_size": 16,
+            "num_workers": 16,
+            "amp_dtype": "bf16",
+        },
+        "lightglue": {
+            "batch_size": 32,
+            "num_workers": 16,
+            "amp_dtype": "bf16",
+        },
+    },
     "a100_8gpu": {
         "data_prep": {
             "num_prep_workers": 16,

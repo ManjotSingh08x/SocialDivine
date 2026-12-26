@@ -1891,11 +1891,12 @@ class PreparedDataHandle:
                 raise FileNotFoundError(
                     "Shard cache manifest missing; re-run prepare_region_data with storage_mode='shard_cache'."
                 )
+            eff_shm_gb = 0.0 if os.environ.get("SD_DISABLE_SHM", "0") == "1" else float(self.cfg.data_prep.use_shm_if_fits_gb)
             return ShardPatchStore(
                 manifest_path=sm,
                 split=split,
                 max_cached_shards=max_cached_shards,
-                use_shm_if_fits_gb=float(self.cfg.data_prep.use_shm_if_fits_gb),
+                use_shm_if_fits_gb=eff_shm_gb,
             )
         if mode == "streaming":
             return StreamingMapStore(self.manifest, self.cfg, split=split)

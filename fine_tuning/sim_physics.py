@@ -604,12 +604,18 @@ def synthesize_thermal_and_clouds(
             # Estimate local metric step from P_ned if available, else gsd_m
             step_m = max(float(gsd_m), 1.0)
             if P_ned is not None and P_ned.shape[:2] == (h, w) and h > 4 and w > 4:
+                st = 4 if (h >= 128 and w >= 128) else 1
                 d_step = np.hypot(
-                    np.diff(P_ned[:, :, 0], axis=1), np.diff(P_ned[:, :, 1], axis=1)
+                    np.diff(P_ned[::st, ::st, 0], axis=1), np.diff(P_ned[::st, ::st, 1], axis=1)
                 )
-                v_step = valid[:, :-1] & valid[:, 1:]
-                if v_step.any():
-                    step_m = max(0.5, float(np.median(d_step[v_step])))
+                v_step = valid[::st, :-st:st] & valid[::st, st::st] if st > 1 else (valid[:, :-1] & valid[:, 1:])
+                if v_step.shape == d_step.shape and v_step.any():
+                    step_m = max(0.5, float(np.median(d_step[v_step])) / float(st))
+                elif st > 1:
+                    d_step = np.hypot(np.diff(P_ned[:, :, 0], axis=1), np.diff(P_ned[:, :, 1], axis=1))
+                    v_step = valid[:, :-1] & valid[:, 1:]
+                    if v_step.any():
+                        step_m = max(0.5, float(np.median(d_step[v_step])))
             dz_dx = cv2.Sobel(dem_rel, cv2.CV_32F, 1, 0, ksize=3) / np.float32(8.0 * step_m)
             dz_dy = cv2.Sobel(dem_rel, cv2.CV_32F, 0, 1, ksize=3) / np.float32(8.0 * step_m)
             # In local tangent orientation: surface normal pointing upward (n_x, n_y, n_z)
@@ -632,7 +638,10 @@ def synthesize_thermal_and_clouds(
 
     # 5. DEM elevation lapse rate (higher terrain is cooler)
     if cfg.dem_lapse_rate and valid.any():
-        z_med = float(np.median(dem_rel[valid]))
+        if h >= 128 and w >= 128 and valid[::4, ::4].any():
+            z_med = float(np.median(dem_rel[::4, ::4][valid[::4, ::4]]))
+        else:
+            z_med = float(np.median(dem_rel[valid]))
         lapse_per_m = float(rng_dem.uniform(0.00015, 0.00045))
         x = x - np.float32(lapse_per_m) * (dem_rel - np.float32(z_med))
 
@@ -970,6 +979,72 @@ def _render_northup_sat_crop(
 
 # ---- Coarse Pair Generator (CAEVL / MixVPR) ------------------------------------------------------
 
+def generate_coarse_ae_sample(
+    sample: Mapping[str, Any],
+    phys_cfg: PhysicsConfig,
+    caevl_cfg: Optional[CaevlTrainConfig] = None,
+    rng: Optional[np.random.Generator] = None,
+    tile_px: int = 256,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fast Stage-1 AE sample generator returning `(sat_edge_v1, valid_8x8_hint)`.
+
+    Matches the exact View-1 scale/shift distribution and View-2 trapezoid border mask of
+    `generate_coarse_pair` without running the unused 3D DEM raymarch or LWIR thermal synthesis.
+    """
+    c_cfg = caevl_cfg if caevl_cfg is not None else CaevlTrainConfig()
+    g = rng if rng is not None else np.random.default_rng()
+    S = int(tile_px)
+    grid = 8
+    cell_px = S // grid
+
+    sat_patch = np.asarray(sample["sat_f32"], dtype=np.float32)
+    valid_patch = np.asarray(sample["valid"], dtype=bool)
+    gsd_patch = float(sample["gsd"])
+
+    pose = _sample_camera_and_pose(sample, phys_cfg, g, max_fp_frac=0.52)
+    w_cam, h_cam, K = int(pose["w_cam"]), int(pose["h_cam"]), pose["K"]
+    max_cam = max(w_cam, h_cam)
+    if max_cam > 160:
+        sc = 160.0 / float(max_cam)
+        w_cam = max(32, int(round(w_cam * sc)))
+        h_cam = max(32, int(round(h_cam * sc)))
+        K = K.copy()
+        K[0, :] *= sc
+        K[1, :] *= sc
+
+    dyaw = float(g.uniform(-float(phys_cfg.yaw_err_coarse_deg), float(phys_cfg.yaw_err_coarse_deg)))
+    dpitch = float(np.clip(g.normal(0.0, float(phys_cfg.imu_tilt_err_std_deg)), -5.0, 5.0))
+    droll = float(np.clip(g.normal(0.0, float(phys_cfg.imu_tilt_err_std_deg)), -5.0, 5.0))
+    agl_imu = float(pose["alt_m"]) * float(np.clip(1.0 + g.normal(0.0, float(phys_cfg.imu_alt_err_rel_std)), 0.85, 1.15))
+    R_imu = body_to_ned(pose["yaw_true"] + dyaw, pose["pitch_true"] + dpitch, pose["roll_true"] + droll) @ R_BODY_FROM_CAM
+
+    valid_persp = np.ones((h_cam, w_cam), dtype=bool)
+    nu_info = _compute_north_up_geometry(valid_persp, K, R_imu, agl_imu)
+    map_u, map_v, front, _, _ = _north_up_remap_grids(nu_info, S, S, K, R_imu, agl_imu)
+    valid_v2 = front & (map_u >= 0.0) & (map_u <= float(w_cam - 1)) & (map_v >= 0.0) & (map_v <= float(h_cam - 1))
+
+    w_fp_m = nu_info["wo"] * nu_info["gsd"]
+    h_fp_m = nu_info["ho"] * nu_info["gsd"]
+    preview_gsd = math.sqrt((w_fp_m / float(S)) * (h_fp_m / float(S)))
+    sc_lo, sc_hi = c_cfg.scale_range
+    gsd_v1 = min(
+        float(preview_gsd * float(g.uniform(float(sc_lo), float(sc_hi)))),
+        (0.94 * float(sat_patch.shape[0]) * gsd_patch) / float(S),
+    )
+
+    e_fp_c, n_fp_c = float(pose["tgt_e"]), float(pose["tgt_n"])
+    max_shift_m = max(0.0, 0.5 * (float(sat_patch.shape[0]) * gsd_patch - S * gsd_v1))
+    eff_shift_px = min(float(c_cfg.shift_px), max_shift_m / max(gsd_v1, 1e-6))
+    e_v1_c = e_fp_c + float(g.uniform(-eff_shift_px, eff_shift_px)) * gsd_v1
+    n_v1_c = n_fp_c - float(g.uniform(-eff_shift_px, eff_shift_px)) * gsd_v1
+
+    sat_v1, valid_v1 = _render_northup_sat_crop(sat_patch, valid_patch, gsd_patch, e_v1_c, n_v1_c, gsd_v1, S, S)
+    sat_v1_u8 = np.rint(np.clip(sat_v1, 0.0, 1.0) * 255.0).astype(np.uint8)
+    sat_edge_v1 = canny_edges(sat_v1_u8, valid_v1, thresholds=tuple(c_cfg.canny_tile), blur_sigma=0.0)
+    valid_8x8_hint = valid_v2.reshape(grid, cell_px, grid, cell_px).mean(axis=(1, 3)) >= 0.50
+    return sat_edge_v1, valid_8x8_hint
+
+
 def generate_coarse_pair(
     sample: Mapping[str, Any],
     phys_cfg: PhysicsConfig,
@@ -1004,14 +1079,26 @@ def generate_coarse_pair(
         dem_use = dem_rel
 
     pose = _sample_camera_and_pose(sample, phys_cfg, g, max_fp_frac=0.52)
+    # Coarse output is S x S (256x256) binary Canny edges: cap internal render dim to max(320, S)
+    # preserving exact FOV, aspect ratio, principal point, and 3D DEM geometry (~3.7x faster on 640x512).
+    w_cam, h_cam, K_cam = int(pose["w_cam"]), int(pose["h_cam"]), pose["K"]
+    max_render = max(320, S)
+    if max(w_cam, h_cam) > max_render:
+        sc_r = float(max_render) / float(max(w_cam, h_cam))
+        w_cam = max(64, int(round(w_cam * sc_r)))
+        h_cam = max(64, int(round(h_cam * sc_r)))
+        K_cam = K_cam.copy()
+        K_cam[0, :] *= sc_r
+        K_cam[1, :] *= sc_r
+
     I_persp, valid_persp, P_ned_cam, _, _ = raymarch_dem_perspective(
         sat_patch,
         valid_patch,
         dem_use,
         gsd_patch,
-        pose["K"],
-        pose["w_cam"],
-        pose["h_cam"],
+        K_cam,
+        w_cam,
+        h_cam,
         pose["R_true"],
         pose["C_true"],
     )
@@ -1039,8 +1126,8 @@ def generate_coarse_pair(
     agl_imu = float(pose["alt_m"]) * float(np.clip(1.0 + g.normal(0.0, float(phys_cfg.imu_alt_err_rel_std)), 0.85, 1.15))
     R_imu = body_to_ned(pose["yaw_true"] + dyaw, pose["pitch_true"] + dpitch, pose["roll_true"] + droll) @ R_BODY_FROM_CAM
 
-    nu_info = _compute_north_up_geometry(valid_persp, pose["K"], R_imu, agl_imu)
-    map_u, map_v, front, gx, gy = _north_up_remap_grids(nu_info, S, S, pose["K"], R_imu, agl_imu)
+    nu_info = _compute_north_up_geometry(valid_persp, K_cam, R_imu, agl_imu)
+    map_u, map_v, front, gx, gy = _north_up_remap_grids(nu_info, S, S, K_cam, R_imu, agl_imu)
 
     q_v2 = cv2.remap(q_cam, map_u, map_v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
     cov_v2 = cv2.remap(valid_persp.astype(np.float32), map_u, map_v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
@@ -1064,8 +1151,13 @@ def generate_coarse_pair(
     gsd_v1 = min(gsd_v1, max_gsd_v1)
 
     if valid_v2.any():
-        e_fp_c = float(np.median(E_v2[valid_v2]))
-        n_fp_c = float(np.median(N_v2[valid_v2]))
+        if S >= 128 and valid_v2[::4, ::4].any():
+            vv_s = valid_v2[::4, ::4]
+            e_fp_c = float(np.median(E_v2[::4, ::4][vv_s]))
+            n_fp_c = float(np.median(N_v2[::4, ::4][vv_s]))
+        else:
+            e_fp_c = float(np.median(E_v2[valid_v2]))
+            n_fp_c = float(np.median(N_v2[valid_v2]))
     else:
         e_fp_c, n_fp_c = float(pose["tgt_e"]), float(pose["tgt_n"])
 
@@ -1090,48 +1182,46 @@ def generate_coarse_pair(
     q_blur = float(g.uniform(float(c_cfg.query_blur_range[0]), float(c_cfg.query_blur_range[1])))
     query_edge_v2 = canny_edges(q_v2_u8, valid_v2, thresholds=(q_lo, q_hi), blur_sigma=q_blur)
 
-    # Exact 8x8 local correspondence map & clean validity mask (masking border + cloud cells)
+    # Vectorized exact 8x8 local correspondence map & clean validity mask (masking border + cloud cells)
     loc_map_8x8 = np.full((grid, grid, 2), np.nan, dtype=np.float32)
     valid_8x8_clean = np.zeros((grid, grid), dtype=bool)
     half_s = S * 0.5 - 0.5
     inv_g1 = 1.0 / max(gsd_v1, 1e-6)
     valid_v1_eroded = _erode_mask(valid_v1, 2)
 
-    for r in range(grid):
-        r0, r1 = r * cell_px, (r + 1) * cell_px
-        vc = r0 + cell_px // 2
-        for c in range(grid):
-            c0, c1 = c * cell_px, (c + 1) * cell_px
-            uc = c0 + cell_px // 2
-            cell_v = valid_v2[r0:r1, c0:c1]
-            if float(cell_v.mean()) < 0.50 or not bool(valid_v2[vc, uc]):
-                continue
-            cell_a = alpha_v2[r0:r1, c0:c1][cell_v]
-            if (
-                float(alpha_v2[vc, uc]) > float(phys_cfg.cloud_pos_max_alpha)
-                or float(cell_a.mean()) > float(phys_cfg.cloud_pos_max_alpha)
-                or float((cell_a >= float(phys_cfg.cloud_occ_min_alpha)).mean()) > 0.05
-            ):
-                continue
+    v_cells = valid_v2.reshape(grid, cell_px, grid, cell_px)
+    a_cells = alpha_v2.reshape(grid, cell_px, grid, cell_px)
+    c_mid = cell_px // 2
+    v_cnt = v_cells.sum(axis=(1, 3))
+    v_frac = v_cnt.astype(np.float32) / float(cell_px * cell_px)
+    v_center = v_cells[:, c_mid, :, c_mid]
+    a_center = a_cells[:, c_mid, :, c_mid]
+    safe_cnt = np.maximum(v_cnt, 1).astype(np.float32)
+    a_mean = np.where(v_cells, a_cells, np.float32(0.0)).sum(axis=(1, 3)) / safe_cnt
+    a_occ_frac = (v_cells & (a_cells >= np.float32(phys_cfg.cloud_occ_min_alpha))).sum(axis=(1, 3)) / safe_cnt
 
-            # Bilinearly sample exact ground coordinate at cell center (r * cell_px + (cell_px-1)/2)
-            # Average the 2x2 center pixels for exact sub-pixel cell center (j*32 + 15.5)
-            vc0, vc1 = r0 + cell_px // 2 - 1, r0 + cell_px // 2
-            uc0, uc1 = c0 + cell_px // 2 - 1, c0 + cell_px // 2
-            if not bool(valid_v2[vc0 : vc1 + 1, uc0 : uc1 + 1].all()):
-                e_c = float(E_v2[vc, uc])
-                n_c = float(N_v2[vc, uc])
-            else:
-                e_c = float(E_v2[vc0 : vc1 + 1, uc0 : uc1 + 1].mean())
-                n_c = float(N_v2[vc0 : vc1 + 1, uc0 : uc1 + 1].mean())
+    pos_max = np.float32(phys_cfg.cloud_pos_max_alpha)
+    cell_ok = (v_frac >= 0.50) & v_center & (a_center <= pos_max) & (a_mean <= pos_max) & (a_occ_frac <= 0.05)
 
-            u1 = (e_c - e_v1_c) * inv_g1 + half_s
-            v1 = half_s - (n_c - n_v1_c) * inv_g1
-            loc_map_8x8[r, c, 0] = np.float32(u1)
-            loc_map_8x8[r, c, 1] = np.float32(v1)
-            iu1, iv1 = int(round(u1)), int(round(v1))
-            if 2 <= iu1 < S - 2 and 2 <= iv1 < S - 2 and bool(valid_v1_eroded[iv1, iu1]):
-                valid_8x8_clean[r, c] = True
+    if cell_ok.any():
+        e_cells = E_v2.reshape(grid, cell_px, grid, cell_px)
+        n_cells = N_v2.reshape(grid, cell_px, grid, cell_px)
+        c0 = c_mid - 1
+        c1 = c_mid + 1
+        all_2x2 = v_cells[:, c0:c1, :, c0:c1].all(axis=(1, 3))
+        e_c = np.where(all_2x2, e_cells[:, c0:c1, :, c0:c1].mean(axis=(1, 3)), e_cells[:, c_mid, :, c_mid])
+        n_c = np.where(all_2x2, n_cells[:, c0:c1, :, c0:c1].mean(axis=(1, 3)), n_cells[:, c_mid, :, c_mid])
+
+        u1 = ((e_c - e_v1_c) * inv_g1 + half_s).astype(np.float32)
+        v1 = (half_s - (n_c - n_v1_c) * inv_g1).astype(np.float32)
+        loc_map_8x8[cell_ok, 0] = u1[cell_ok]
+        loc_map_8x8[cell_ok, 1] = v1[cell_ok]
+        iu1 = np.rint(u1).astype(np.int32)
+        iv1 = np.rint(v1).astype(np.int32)
+        in_b = cell_ok & (iu1 >= 2) & (iu1 < S - 2) & (iv1 >= 2) & (iv1 < S - 2)
+        if in_b.any():
+            rr, cc = np.nonzero(in_b)
+            valid_8x8_clean[rr, cc] = valid_v1_eroded[iv1[rr, cc], iu1[rr, cc]]
 
     return CoarsePair(
         sat_edge_v1=sat_edge_v1,

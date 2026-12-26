@@ -40,6 +40,7 @@ import dataclasses
 import datetime as _dt
 import json
 import math
+import multiprocessing as mp
 import random
 import sys
 import time
@@ -84,7 +85,7 @@ from fine_tuning.settings import (  # noqa: E402
     RunConfig,
     config_sha256,
 )
-from fine_tuning.sim_physics import generate_coarse_pair  # noqa: E402
+from fine_tuning.sim_physics import generate_coarse_ae_sample, generate_coarse_pair  # noqa: E402
 
 
 # ---- Distributed & runtime helpers ---------------------------------------------------------------
@@ -871,7 +872,7 @@ class CoarsePairDataset(Dataset):
         self.arch_cfg = arch_cfg
         self.seed = int(seed)
         self.num_samples = max(1, int(num_samples))
-        self.epoch = int(epoch)
+        self._epoch_shared = mp.Value("i", int(epoch))
         self.rank = int(rank)
         self.world_size = max(1, int(world_size))
         self.fixed_val = bool(fixed_val)
@@ -880,9 +881,18 @@ class CoarsePairDataset(Dataset):
 
         self._store = None
         self._store_len: Optional[int] = None
+        self._perm_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
 
         # Precompute rank-local slice of global indices [0 .. num_samples-1]
         self._global_indices = list(range(self.rank, self.num_samples, self.world_size))
+
+    @property
+    def epoch(self) -> int:
+        return int(self._epoch_shared.value)
+
+    @epoch.setter
+    def epoch(self, value: int) -> None:
+        self._epoch_shared.value = int(value)
 
     def _get_store(self):
         if self._store is None:
@@ -905,16 +915,36 @@ class CoarsePairDataset(Dataset):
         ss = np.random.SeedSequence([self.seed, ep, g_idx, 101 if self.fixed_val else 17])
         rng = np.random.default_rng(ss)
 
-        # Deterministic permutation of raw patches per epoch cycle
+        # Deterministic permutation of raw patches per epoch cycle (cached per worker)
         cycle = g_idx // n_store
         pos_in_cycle = g_idx % n_store
         if self.fixed_val:
             sample_idx = g_idx % n_store
         else:
-            perm_rng = np.random.default_rng(np.random.SeedSequence([self.seed, ep, cycle, 7919]))
-            sample_idx = int(perm_rng.permutation(n_store)[pos_in_cycle])
+            p_key = (ep, cycle, n_store)
+            perm = self._perm_cache.get(p_key)
+            if perm is None:
+                if len(self._perm_cache) >= 4:
+                    self._perm_cache.clear()
+                perm_rng = np.random.default_rng(np.random.SeedSequence([self.seed, ep, cycle, 7919]))
+                perm = perm_rng.permutation(n_store)
+                self._perm_cache[p_key] = perm
+            sample_idx = int(perm[pos_in_cycle])
 
         raw = store.get_sample(sample_idx)
+        if self.stage_mode == "ae":
+            sat_edge_v1, valid_hint = generate_coarse_ae_sample(
+                raw,
+                phys_cfg=self.phys_cfg,
+                caevl_cfg=self.arch_cfg,
+                rng=rng,
+                tile_px=self.tile_px,
+            )
+            e1 = torch.from_numpy(np.ascontiguousarray(sat_edge_v1, dtype=np.float32))[None]
+            noisy = _corrupt_edge_for_ae(sat_edge_v1, rng, valid_hint=valid_hint)
+            noisy_t = torch.from_numpy(np.ascontiguousarray(noisy, dtype=np.float32))[None]
+            return noisy_t, e1
+
         pair = generate_coarse_pair(
             raw,
             phys_cfg=self.phys_cfg,
@@ -925,11 +955,6 @@ class CoarsePairDataset(Dataset):
 
         e1 = torch.from_numpy(np.ascontiguousarray(pair.sat_edge_v1, dtype=np.float32))[None]
         e2 = torch.from_numpy(np.ascontiguousarray(pair.query_edge_v2, dtype=np.float32))[None]
-        if self.stage_mode == "ae":
-            noisy = _corrupt_edge_for_ae(pair.sat_edge_v1, rng, valid_hint=pair.valid_8x8_clean)
-            noisy_t = torch.from_numpy(np.ascontiguousarray(noisy, dtype=np.float32))[None]
-            return noisy_t, e1
-
         loc2 = torch.from_numpy(np.ascontiguousarray(pair.loc_map_8x8.reshape(-1, 2), dtype=np.float32))
         val2 = torch.from_numpy(np.ascontiguousarray(pair.valid_8x8_clean.reshape(-1), dtype=bool))
         return e1, e2, loc2, val2
@@ -1271,16 +1296,17 @@ def _run_stage(
         stage_mode=stage_name,
     )
     num_workers = int(arch_cfg.num_workers)
+    val_workers = min(4, num_workers)
     val_dl = DataLoader(
         val_ds,
         batch_size=max(1, min(batch_size, max(1, len(val_ds)))),
         shuffle=False,
-        num_workers=num_workers,
+        num_workers=val_workers,
         pin_memory=(device.type == "cuda"),
         drop_last=False,
-        worker_init_fn=_worker_init_fn if num_workers > 0 else None,
-        prefetch_factor=4 if num_workers > 0 else None,
-        persistent_workers=(num_workers > 0),
+        worker_init_fn=_worker_init_fn if val_workers > 0 else None,
+        prefetch_factor=2 if val_workers > 0 else None,
+        persistent_workers=False,
     )
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
@@ -1335,33 +1361,36 @@ def _run_stage(
     t_window = time.monotonic()
     seen_window = 0
 
+    tr_ds = CoarsePairDataset(
+        work_dir=args.work_dir,
+        storage_mode=storage_mode,
+        split="train",
+        phys_cfg=cfg.physics,
+        arch_cfg=arch_cfg,
+        seed=int(cfg.seed),
+        num_samples=int(arch_cfg.samples_per_epoch),
+        epoch=start_epoch,
+        rank=rank,
+        world_size=world_size,
+        fixed_val=False,
+        stage_mode=stage_name,
+    )
+    tr_dl = DataLoader(
+        tr_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        drop_last=(len(tr_ds) >= batch_size),
+        worker_init_fn=_worker_init_fn if num_workers > 0 else None,
+        prefetch_factor=2 if num_workers > 0 else None,
+        persistent_workers=(num_workers > 0),
+    )
+
     for ep in range(start_epoch, epochs):
         if step >= total_steps:
             break
-        tr_ds = CoarsePairDataset(
-            work_dir=args.work_dir,
-            storage_mode=storage_mode,
-            split="train",
-            phys_cfg=cfg.physics,
-            arch_cfg=arch_cfg,
-            seed=int(cfg.seed),
-            num_samples=int(arch_cfg.samples_per_epoch),
-            epoch=ep,
-            rank=rank,
-            world_size=world_size,
-            fixed_val=False,
-            stage_mode=stage_name,
-        )
-        tr_dl = DataLoader(
-            tr_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=(device.type == "cuda"),
-            drop_last=(len(tr_ds) >= batch_size),
-            worker_init_fn=_worker_init_fn if num_workers > 0 else None,
-            prefetch_factor=4 if num_workers > 0 else None,
-        )
+        tr_ds.epoch = ep
 
         model.train()
         _enforce_frozen_eval(raw_model.enc)
